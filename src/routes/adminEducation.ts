@@ -44,6 +44,8 @@ import { parseCourseMd } from '../services/education/mdCourseImport'; // ТЗ-15
 import { courseToMd, lessonToMd, contentDisposition } from '../services/education/mdCourseExport'; // ТЗ-191: экспорт в Markdown (round-trip)
 import { courseTagIds, matchEventsToCourse } from '../services/education/calendarMatch'; // ТЗ-103 Задача 7: events-preview
 import { putBuffer, removeFile, StorageError } from '../services/storage/driver';
+import { normalizeContentImage, ContentImageError } from '../services/education/contentImage'; // ТЗ-219
+import { processLessonImages, removeBrokenImage } from '../services/education/mdImportImages'; // ТЗ-219
 import {
   listFiles, listTrash, restoreFile, purgeTrashFile, readFileBuffer, normalizeMediaPath, UploadKind,
 } from '../services/storage/driver'; // ТЗ-199: галерея файлов
@@ -289,7 +291,7 @@ const contentImageUpload = multer({
 // ТЗ-159: импорт уроков курса из .md — текст, 1 МБ с запасом.
 const mdImportUpload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 1 * 1024 * 1024 },
+  limits: { fileSize: 50 * 1024 * 1024 }, // ТЗ-219: 1 МБ → 50 МБ (MD с base64-картинками)
 });
 
 /** Обёртка multer: ошибки лимита размера → 413, прочие → 400. */
@@ -1220,33 +1222,21 @@ router.post('/content-image', uploadMw(contentImageUpload, 'file'), h(async (req
     return fail(res, 400, 'Файл не загружен (field: file)');
   }
 
-  // Тип по magic bytes, не по Content-Type клиента
-  const ft = await fileType.fromBuffer(file.buffer);
-  if (!ft || !COVER_MIMES.has(ft.mime)) {
-    return fail(res, 415, 'Допустимы только jpg/png/webp');
-  }
-
-  // EXIF strip: rotate() применяет orientation, метаданные камеры/GPS не копируются.
-  // Контентные картинки дополнительно сжимаем: ширина ≤1600px, качество 82 —
-  // конспект читают с телефона, оригиналы не храним (как EXIF-strip у обложек).
+  // ТЗ-219: пайплайн (magic bytes → EXIF strip → 50 Мпикс → ≤1600px q82)
+  // вынесен в общий хелпер — тот же код у MD-импорта base64-картинок
   let normalized: Buffer;
+  let ext: string;
   try {
-    const img = sharp(file.buffer).rotate();
-    const meta = await img.metadata();
-    const megapixels = (meta.width || 0) * (meta.height || 0) / 1e6;
-    if (megapixels > 50) {
-      return fail(res, 413, 'Изображение больше 50 Мпикс (decompression bomb)');
-    }
-    normalized = await img
-      .resize({ width: 1600, withoutEnlargement: true })
-      .toFormat(ft.ext === 'png' ? 'png' : ft.ext === 'webp' ? 'webp' : 'jpeg', { quality: 82 })
-      .toBuffer();
-  } catch {
-    return fail(res, 415, 'Файл не является корректным изображением');
+    const norm = await normalizeContentImage(file.buffer);
+    normalized = norm.buffer;
+    ext = norm.ext;
+  } catch (err) {
+    if (err instanceof ContentImageError) return fail(res, err.status, err.message);
+    throw err;
   }
 
   try {
-    const put = await putBuffer(normalized, 'content', `img.${ft.ext}`);
+    const put = await putBuffer(normalized, 'content', `img.${ext}`);
     logUserEvent(adminId, 'education.content_image_uploaded', { path: put.relPath, size: put.size });
     res.json({ url: put.relPath }); // { url: '/media/content/<uuid>.<ext>' }
   } catch (err: any) {
@@ -1419,6 +1409,8 @@ router.post('/courses/:id/lessons', h(async (req, res) => {
 // ═══════════════════════════════════════════════════════════════════════════
 
 router.post('/courses/:id/import-md', uploadMw(mdImportUpload, 'file'), h(async (req, res) => {
+  // ТЗ-219 задача 5: с лимитом 50 МБ рейт-лимит обязателен (тот же, что у /content-image)
+  if (!(await checkRateLimit(req, res, lmsUploadLimiter))) return; // 429 уже отправлен
   const courseId = req.params.id;
   const courseR = await query(`SELECT description FROM courses WHERE id = $1`, [courseId]);
   if (courseR.rows.length === 0) return fail(res, 404, 'Курс не найден');
@@ -1431,13 +1423,21 @@ router.post('/courses/:id/import-md', uploadMw(mdImportUpload, 'file'), h(async 
 
   const parsed = parseCourseMd(text);
   if (parsed.errors.length > 0) {
-    // Принцип «всё или ничего»: ничего не создаём, даже если часть уроков валидна
+    // Принцип «всё или ничего»: ничего не создаём, даже если часть уроков валидна.
+    // ТЗ-219: на этом шаге в storage тоже ничего не записано (картинки — только
+    // плейсхолдеры прохода 1) — критерий 6 выполняется по построению.
     return res.status(400).json({
       error: 'Файл не прошёл валидацию',
       details: parsed.errors,
       warnings: parsed.warnings,
     });
   }
+
+  // ТЗ-219 проход 2: декодирование base64 → нормализация → дедупликация →
+  // storage. Выполняется и при dry_run (иначе отчёт о битых невозможен, §6.1);
+  // в БД — по-прежнему ни одного INSERT до подтверждения.
+  const imagesReport = await processLessonImages(parsed.lessons);
+  const brokenImages = imagesReport.filter(r => r.status === 'broken');
 
   const kindOf = (l: { video_embed_url: string | null; text_content: string }) =>
     l.video_embed_url && l.text_content ? 'video_text' : l.video_embed_url ? 'video' : 'text';
@@ -1468,8 +1468,29 @@ router.post('/courses/:id/import-md', uploadMw(mdImportUpload, 'file'), h(async 
           ? { questions: l.test.questions.length, pass_score: l.test.pass_score, is_blocking: l.test.is_blocking }
           : null,
       })),
+      images: imagesReport, // ТЗ-219: полный отчёт по base64-картинкам
       warnings: parsed.warnings,
     });
+  }
+
+  // ТЗ-219 §6.3: битые картинки без явного skip_broken — 409 с перечнем
+  // (фронт показывает тот же экран выбора, что и по превью)
+  const skipBroken = req.body?.skip_broken === 'true';
+  if (brokenImages.length > 0 && !skipBroken) {
+    return res.status(409).json({
+      error: 'В файле есть картинки, которые не удалось обработать',
+      images: brokenImages,
+      warnings: parsed.warnings,
+    });
+  }
+  if (brokenImages.length > 0 && skipBroken) {
+    // Вырезаем плейсхолдеры битых из текстов до INSERT; пустые <p> — тоже
+    for (const b of brokenImages) {
+      const lesson = parsed.lessons[b.lesson_idx];
+      const draft = lesson?.images.find(img => img.index === b.index);
+      if (lesson && draft) removeBrokenImage(lesson, draft.placeholder);
+      parsed.warnings.push(`Урок "${b.lesson}": картинка ${b.index} вырезана (${b.reason})`);
+    }
   }
 
   // Идемпотентность: ключ урока = md-import:<sha256 файла>:<индекс>
@@ -1522,7 +1543,7 @@ router.post('/courses/:id/import-md', uploadMw(mdImportUpload, 'file'), h(async 
     descriptionUpdated = true;
   }
 
-  const body = { created, skipped_existing: skippedExisting, tests_created: testsCreated, description_updated: descriptionUpdated, lessons: results, warnings: parsed.warnings };
+  const body = { created, skipped_existing: skippedExisting, tests_created: testsCreated, description_updated: descriptionUpdated, lessons: results, images: imagesReport, warnings: parsed.warnings };
   if (created > 0 || descriptionUpdated) {
     invalidateEducationCache();
     scheduleEducationSeoRebuild(); // ТЗ-164

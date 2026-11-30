@@ -36,6 +36,13 @@ export interface MdTestDraft {
   questions: MdTestQuestion[];
 }
 
+export interface MdImageDraft {
+  index: number;       // порядковый номер в уроке (1-based)
+  alt: string;         // из alt-тега (информативно; sanitize alt не хранит)
+  dataUri: string;     // сырая data-URI строка — декодируется во 2-м проходе (ТЗ-219)
+  placeholder: string; // /media/content/__mdimg_<lesson>_<n>__ — стоит в text_content
+}
+
 export interface MdLessonDraft {
   title: string;                 // из H1, trim, 1..255
   text_content: string;          // HTML, УЖЕ прогнанный через sanitizeLessonHtml
@@ -45,6 +52,7 @@ export interface MdLessonDraft {
   unlock_after_days: number;
   buttons: LessonButton[];       // 0–3, после validateLessonButtons
   test: MdTestDraft | null;
+  images: MdImageDraft[];        // ТЗ-219: извлечённые base64-картинки (проход 1)
 }
 
 export interface MdParseResult {
@@ -58,6 +66,15 @@ const MAX_LESSONS = 100;
 const TITLE_MAX = 255;
 
 const md = new MarkdownIt({ html: true, linkify: false, breaks: false });
+
+// ТЗ-219: штатный validateLink markdown-it пропускает data: только для
+// gif/png/jpeg/webp — data:image/svg+xml оставался сырым текстом в уроке
+// вместо broken-отчёта (критерий 5). Пропускаем ВСЕ data:image/* до extract
+// (формат решит проход 2: svg/gif → broken «неподдерживаемый формат»);
+// прочие протоколы — штатная валидация (javascript: и пр. блокируются).
+const defaultValidateLink = md.validateLink.bind(md);
+md.validateLink = (url: string) =>
+  /^data:image\//i.test(url) ? true : defaultValidateLink(url);
 
 // ТЗ-159 Задача 6: одиночный \n ВНУТРИ абзаца → <br> (контракт ТЗ-108: перенос
 // строки = <br>). НЕ через markdown-it breaks:true — иначе <br> получат и
@@ -78,6 +95,27 @@ function parseAttrs(rest: string): Record<string, string> {
     attrs[m[1]] = m[3] !== undefined ? m[3] : m[4];
   }
   return attrs;
+}
+
+// ТЗ-219 (проход 1, двухпроходная схема v3): <img src="data:…"> в отрендеренном
+// HTML заменяется на стабильный плейсхолдер /media/content/__mdimg_<l>_<n>__
+// (проходит sanitize — он проверяет только startsWith('/media/')), а сырые
+// data-URI уезжают в результат. Декодирование/sharp/storage — во 2-м проходе
+// (mdImportImages.ts) ПОСЛЕ валидации формата: parsed.errors → 400, и в storage
+// при этом не записано ничего (критерий 6 — по построению).
+// Синхронно: parseCourseMd остаётся чистым синхронным парсером.
+const DATA_IMG_RE = /<img\b[^>]*\bsrc="(data:[^"]*)"[^>]*>/gi;
+
+function extractDataUriImages(html: string, lessonIdx: number): { html: string; images: MdImageDraft[] } {
+  const images: MdImageDraft[] = [];
+  const out = html.replace(DATA_IMG_RE, (tag, dataUri: string) => {
+    const index = images.length + 1;
+    const altM = tag.match(/\balt="([^"]*)"/i);
+    const placeholder = `/media/content/__mdimg_${lessonIdx}_${index}__`;
+    images.push({ index, alt: altM ? altM[1] : '', dataUri, placeholder });
+    return `<img src="${placeholder}">`;
+  });
+  return { html: out, images };
 }
 
 // Строго построчно: H1 с пробелом — разделитель; `#` без пробела — не заголовок;
@@ -404,12 +442,14 @@ export function parseCourseMd(source: string): MdParseResult {
     }
 
     const withCharts = replaceChartDirectives(bodyMd, warn);
-    const textContent = sanitizeLessonHtml(renderMd(withCharts));
+    // ТЗ-219 проход 1: data-URI картинки → плейсхолдеры + images[] (до sanitize)
+    const extracted = extractDataUriImages(renderMd(withCharts), i);
+    const textContent = sanitizeLessonHtml(extracted.html);
 
-    // ТЗ-159 Задача 2 п.10: картинки были в md, а в результате не осталось НИ
-    // ОДНОЙ с src — значит sanitize вырезал внешние URL (допустимы только
-    // /media/…). Тег <img> без src sanitize оставляет — поэтому проверяем src.
-    if (/!\[|<img/i.test(withCharts) && !/<img[^>]*\ssrc=/i.test(textContent)) {
+    // ТЗ-159 Задача 2 п.10: картинки с ВНЕШНИМ URL вырезает sanitize (допустимы
+    // только /media/…, data-URI к этому моменту уже в плейсхолдерах ТЗ-219).
+    // Тег <img> без src sanitize оставляет — смотрим исходник до рендера.
+    if (/!\[[^\]]*\]\(\s*(?!data:|\/media\/)[^)\s]|<img[^>]*\ssrc="(?!data:|\/media\/)/i.test(withCharts)) {
       warn('картинка(и) с внешним URL вырезана — допустимы только /media/…');
     }
 
@@ -422,6 +462,7 @@ export function parseCourseMd(source: string): MdParseResult {
       unlock_after_days: fm.unlockDays,
       buttons: directives.buttons,
       test: directives.test,
+      images: extracted.images,
     });
   });
 

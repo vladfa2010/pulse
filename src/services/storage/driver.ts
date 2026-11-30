@@ -221,6 +221,20 @@ export async function putBuffer(
 }
 
 /**
+ * (ТЗ-219, дедупликация MD-импорта) Существует ли файл по relPath.
+ * Контракт — часть интерфейса драйвера: s3-реализация обязана повторить.
+ */
+export async function exists(relPath: string): Promise<boolean> {
+  if (STORAGE_DRIVER !== 'local') throw new StorageError(501, 'storage driver not implemented');
+  try {
+    await fs.promises.access(absFromRel(relPath));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * (ТЗ-102 v2, S4) Записать UGC-файл сразу в карантин quarantine/ — до результата
  * сканирования clamd файл НЕ должен лежать в отдаваемом каталоге (mediaGuard
  * /media/quarantine/** не отдаёт никогда). Атомарность — как у putBuffer.

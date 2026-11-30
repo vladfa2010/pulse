@@ -265,6 +265,45 @@ function check(name: string, cond: boolean, detail?: any) {
   check('Урок видео+тест (без текста) — ок', videoTest.errors.length === 0 && !!videoTest.lessons[0]?.test, videoTest.errors);
 }
 
+// ─── 11. ТЗ-219 проход 1: base64-картинки → плейсхолдеры + images[] ────────
+{
+  const PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+  const r = parseCourseMd(`# Урок\n\nДо картинки.\n\n![схема order book](data:image/png;base64,${PNG_B64})\n\nПосле картинки.`);
+  check('base64: ошибок нет', r.errors.length === 0, r.errors);
+  check('base64: одна картинка извлечена', r.lessons[0]?.images.length === 1, r.lessons[0]?.images);
+  check('base64: alt сохранён в images', r.lessons[0]?.images[0]?.alt === 'схема order book', r.lessons[0]?.images[0]);
+  check('base64: dataUri сохранён для прохода 2', r.lessons[0]?.images[0]?.dataUri.startsWith('data:image/png;base64,'), r.lessons[0]?.images[0]?.dataUri?.slice(0, 30));
+  check('base64: в text_content плейсхолдер /media/content/__mdimg_',
+    r.lessons[0]?.text_content.includes('src="/media/content/__mdimg_0_1__"'), r.lessons[0]?.text_content);
+  check('base64: data-URI в text_content НЕ осталось', !r.lessons[0]?.text_content.includes('data:image'), r.lessons[0]?.text_content);
+  check('base64: ложного warning про внешний URL нет',
+    !r.warnings.some(w => w.includes('внешним URL')), r.warnings);
+
+  // Прямой HTML img с data-URI — тоже извлекается
+  const raw = parseCourseMd(`# Урок\n\nТекст.\n\n<img src="data:image/png;base64,${PNG_B64}" alt="raw">`);
+  check('base64: сырой <img data:…> извлечён', raw.lessons[0]?.images.length === 1 && raw.lessons[0].images[0].alt === 'raw', raw.lessons[0]?.images);
+
+  // Две картинки в уроке — индексы 1 и 2, плейсхолдеры разные
+  const two = parseCourseMd(`# Урок\n\n![a](data:image/png;base64,${PNG_B64})\n\n![b](data:image/png;base64,${PNG_B64})`);
+  check('base64: две картинки — индексы 1,2',
+    two.lessons[0]?.images.length === 2 && two.lessons[0].images[0].index === 1 && two.lessons[0].images[1].index === 2,
+    two.lessons[0]?.images);
+  check('base64: плейсхолдеры разные',
+    two.lessons[0]?.text_content.includes('__mdimg_0_1__') && two.lessons[0].text_content.includes('__mdimg_0_2__'),
+    two.lessons[0]?.text_content);
+
+  // Смешанный случай: data-URI + внешний URL — warning про внешний остаётся
+  const mixed = parseCourseMd(`# Урок\n\n![a](data:image/png;base64,${PNG_B64})\n\n![ext](https://example.com/x.png)`);
+  check('base64+внешняя: warning про внешний URL есть',
+    mixed.warnings.some(w => w.includes('внешним URL')), mixed.warnings);
+  check('base64+внешняя: data-URI извлечена', mixed.lessons[0]?.images.length === 1, mixed.lessons[0]?.images);
+
+  // data-URI в преамбуле НЕ обрабатывается (ограничение §10) — sanitize вырезает
+  const preamble = parseCourseMd(`Описание с ![c](data:image/png;base64,${PNG_B64}) картинкой.\n\n# Урок\n\nТекст.`);
+  check('base64 в преамбуле: у уроков images пуст', preamble.lessons[0]?.images.length === 0, preamble.lessons[0]?.images);
+}
+
 // ─── Итог ──────────────────────────────────────────────────────────────────
 console.log(`\nmdCourseImport: ${passed} passed, ${failed} failed`);
 process.exit(failed > 0 ? 1 : 0);
