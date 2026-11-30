@@ -67,6 +67,43 @@
   кнопок/теста). Тесты: `src/tests/mdCourseImport.test.ts` (парсер, 78 проверок),
   `src/tests/mdCourseImportEndpoint.test.ts` (живой API, после деплоя),
   фронт `importmd.smoke.test.tsx`.
+- ✅ **ТЗ-219 v3** (2026-12-01, backend 2c08b59 + web 8.6.129; импорт MD с
+  base64-картинками): лимит import-md 1 → **50 МБ** + рейт-лимит
+  `lmsUploadLimiter` (20/час, общий с /content-image). Двухпроходная схема:
+  **проход 1** (синхронный, внутри `parseCourseMd`) — `<img src="data:…">`
+  заменяется плейсхолдером `/media/content/__mdimg_<l>_<n>__` (проходит
+  sanitize), сырые data-URI собираются в `images[]` урока; `md.validateLink`
+  переопределён — все `data:image/*` доезжают до extract (иначе svg
+  оставался сырым текстом); `parsed.errors → 400` **до любой записи в
+  storage** (критерий «storage чист при 400» — по построению).
+  **Проход 2** (`services/education/mdImportImages.ts`, async, после
+  валидации): строгий base64 (алфавит + round-trip — `Buffer.from` мусор
+  не отвергает), нормализация общим с `/content-image` хелпером
+  `contentImage.ts: normalizeContentImage` (magic bytes, EXIF strip,
+  50 Мпикс, ≤1600px q82; поведение роута не изменилось), дедупликация
+  sha256[:32] нормализованного буфера → детерминированный
+  `/media/content/<hash>.<ext>` + `driver.exists()` (новый контракт
+  драйвера; s3-реализация обязана повторить) → статус `duplicate` без
+  записи. `dry_run` отдаёт `images[]` (ok/duplicate/broken+reason) и
+  пишет картинки в storage (в БД — по-прежнему ни одного INSERT); реальный
+  импорт с битыми без `skip_broken` → **409** с перечнем; `skip_broken=true`
+  → плейсхолдеры битых вырезаются (+пустые `<p>`), warning на каждую.
+  Фронт `ImportMdModal`: блок битых (урок/индекс/alt/причина) + кнопки
+  «Прервать» / «Импортировать без этих картинок» (тот же экран и по 409).
+  Аналитика/ответ: `images[]` в превью и в итоговом ответе импорта.
+  Регламент MD — **v1.4** (раздел 7.1 «Изображения»); офлайн-валидатор
+  `scripts/validate_course_md.py` (data:image jpeg/png/webp — INFO,
+  прочие data: — WARNING «будет предложено вырезать»).
+  Ограничения: отмена после dry_run оставляет орфан-файлы; хеш-имена
+  зависят от версии sharp/libvips (апгрейд → новые хеши для тех же
+  картинок); base64 вне тела урока (преамбула, директивы) не обрабатывается.
+  Тесты: парсер +13 (94 всего), `src/tests/mdImportImages.tz219.test.ts`
+  (25 проверок, временный UPLOADS_DIR). Живые проверки на проде: dry_run
+  ok/duplicate/broken, 409, skip_broken (в text_content ни одного
+  data:image — SQL), повтор без дублей, раздача 200, 400 без записи в
+  storage, 97 МБ → 413 (через Caddy — лимита тела нет), 49 МБ → реальный
+  импорт 90 уроков за ~12 с. RAM-риск (memoryStorage ~3–4x файла) принят;
+  available на VDS ~1 ГБ.
 - ✅ **ТЗ-191** (экспорт курса/урока в MD, backend + frontend): конвертер
   `services/education/mdCourseExport.ts` (turndown + turndown-plugin-gfm,
   HTML→MD): преамбула-текст, `# ` заголовки, frontmatter `---`, `:::chart`,
