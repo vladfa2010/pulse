@@ -1605,3 +1605,33 @@ ReviewPage (паттерн div>Link+button-sibling; standalone .hl-note-del;
 при удалении). Backend не менялся (DELETE с ТЗ-237).
 - Регрессии ТЗ-234/235/236 тимлидом не обнаружены (трекер с гардом, лок,
   rm_page, тап-зоны, memo SafeHtmlContent).
+
+**ТЗ-240 (2026-12-01, web 8.6.127):** удаление заметок переведено на
+undo-паттерн (мгновенный DELETE ТЗ-238 заменён; диалог-подтверждение
+отклонён владельцем). Тап по корзине → карточка тает на месте (`.dying`,
+opacity .32, остаётся в DOM), DELETE откладывается на 5000 мс, тост
+«Выделение удалено / Можно вернуть в течение 5 сек» с кнопкой «Отменить»
+и полосой таймера (2px, #00D4FF, 100%→0 за 5 с, CSS-анимация hl-undo-bar).
+Из списка карточка уходит только после фактически успешного DELETE.
+- Хук `fe/src/hooks/useUndoableDelete.ts` — единственное место таймеров:
+  `scheduleDelete(id, {surface, onDeleted, onRestored})`; очередь «один
+  тост» (новый scheduleDelete флашит предыдущий DELETE немедленно); flush
+  на unmount/beforeunload/visibilitychange→hidden прямым
+  `fetch(..., {method:'DELETE', keepalive:true})`; guard от setState после
+  unmount. Хук отдаёт `deletingIds`/`restoredIds` (подсветка возврата
+  `.hl-restored` ~1 с).
+- Toast.tsx расширен rich-вариантом (иконка-круг, заголовок+подпись,
+  action-кнопка, duration, timerBar); `push` принимает string|RichToastInput
+  и возвращает id, `remove` в контексте; вызовы `toast('...')` не тронуты.
+  z-index тост-стека 200→500 (виден над читалкой).
+- Точки: CoursePage/Profile/ReviewPage (dim-in-place вместо оптимистичного
+  фильтра; preventDefault навигации на dying; счётчик «Все заметки (N)» и
+  кросс-таб «Сегодня» — в onDeleted) и поповер HighlightLayer (mark уходит
+  оптимистично, undo возвращает через новый проп onRestored → LessonPage
+  re-add в highlights; surface 'lesson_popover').
+- Аналитика смещена: `hl_deleted` = фактический DELETE (не тап);
+  новое событие `hl_delete_undone{surface}`. Падение hl_deleted на величину
+  undo — ожидаемо.
+- Backend не менялся. Тесты notesdelete переписаны под undo (7 сценариев,
+  fake timers; legacy-тесты CoursePage/LessonPage получили мок
+  components/Toast).
