@@ -19,7 +19,6 @@
 import { Router, Request, Response } from 'express';
 import multer from 'multer';
 import crypto from 'crypto';
-import sharp from 'sharp';
 import fileType from 'file-type';
 
 import { query, pool } from '../config/db';
@@ -1436,7 +1435,15 @@ router.post('/courses/:id/import-md', uploadMw(mdImportUpload, 'file'), h(async 
   // ТЗ-219 проход 2: декодирование base64 → нормализация → дедупликация →
   // storage. Выполняется и при dry_run (иначе отчёт о битых невозможен, §6.1);
   // в БД — по-прежнему ни одного INSERT до подтверждения.
-  const imagesReport = await processLessonImages(parsed.lessons);
+  // Ревью ТЗ-219 (минор 1): StorageError (507 нет места и т.п.) — с его
+  // статусом и сообщением, а не generic 500 (как у /content-image).
+  let imagesReport;
+  try {
+    imagesReport = await processLessonImages(parsed.lessons);
+  } catch (err: any) {
+    if (err instanceof StorageError) return fail(res, err.status, err.message);
+    throw err;
+  }
   const brokenImages = imagesReport.filter(r => r.status === 'broken');
 
   const kindOf = (l: { video_embed_url: string | null; text_content: string }) =>
@@ -1491,6 +1498,15 @@ router.post('/courses/:id/import-md', uploadMw(mdImportUpload, 'file'), h(async 
       if (lesson && draft) removeBrokenImage(lesson, draft.placeholder);
       parsed.warnings.push(`Урок "${b.lesson}": картинка ${b.index} вырезана (${b.reason})`);
     }
+    // Ревью ТЗ-219 (минор 3): урок, состоявший только из битой картинки,
+    // после вырезания пуст — пропускаем (дух ТЗ-159 «ученику не к чему
+    // переходить»). Детерминировано для того же файла → ключи идемпотентности
+    // стабильны между повторами.
+    parsed.lessons = parsed.lessons.filter((l) => {
+      const empty = !l.text_content.replace(/<[^>]+>/g, '').trim() && !l.video_embed_url;
+      if (empty) parsed.warnings.push(`Урок "${l.title}": после вырезания картинок не осталось содержимого — урок пропущен`);
+      return !empty;
+    });
   }
 
   // Идемпотентность: ключ урока = md-import:<sha256 файла>:<индекс>

@@ -98,24 +98,36 @@ function parseAttrs(rest: string): Record<string, string> {
 }
 
 // ТЗ-219 (проход 1, двухпроходная схема v3): <img src="data:…"> в отрендеренном
-// HTML заменяется на стабильный плейсхолдер /media/content/__mdimg_<l>_<n>__
+// HTML заменяется на стабильный плейсхолдер /media/content/__mdimg_<salt>_<l>_<n>__
 // (проходит sanitize — он проверяет только startsWith('/media/')), а сырые
 // data-URI уезжают в результат. Декодирование/sharp/storage — во 2-м проходе
 // (mdImportImages.ts) ПОСЛЕ валидации формата: parsed.errors → 400, и в storage
 // при этом не записано ничего (критерий 6 — по построению).
 // Синхронно: parseCourseMd остаётся чистым синхронным парсером.
-const DATA_IMG_RE = /<img\b[^>]*\bsrc="(data:[^"]*)"[^>]*>/gi;
+// Ревью ТЗ-219: salt на вызов — юзерский текст с «__mdimg_…» не пересечётся
+// с нашими плейсхолдерами (подстановка путей идёт по точному совпадению);
+// src в одинарных кавычках (сырой html) — тоже извлекаем.
+const DATA_IMG_RE = /<img\b[^>]*\bsrc=(["'])(data:[^"']*)\1[^>]*>/gi;
 
-function extractDataUriImages(html: string, lessonIdx: number): { html: string; images: MdImageDraft[] } {
+function extractDataUriImages(html: string, lessonIdx: number, salt: string): { html: string; images: MdImageDraft[] } {
   const images: MdImageDraft[] = [];
-  const out = html.replace(DATA_IMG_RE, (tag, dataUri: string) => {
+  const out = html.replace(DATA_IMG_RE, (_tag, _q: string, dataUri: string) => {
     const index = images.length + 1;
+    const tag = _tag;
     const altM = tag.match(/\balt="([^"]*)"/i);
-    const placeholder = `/media/content/__mdimg_${lessonIdx}_${index}__`;
+    const placeholder = `/media/content/__mdimg_${salt}_${lessonIdx}_${index}__`;
     images.push({ index, alt: altM ? altM[1] : '', dataUri, placeholder });
     return `<img src="${placeholder}">`;
   });
   return { html: out, images };
+}
+
+// Ревью ТЗ-219 (миноры 4/5): img без src (sanitize снял внешний URL/непонятный
+// data:) и опустевшие после этого <p> — мусор в тексте урока/описания; чистим.
+function stripSrclessImages(html: string): string {
+  return html
+    .replace(/<img(?![^>]*\ssrc=)[^>]*>/g, '')
+    .replace(/<p>\s*<\/p>/g, '');
 }
 
 // Строго построчно: H1 с пробелом — разделитель; `#` без пробела — не заголовок;
@@ -382,6 +394,8 @@ function parseFrontmatter(
 export function parseCourseMd(source: string): MdParseResult {
   const errors: string[] = [];
   const warnings: string[] = [];
+  // ТЗ-219 (ревью): соль плейсхолдеров картинок — уникальна на вызов парсера
+  const imgSalt = Math.random().toString(36).slice(2, 8);
 
   const normalized = source.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
   if (!normalized.trim()) {
@@ -403,7 +417,7 @@ export function parseCourseMd(source: string): MdParseResult {
     if (/^\s*:::/m.test(preamble)) {
       warnings.push('Директивы ::: в описании курса не поддерживаются — оставлены текстом');
     }
-    const sanitized = sanitizeLessonHtml(renderMd(preamble));
+    const sanitized = stripSrclessImages(sanitizeLessonHtml(renderMd(preamble)));
     if (sanitized.trim()) {
       courseDescription = sanitized;
     } else {
@@ -443,8 +457,8 @@ export function parseCourseMd(source: string): MdParseResult {
 
     const withCharts = replaceChartDirectives(bodyMd, warn);
     // ТЗ-219 проход 1: data-URI картинки → плейсхолдеры + images[] (до sanitize)
-    const extracted = extractDataUriImages(renderMd(withCharts), i);
-    const textContent = sanitizeLessonHtml(extracted.html);
+    const extracted = extractDataUriImages(renderMd(withCharts), i, imgSalt);
+    const textContent = stripSrclessImages(sanitizeLessonHtml(extracted.html));
 
     // ТЗ-159 Задача 2 п.10: картинки с ВНЕШНИМ URL вырезает sanitize (допустимы
     // только /media/…, data-URI к этому моменту уже в плейсхолдерах ТЗ-219).

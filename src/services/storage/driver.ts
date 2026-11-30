@@ -577,6 +577,7 @@ export default {
   putBufferQuarantine,
   moveToKind,
   removeFile,
+  exists,
   listFiles,
   listTrash,
   restoreFile,

@@ -151,6 +151,21 @@ def main(path):
                 err(f'{where}: незакрытый блок :::test')
             if len(re.findall(r'(?m)^\s*- \(x\)', body, re.I)) < 1:
                 err(f'{where}: в :::test нет правильного ответа (x)')
+            pm = re.search(r'(?m)^\s*:::test\b[^\n]*\bpass=(\S+)', body)
+            if pm:
+                v = pm.group(1).strip('"')
+                if not re.match(r'^\d+$', v) or not (1 <= int(v) <= 100):
+                    err(f'{where}: pass — целое число 1..100')
+
+        # Пустой урок: тело без frontmatter и директив пусто, видео нет
+        body_wo = body
+        fm2 = re.match(r'^\s*---\n[\s\S]*?\n---\n', body_wo)
+        if fm2:
+            body_wo = body_wo[fm2.end():]
+        body_wo = re.sub(r'(?ms)^\s*:::test\b.*?^\s*:::\s*$', '', body_wo)
+        body_wo = re.sub(r'(?m)^\s*:::(button|chart)\b.*$', '', body_wo)
+        if not body_wo.strip() and not re.search(r'(?m)^\s*video_url\s*:', body):
+            err(f'{where}: пустой (нет ни текста, ни видео)')
 
         # Картинки markdown и html
         for m in re.finditer(r'!\[[^\]]*\]\(([^)\s]+)[^)]*\)', body):

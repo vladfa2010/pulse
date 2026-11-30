@@ -275,7 +275,7 @@ function check(name: string, cond: boolean, detail?: any) {
   check('base64: alt сохранён в images', r.lessons[0]?.images[0]?.alt === 'схема order book', r.lessons[0]?.images[0]);
   check('base64: dataUri сохранён для прохода 2', r.lessons[0]?.images[0]?.dataUri.startsWith('data:image/png;base64,'), r.lessons[0]?.images[0]?.dataUri?.slice(0, 30));
   check('base64: в text_content плейсхолдер /media/content/__mdimg_',
-    r.lessons[0]?.text_content.includes('src="/media/content/__mdimg_0_1__"'), r.lessons[0]?.text_content);
+    /src="\/media\/content\/__mdimg_[a-z0-9]+_0_1__"/.test(r.lessons[0]?.text_content || ''), r.lessons[0]?.text_content);
   check('base64: data-URI в text_content НЕ осталось', !r.lessons[0]?.text_content.includes('data:image'), r.lessons[0]?.text_content);
   check('base64: ложного warning про внешний URL нет',
     !r.warnings.some(w => w.includes('внешним URL')), r.warnings);
@@ -290,7 +290,7 @@ function check(name: string, cond: boolean, detail?: any) {
     two.lessons[0]?.images.length === 2 && two.lessons[0].images[0].index === 1 && two.lessons[0].images[1].index === 2,
     two.lessons[0]?.images);
   check('base64: плейсхолдеры разные',
-    two.lessons[0]?.text_content.includes('__mdimg_0_1__') && two.lessons[0].text_content.includes('__mdimg_0_2__'),
+    /__mdimg_[a-z0-9]+_0_1__/.test(two.lessons[0]?.text_content || '') && /__mdimg_[a-z0-9]+_0_2__/.test(two.lessons[0]?.text_content || ''),
     two.lessons[0]?.text_content);
 
   // Смешанный случай: data-URI + внешний URL — warning про внешний остаётся
@@ -302,6 +302,17 @@ function check(name: string, cond: boolean, detail?: any) {
   // data-URI в преамбуле НЕ обрабатывается (ограничение §10) — sanitize вырезает
   const preamble = parseCourseMd(`Описание с ![c](data:image/png;base64,${PNG_B64}) картинкой.\n\n# Урок\n\nТекст.`);
   check('base64 в преамбуле: у уроков images пуст', preamble.lessons[0]?.images.length === 0, preamble.lessons[0]?.images);
+
+  // Ревью ТЗ-219 (минор 4): сырой img с одинарными кавычками — тоже извлекается
+  const sq = parseCourseMd(`# Урок\n\nТекст.\n\n<img src='data:image/png;base64,${PNG_B64}'>`);
+  check('base64: src в одинарных кавычках извлечён', sq.lessons[0]?.images.length === 1, sq.lessons[0]?.images);
+  check('base64: одинарные кавычки — data-URI не осталось', !sq.lessons[0]?.text_content.includes('data:image'), sq.lessons[0]?.text_content);
+
+  // Ревью ТЗ-219 (минор 5): img без src (внешний URL снят sanitize) не оставляет мусор
+  const ext = parseCourseMd('# Урок\n\nДо.\n\n![x](https://example.com/x.png)\n\nПосле.');
+  check('внешняя: пустого <img> нет', !/<img/.test(ext.lessons[0]?.text_content || ''), ext.lessons[0]?.text_content);
+  check('внешняя: пустого <p></p> нет', !/<p>\s*<\/p>/.test(ext.lessons[0]?.text_content || ''), ext.lessons[0]?.text_content);
+  check('внешняя: текст вокруг остался', (ext.lessons[0]?.text_content || '').includes('До.') && (ext.lessons[0]?.text_content || '').includes('После.'), ext.lessons[0]?.text_content);
 }
 
 // ─── Итог ──────────────────────────────────────────────────────────────────
