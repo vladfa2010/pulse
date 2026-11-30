@@ -542,6 +542,12 @@ router.post('/users/:id/change-plan', adminMiddleware, async (req: AuthRequest, 
 
     logAdminChangedPlan(req.user!.userId, targetUserId, previousPlan, planId, frozenTags).catch(() => {});
 
+    // ПРАВКА-2 к ТЗ-197: админская выдача идёт мимо activateSubscription —
+    // крючок автовыдачи ссылки в Клуб вызываем и здесь (fire-and-forget)
+    void import('../services/club')
+      .then(m => m.maybeAutoInviteToClub(targetUserId, planId))
+      .catch(() => {});
+
     res.json({
       success: true,
       previousPlan,
@@ -598,6 +604,15 @@ router.post('/users/:id/extend-subscription', adminMiddleware, async (req: AuthR
        WHERE id = $2`,
       [newExpiresAt.toISOString(), targetUserId]
     );
+
+    // ПРАВКА-2 к ТЗ-197: продление админом — тоже сценарий возврата в Клуб
+    // (план не меняется — читаем текущий; fire-and-forget)
+    void (async () => {
+      const { getUserSubscription } = await import('../services/subscription');
+      const { maybeAutoInviteToClub } = await import('../services/club');
+      const sub = await getUserSubscription(targetUserId);
+      if (sub?.plan) await maybeAutoInviteToClub(targetUserId, sub.plan);
+    })().catch(() => {});
 
     await query(
       `DELETE FROM subscription_notifications_sent

@@ -451,6 +451,14 @@ export async function activateSubscription(
       [userId, planId, now.toISOString(), newExpires.toISOString(), paymentId]
     );
   }
+
+  // ПРАВКА-2 к ТЗ-197: автовыдача ссылки в Клуб при оплате/продлении тарифа
+  // с club_access — fire-and-forget (оплата не падает из-за Telegram).
+  // Динамический импорт: club.ts уже импортирует subscription.ts — статический
+  // импорт создал бы цикл.
+  void import('./club')
+    .then(m => m.maybeAutoInviteToClub(userId, planId))
+    .catch(() => {});
 }
 
 // ─── Atomic payment activation (prevents double-charge / double-activation) ─

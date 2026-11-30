@@ -15,6 +15,7 @@ import { hasFeature, withUserLock, getUserSubscription, getPlanById, GRACE_PERIO
 import {
   kickClubMember,
   revokeClubInviteLink,
+  createClubInviteLink,
   getClubMemberStatus,
   getClubMemberCount,
   sendTelegramMessage,
@@ -23,6 +24,7 @@ import { notifyAdminsSystemAlert } from './adminAlerts';
 import {
   logClubJoined,
   logClubKicked,
+  logClubInviteIssued,
 } from './activityLog';
 
 // Пока env не задан, контур деградирует мягко: статус/eligible работают,
@@ -404,4 +406,61 @@ export async function reconcileClubMembership(row: ClubMembershipRow): Promise<C
     return { ...row, status: 'left', kick_reason: 'manual_leave' };
   }
   return row;
+}
+
+/**
+ * =============================================================================
+ * ПРАВКА-2 к ТЗ-197 — автовыдача ссылки в Клуб в личку TG при оплате/продлении
+ * =============================================================================
+ *
+ * Fire-and-forget крючок из activateSubscription (вебхук ЮKassa, автопродления,
+ * demo-confirm) и админских выдач (change-plan / extend-subscription — они идут
+ * своими UPDATE мимо activateSubscription, вызов добавлен и там).
+ * Все «нет» — тихие выходы; ошибки наружу не бросаем: оплата не должна падать
+ * из-за Telegram. Ссылка не ушла (TG API недоступен) — юзер заберёт её в ЛК.
+ */
+export async function maybeAutoInviteToClub(userId: string, planId: string): Promise<void> {
+  try {
+    // 1. У плана есть club_access? Нет → выход (base/premium — тишина).
+    const plan = await getPlanById(planId);
+    if (!plan?.features?.['club_access']) return;
+    // 2. Мягкая деградация без env.
+    if (!isClubConfigured()) return;
+    // 3. TG привязан? Нет → выход (путь через ЛК остаётся).
+    const ch = await query(
+      `SELECT target FROM user_channels WHERE user_id = $1 AND channel = 'telegram' AND is_active = TRUE`,
+      [userId]
+    );
+    const chatId = ch.rows[0]?.target;
+    if (!chatId) return;
+    // 4-5. Состояние членства: member — не спамим при каждом автопродлении;
+    // manual_leave — человек сам вышел, не затаскиваем обратно. Кикнутые
+    // (subscription_expired/invite_expired/feature_disabled/admin) — выдаём:
+    // возврат после кика админом виден по журналу, кикнет ещё раз при нужде.
+    const m = await query(
+      `SELECT status, kick_reason, joined_at, invite_link FROM telegram_club_members WHERE user_id = $1`,
+      [userId]
+    );
+    const row = m.rows[0];
+    if (row?.status === 'member') return;
+    if (row?.status === 'left' && row?.kick_reason === 'manual_leave') return;
+    // 6. Новая персональная ссылка. Мы мимо POST /invite — старую отзываем явно.
+    if (row?.invite_link) {
+      await revokeClubInviteLink(row.invite_link).catch(() => {});
+    }
+    const link = await createClubInviteLink(userId.slice(0, 8));
+    if (!link) return;
+    await upsertClubInvite(userId, link);
+    await logClubInviteIssued(userId).catch(() => {});
+    const firstTime = !row?.joined_at;
+    const text = firstTime
+      ? '🎉 Подписка PULSE Club активна!\nДобро пожаловать в Клуб — закрытый чат ждёт, вступление в один тап:'
+      : '🎉 Подписка PULSE Club активна!\nЗакрытый чат Клуба ждёт — вступление в один тап:';
+    await sendTelegramMessage(chatId, text, 'HTML', {
+      inline_keyboard: [[{ text: firstTime ? 'Вступить в Клуб' : 'Вернуться в Клуб', url: link }]],
+    });
+    console.log(`[Club] auto-invite sent: user=${userId} (${firstTime ? 'first purchase' : 'return/renewal'})`);
+  } catch (err: any) {
+    console.error('[Club] maybeAutoInviteToClub failed:', err.message);
+  }
 }
