@@ -266,6 +266,13 @@ export async function buildBuckets(
     exclude.push({ start: b.start, end: b.end });
   }
 
+  // ТЗ-229 (v2.0): окна суток — по УБЫВАНИЮ range_start (newest-first, лента
+  // «что пропустил»). Исходный порядок гарантированно возрастающий
+  // (closedBucketsSince), поэтому reverse() безопасен. Применяем ТОЛЬКО к
+  // сегменту суток: у older range_start=null, сортировка всего массива
+  // сломалась бы. exclude (фильтр живой выборки) НЕ разворачиваем.
+  buckets.reverse();
+
   // корешок «Вчера»: непрочитанные старше 24ч, опубликованные позже просмотра sentinel
   const olderEnd = dayAgo;
   const op: unknown[] = [];
@@ -296,7 +303,9 @@ export async function buildBuckets(
       topNews(tagIds, null, olderEnd),
       viralStories(tagIds, null, olderEnd),
     ]);
-    buckets.unshift({
+    // ТЗ-229 (v2.0): older — ВСЕГДА последним (архивный хвост), был unshift
+    // (первым) — явная правка текущего поведения, критерии 1-2 ТЗ
+    buckets.push({
       key: 'older',
       label: LABELS.older,
       range_start: null,
