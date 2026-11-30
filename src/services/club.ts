@@ -454,12 +454,14 @@ export async function maybeAutoInviteToClub(userId: string, planId: string): Pro
     await logClubInviteIssued(userId).catch(() => {});
     const firstTime = !row?.joined_at;
     const text = firstTime
-      ? '🎉 Подписка PULSE Club активна!\nДобро пожаловать в Клуб — закрытый чат ждёт, вступление в один тап:'
+      ? '🎉 Подписка PULSE Club активна!\nДобро пожаловать в Клуб! Закрытый чат ждёт — вступление в один тап:'
       : '🎉 Подписка PULSE Club активна!\nЗакрытый чат Клуба ждёт — вступление в один тап:';
-    await sendTelegramMessage(chatId, text, 'HTML', {
+    const sent = await sendTelegramMessage(chatId, text, 'HTML', {
       inline_keyboard: [[{ text: firstTime ? 'Вступить в Клуб' : 'Вернуться в Клуб', url: link }]],
     });
-    console.log(`[Club] auto-invite sent: user=${userId} (${firstTime ? 'first purchase' : 'return/renewal'})`);
+    // ревью ПРАВКИ-2 (минор 2): лог по факту отправки — sendTelegramMessage
+    // возвращает false при недоступном TG, «sent» в логе врал бы мониторингу
+    console.log(`[Club] auto-invite ${sent ? 'sent' : 'NOT delivered (TG unavailable, ссылка в ЛК)'}: user=${userId} (${firstTime ? 'first purchase' : 'return/renewal'})`);
   } catch (err: any) {
     console.error('[Club] maybeAutoInviteToClub failed:', err.message);
   }
