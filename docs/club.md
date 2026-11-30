@@ -74,6 +74,23 @@ membership: 'none'|'invited'|'member'|'kicked', joinedAt, kickReason, channelUrl
 **Ленивая сверка**: `GET /status` для `member` сверяется с реальным членством
 через `getChatMember` — расхождение правится на `left`.
 
+**Автовыдача ссылки при оплате/продлении** (ПРАВКА-2 к ТЗ-197, 2026-12-01):
+`maybeAutoInviteToClub(userId, planId)` — fire-and-forget из конца
+`activateSubscription` (вебхук ЮKassa, автопродления, demo-confirm; динамический
+импорт — club↔subscription цикл) и из админских change-plan /
+extend-subscription (они идут своими UPDATE мимо activateSubscription).
+Гейты по порядку, все «нет» — тихие выходы: (1) у плана `features.club_access`;
+(2) `isClubConfigured()`; (3) TG привязан (`user_channels`, иначе путь через ЛК);
+(4) не `member` (не спамим при каждом автопродлении); (5) не `left`+`manual_leave`
+(сам вышел — не затаскиваем; кикнутые по любой причине, включая `admin`, —
+выдаём: повторный кик виден по журналу). Выдача: старая ссылка отзывается явно
+(мы мимо `POST /invite`), новая персональная + `upsertClubInvite` (статус
+`invited`) + `logClubInviteIssued` + сообщение в личку с url-кнопкой
+(«Вступить в Клуб» при первой покупке / «Вернуться в Клуб» при возврате —
+ветка по `joined_at IS NULL`). Ошибки TG не роняют оплату; ссылка не ушла —
+юзер заберёт её в ЛК как раньше. Кик при истечении и мгновенный кик при входе
+без доступа НЕ меняются.
+
 ## 5. Деградация без настройки
 
 Без `TELEGRAM_CLUB_CHAT_ID` (не создан канал/не прописан env):
