@@ -1632,6 +1632,9 @@ opacity .32, остаётся в DOM), DELETE откладывается на 50
 - Аналитика смещена: `hl_deleted` = фактический DELETE (не тап);
   новое событие `hl_delete_undone{surface}`. Падение hl_deleted на величину
   undo — ожидаемо.
-- Backend не менялся. Тесты notesdelete переписаны под undo (7 сценариев,
+- Backend не менялся. Тесты notesdelete переписаны под undo (8 сценариев,
   fake timers; legacy-тесты CoursePage/LessonPage получили мок
   components/Toast).
+- Ревью тимлида (web 8.6.128): guard повторного scheduleDelete того же id
+  (двойной DELETE → ложный тост ошибки), таймеры hl-restored per-id,
+  снятие тоста при keepalive-flush, hl_deleted до mounted-guard.
