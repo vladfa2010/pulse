@@ -104,6 +104,18 @@
   storage, 97 МБ → 413 (через Caddy — лимита тела нет), 49 МБ → реальный
   импорт 90 уроков за ~12 с. RAM-риск (memoryStorage ~3–4x файла) принят;
   available на VDS ~1 ГБ.
+  Ревью тимлида (backend c76ed78, web 8.6.130): StorageError прохода 2 →
+  fail(status, message) вместо generic 500; соль в плейсхолдерах
+  `__mdimg_<salt>_l_n` (юзерский текст не пересечётся); урок, опустевший
+  после вырезания битых, пропускается с warning; img с одинарными
+  кавычками извлекается; img без src + пустые `<p>` вычищаются из текста
+  урока и описания; exists() в default-экспорте driver; валидатор ловит
+  пустой урок и pass вне 1..100; фронт — фикс smoke-теста под сигнатуру
+  runMdImport(courseId, file, skipBroken) + тост «Вырезано битых
+  картинок: N». Известное исключение принципа «в БД data-URI не
+  остаётся»: data-URI внутри ```-fence остаётся текстом кода (осмысленно
+  для автора). Фоллоу-апы в бэклоге ТЗ-239: таймаут postForm 120 с на
+  50-МБ импорты, теоретическая гонка exists→putBuffer.
 - ✅ **ТЗ-191** (экспорт курса/урока в MD, backend + frontend): конвертер
   `services/education/mdCourseExport.ts` (turndown + turndown-plugin-gfm,
   HTML→MD): преамбула-текст, `# ` заголовки, frontmatter `---`, `:::chart`,
