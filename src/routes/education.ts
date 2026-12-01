@@ -535,6 +535,29 @@ router.get('/courses/:slug', optionalAuth, h(async (req, res) => {
     tenureDays = await subscriptionTenureDays(userId!);
   }
 
+  // Прогресс записанного + множество пройденных уроков для программы (ТЗ-242).
+  // Один запрос к lesson_progress на карточку: считаем и список completed, и прогресс.
+  let progress: { completed_lessons: number; total_lessons: number; percent: number } | null = null;
+  const completedLessonIds = new Set<string>();
+  if (enrollment && userId) {
+    const progR = await query(
+      `SELECT lp.lesson_id FROM lesson_progress lp
+         JOIN course_lessons cl ON cl.id = lp.lesson_id
+        WHERE lp.user_id = $1 AND cl.course_id = $2 AND lp.completed_at IS NOT NULL`,
+      [userId, c.id],
+    );
+    for (const r of progR.rows) {
+      completedLessonIds.add(String(r.lesson_id));
+    }
+    const completed = completedLessonIds.size;
+    const total = lessonsR.rows.length;
+    progress = {
+      completed_lessons: completed,
+      total_lessons: total,
+      percent: total > 0 ? Math.round((completed / total) * 100) : 0,
+    };
+  }
+
   const program = lessonsR.rows.map((l: any) => {
     let lockedByDrip = false;
     let unlockInDays: number | null = null;
@@ -603,29 +626,6 @@ router.get('/courses/:slug', optionalAuth, h(async (req, res) => {
     // только для monthly-тарифов (помесячную конверсию годовых не считаем:
     // ложная цена хуже её отсутствия)
     .map((p: any) => ({ id: p.id, name: p.name, price: Number(p.price), billing_frequency: p.billing_frequency }));
-
-  // Прогресс записанного + множество пройденных уроков для программы (ТЗ-242).
-  // Один запрос к lesson_progress на карточку: считаем и список completed, и прогресс.
-  let progress: { completed_lessons: number; total_lessons: number; percent: number } | null = null;
-  const completedLessonIds = new Set<string>();
-  if (enrollment && userId) {
-    const progR = await query(
-      `SELECT lp.lesson_id FROM lesson_progress lp
-         JOIN course_lessons cl ON cl.id = lp.lesson_id
-        WHERE lp.user_id = $1 AND cl.course_id = $2 AND lp.completed_at IS NOT NULL`,
-      [userId, c.id],
-    );
-    for (const r of progR.rows) {
-      completedLessonIds.add(String(r.lesson_id));
-    }
-    const completed = completedLessonIds.size;
-    const total = lessonsR.rows.length;
-    progress = {
-      completed_lessons: completed,
-      total_lessons: total,
-      percent: total > 0 ? Math.round((completed / total) * 100) : 0,
-    };
-  }
 
   const tagsR = await query(
     `SELECT ct.tag_id, udt.tag_name FROM course_tags ct
