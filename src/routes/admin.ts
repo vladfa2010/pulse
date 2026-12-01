@@ -29,7 +29,7 @@ import {
 import { listAllFeatures, createFeature, updateFeature } from './features';
 import { getPromoByCode } from '../services/promo';
 import { logAdminChangedPlan, logAdminExtendedSubscription, logUserEvent, logClubManualGrant, logClubManualNotify, logClubManualRevoke, logClubKicked } from '../services/activityLog';
-import { isClubConfigured } from '../services/club'; // TZ-197-club
+import { isClubConfigured, hasClubAccess } from '../services/club'; // TZ-197-club
 import { getClubNotifyChannels, notifyClubUser, CLUB_NOTIFY_CHANNELS } from '../services/clubNotify'; // ТЗ-241
 import type { ClubNotifyChannel } from '../services/clubNotify';
 import { kickClubMember, revokeClubInviteLink } from '../services/telegram'; // TZ-197-club: ручной кик (ban+unban) + отзыв ссылки (правка-1 к v3)
@@ -2336,32 +2336,42 @@ router.post('/club/grant', adminMiddleware, async (req: AuthRequest, res) => {
     }
 
     const existing = await query(
-      `SELECT status FROM telegram_club_members WHERE user_id = $1`,
+      `SELECT status, invite_link FROM telegram_club_members WHERE user_id = $1`,
       [targetUserId]
     );
-    const alreadyMember = existing.rows[0]?.status === 'member';
+    const existingRow = existing.rows[0];
+    const alreadyMember = existingRow?.status === 'member';
+
+    // Перед выдачей узнаём каналы и тариф — если упадёт, БД ещё не тронута.
+    const [notify_channels, tariffHasClub] = await Promise.all([
+      getClubNotifyChannels(targetUserId),
+      hasFeature(targetUserId, 'club_access'),
+    ]);
+
+    // Если юзер раньше был kicked/left, его старая ссылка уже отозвана — чистим её.
+    if (existingRow && ['kicked', 'left'].includes(existingRow.status) && existingRow.invite_link) {
+      await revokeClubInviteLink(existingRow.invite_link).catch(() => {});
+    }
 
     // v2: is_manual=TRUE + manual_revoked_at=NULL — доступ есть, аудит не сносит.
     // Статус 'member' не трогаем, остальные → 'invited' (обычный путь через ЛК).
+    // При переходе из kicked/left очищаем invite_link и обновляем invited_at.
     await query(
-      `INSERT INTO telegram_club_members (user_id, is_manual, manual_revoked_at, status, kick_reason, invited_at, updated_at)
-       VALUES ($1, TRUE, NULL, 'invited', NULL, ${nowSql()}, ${nowSql()})
+      `INSERT INTO telegram_club_members (user_id, is_manual, manual_revoked_at, status, kick_reason, invite_link, invited_at, updated_at)
+       VALUES ($1, TRUE, NULL, 'invited', NULL, NULL, ${nowSql()}, ${nowSql()})
        ON CONFLICT (user_id) DO UPDATE SET
          is_manual = TRUE,
          manual_revoked_at = NULL,
          kick_reason = NULL,
          status = CASE WHEN telegram_club_members.status = 'member' THEN 'member' ELSE 'invited' END,
+         invite_link = CASE WHEN telegram_club_members.status IN ('kicked', 'left') THEN NULL ELSE telegram_club_members.invite_link END,
+         invited_at = CASE WHEN telegram_club_members.status = 'member' THEN telegram_club_members.invited_at ELSE ${nowSql()} END,
          updated_at = ${nowSql()}`,
       [targetUserId]
     );
 
     logClubManualGrant(req.user!.userId, targetUserId).catch(() => {});
     console.log(`[Club] Manual grant admin=${req.user!.userId} target=${targetUserId}`);
-
-    const [notify_channels, tariffHasClub] = await Promise.all([
-      getClubNotifyChannels(targetUserId),
-      hasFeature(targetUserId, 'club_access'),
-    ]);
 
     res.json({ ok: true, userId: targetUserId, alreadyMember, notify_channels, tariffHasClub });
   } catch (err: any) {
@@ -2429,6 +2439,11 @@ router.post('/club/notify', adminMiddleware, async (req: AuthRequest, res) => {
     );
     if (userResult.rows.length === 0) {
       return res.status(404).json({ error: 'user_not_found' });
+    }
+
+    const hasAccess = await hasClubAccess(userId);
+    if (!hasAccess) {
+      return res.status(400).json({ error: 'no_club_access' });
     }
 
     const result = await notifyClubUser({ userId, channels: validChannels });

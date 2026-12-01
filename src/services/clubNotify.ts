@@ -51,8 +51,9 @@ async function getOrCreateClubInviteLink(userId: string): Promise<string | null>
     [userId]
   );
   const existing = row.rows[0];
-  // Если есть непустая ссылка и юзер ещё не вступил — переиспользуем.
-  if (existing?.invite_link && existing.status !== 'member') {
+  // Переиспользуем только активную ссылку в статусе invited.
+  // После kick/left/manual_revoke ссылка отозвана — создаём новую.
+  if (existing?.status === 'invited' && existing.invite_link) {
     return existing.invite_link;
   }
   // Создаём новую: отзываем старую, если была.
