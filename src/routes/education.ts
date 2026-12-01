@@ -557,6 +557,8 @@ router.get('/courses/:slug', optionalAuth, h(async (req, res) => {
       unlock_after_days: l.unlock_after_days,
       locked_by_drip: lockedByDrip,
       unlock_in_days: unlockInDays,
+      // ТЗ-242: флаг пройденности урока (только для записанных; гостям/админам без записи — false).
+      completed: userId && enrollment ? completedLessonIds.has(String(l.id)) : false,
     };
   });
 
@@ -602,16 +604,21 @@ router.get('/courses/:slug', optionalAuth, h(async (req, res) => {
     // ложная цена хуже её отсутствия)
     .map((p: any) => ({ id: p.id, name: p.name, price: Number(p.price), billing_frequency: p.billing_frequency }));
 
-  // Прогресс записанного
+  // Прогресс записанного + множество пройденных уроков для программы (ТЗ-242).
+  // Один запрос к lesson_progress на карточку: считаем и список completed, и прогресс.
   let progress: { completed_lessons: number; total_lessons: number; percent: number } | null = null;
+  const completedLessonIds = new Set<string>();
   if (enrollment && userId) {
     const progR = await query(
-      `SELECT COUNT(*) AS cnt FROM lesson_progress lp
+      `SELECT lp.lesson_id FROM lesson_progress lp
          JOIN course_lessons cl ON cl.id = lp.lesson_id
-        WHERE lp.user_id = $1 AND cl.course_id = $2`,
+        WHERE lp.user_id = $1 AND cl.course_id = $2 AND lp.completed_at IS NOT NULL`,
       [userId, c.id],
     );
-    const completed = Number(progR.rows[0].cnt);
+    for (const r of progR.rows) {
+      completedLessonIds.add(String(r.lesson_id));
+    }
+    const completed = completedLessonIds.size;
     const total = lessonsR.rows.length;
     progress = {
       completed_lessons: completed,
