@@ -92,6 +92,7 @@ export const USER_EVENT_TYPES = [
   'club.joined',
   'club.kicked',
   'club.manual_grant',
+  'club.manual_notify',
   'club.manual_revoke',
   // ТЗ-123: алерты админам — портфели/образование/витрины + антифлуд-фонды
   'position_added',

@@ -133,6 +133,19 @@ export async function logClubManualGrant(adminUserId: string, targetUserId: stri
   return logUserEvent(adminUserId, 'club.manual_grant', { target_user_id: targetUserId });
 }
 
+export async function logClubManualNotify(
+  adminUserId: string,
+  targetUserId: string,
+  channels: string[],
+  result: Record<string, any>,
+): Promise<void> {
+  return logUserEvent(adminUserId, 'club.manual_notify', {
+    target_user_id: targetUserId,
+    channels,
+    result,
+  });
+}
+
 export async function logClubManualRevoke(adminUserId: string, targetUserId: string): Promise<void> {
   return logUserEvent(adminUserId, 'club.manual_revoke', { target_user_id: targetUserId });
 }

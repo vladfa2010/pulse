@@ -24,11 +24,14 @@ import {
   invalidatePlansCache,
   PLAN_BILLING_DAYS,
   addBillingPeriod,
+  hasFeature,
 } from '../services/subscription';
 import { listAllFeatures, createFeature, updateFeature } from './features';
 import { getPromoByCode } from '../services/promo';
-import { logAdminChangedPlan, logAdminExtendedSubscription, logUserEvent, logClubManualGrant, logClubManualRevoke, logClubKicked } from '../services/activityLog';
+import { logAdminChangedPlan, logAdminExtendedSubscription, logUserEvent, logClubManualGrant, logClubManualNotify, logClubManualRevoke, logClubKicked } from '../services/activityLog';
 import { isClubConfigured } from '../services/club'; // TZ-197-club
+import { getClubNotifyChannels, notifyClubUser, CLUB_NOTIFY_CHANNELS } from '../services/clubNotify'; // ТЗ-241
+import type { ClubNotifyChannel } from '../services/clubNotify';
 import { kickClubMember, revokeClubInviteLink } from '../services/telegram'; // TZ-197-club: ручной кик (ban+unban) + отзыв ссылки (правка-1 к v3)
 import {
   getRadioFlags,
@@ -2355,10 +2358,87 @@ router.post('/club/grant', adminMiddleware, async (req: AuthRequest, res) => {
     logClubManualGrant(req.user!.userId, targetUserId).catch(() => {});
     console.log(`[Club] Manual grant admin=${req.user!.userId} target=${targetUserId}`);
 
-    res.json({ ok: true, userId: targetUserId, alreadyMember });
+    const [notify_channels, tariffHasClub] = await Promise.all([
+      getClubNotifyChannels(targetUserId),
+      hasFeature(targetUserId, 'club_access'),
+    ]);
+
+    res.json({ ok: true, userId: targetUserId, alreadyMember, notify_channels, tariffHasClub });
   } catch (err: any) {
     console.error('[Admin] Club grant failed:', err.message);
     res.status(500).json({ error: 'Failed to grant club access' });
+  }
+});
+
+// GET /api/admin/club/precheck — проверка перед ручной выдачей (ТЗ-241)
+router.get('/club/precheck', adminMiddleware, async (req: AuthRequest, res) => {
+  try {
+    const userId = String(req.query.user_id || '').trim();
+    if (!userId) {
+      return res.status(400).json({ error: 'user_id required' });
+    }
+    const userResult = await query(
+      `SELECT id FROM users WHERE id = $1`,
+      [userId]
+    );
+    if (userResult.rows.length === 0) {
+      return res.status(404).json({ error: 'user_not_found' });
+    }
+    const [membership, tariffHasClub] = await Promise.all([
+      query(
+        `SELECT status, is_manual, manual_revoked_at FROM telegram_club_members WHERE user_id = $1`,
+        [userId]
+      ),
+      hasFeature(userId, 'club_access'),
+    ]);
+    const row = membership.rows[0];
+    const status = row?.status ?? null;
+    const manualActive = row?.is_manual === true && !row?.manual_revoked_at;
+    res.json({
+      userId,
+      status,
+      manualActive,
+      tariffHasClub,
+    });
+  } catch (err: any) {
+    console.error('[Admin] Club precheck failed:', err.message);
+    res.status(500).json({ error: 'Failed to precheck club access' });
+  }
+});
+
+// POST /api/admin/club/notify — отправить уведомление о доступе в Клуб (ТЗ-241)
+router.post('/club/notify', adminMiddleware, async (req: AuthRequest, res) => {
+  try {
+    const userId = String(req.body?.userId || '').trim();
+    const channels = Array.isArray(req.body?.channels) ? req.body.channels as string[] : [];
+    const validChannels = Array.from(new Set(
+      channels.filter((c): c is ClubNotifyChannel =>
+        (CLUB_NOTIFY_CHANNELS as string[]).includes(c)
+      )
+    ));
+    if (!userId) {
+      return res.status(400).json({ error: 'userId required' });
+    }
+    if (validChannels.length === 0) {
+      return res.status(400).json({ error: 'channels required' });
+    }
+
+    const userResult = await query(
+      `SELECT id FROM users WHERE id = $1`,
+      [userId]
+    );
+    if (userResult.rows.length === 0) {
+      return res.status(404).json({ error: 'user_not_found' });
+    }
+
+    const result = await notifyClubUser({ userId, channels: validChannels });
+    logClubManualNotify(req.user!.userId, userId, validChannels, result).catch(() => {});
+    console.log(`[Club] Manual notify admin=${req.user!.userId} target=${userId} channels=${validChannels.join(',')}`);
+
+    res.json({ ok: true, result });
+  } catch (err: any) {
+    console.error('[Admin] Club notify failed:', err.message);
+    res.status(500).json({ error: 'Failed to notify club access' });
   }
 });
 
