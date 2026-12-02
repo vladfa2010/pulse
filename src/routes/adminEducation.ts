@@ -1488,7 +1488,7 @@ router.post('/courses/:id/import-md', uploadMw(mdImportUpload, 'file'), h(async 
         kind: kindOf(l),
         is_free_preview: l.is_free_preview,
         duration_min: l.duration_min,
-      duration_manual: boolDb(l.duration_manual),
+        duration_manual: boolDb(l.duration_manual),
         buttons_count: l.buttons.length,
         test: l.test
           ? { questions: l.test.questions.length, pass_score: l.test.pass_score, is_blocking: l.test.is_blocking }
