@@ -424,6 +424,17 @@ export async function getRequestById(id: string): Promise<any | null> {
   return result.rows[0] || null;
 }
 
+// ТЗ-245: разрешение id новости для deeplink с главной (результат публичен,
+// тот же объём данных, что в GET /feed и в shared-эндпоинте ТЗ-209)
+export async function getCheckedNewsById(id: string): Promise<any | null> {
+  const result = await query(
+    `SELECT id, title_ru, title_original, url, fact_check_status, fact_check_result, published_at, created_at
+     FROM news WHERE id = $1`,
+    [id]
+  );
+  return result.rows[0] || null;
+}
+
 // Оставлено для v2 (публикация проверок). В v1 не вызывается — PATCH /:id/visibility
 // отвечает заглушкой 403 visibility_locked (§7.6).
 export async function setRequestVisibility(_id: string, _isPublic: boolean): Promise<void> {

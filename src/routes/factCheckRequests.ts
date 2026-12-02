@@ -35,6 +35,7 @@ import {
   findCheckedByHash,
   createRequest,
   getRequestById,
+  getCheckedNewsById,
   listPublicFeed,
   listMyChecks,
   parseResultJson,
@@ -249,11 +250,24 @@ router.get('/shared/:token', async (req, res) => {
 });
 
 // GET /api/fact-check/:id — статус/результат (owner; в v1 чужим всегда 403)
+// ТЗ-245: если request не найден, разрешаем id новости с checked-результатом
 router.get('/:id', authMiddleware, async (req: AuthRequest, res) => {
   try {
     const userId = req.user!.userId;
     const request = await getRequestById(req.params.id);
     if (!request) {
+      const news = await getCheckedNewsById(req.params.id);
+      if (news && news.fact_check_status === 'checked' && news.fact_check_result) {
+        return res.json({
+          id: news.id,
+          kind: 'news',
+          title: news.title_ru || news.title_original || 'Без названия',
+          url: news.url || null,
+          status: 'checked',
+          result: parseResultJson(news.fact_check_result),
+          created_at: news.created_at,
+        });
+      }
       return res.status(404).json({ error: 'Проверка не найдена' });
     }
 
@@ -265,6 +279,7 @@ router.get('/:id', authMiddleware, async (req: AuthRequest, res) => {
 
     return res.json({
       id: request.id,
+      kind: 'request',
       input_type: request.input_type,
       title: request.title,
       extracted_text: request.extracted_text,
