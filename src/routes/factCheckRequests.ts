@@ -278,8 +278,8 @@ router.get('/:id', authMiddleware, async (req: AuthRequest, res) => {
     }
 
     return res.json({
-      id: request.id,
       kind: 'request',
+      id: request.id,
       input_type: request.input_type,
       title: request.title,
       extracted_text: request.extracted_text,
