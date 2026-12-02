@@ -849,6 +849,7 @@ export async function initSQLiteSchema(): Promise<void> {
       video_embed_url TEXT,
       video_file_url TEXT,
       duration_min INTEGER,
+      duration_manual INTEGER NOT NULL DEFAULT 0,
       is_free_preview INTEGER NOT NULL DEFAULT 0,
       unlock_after_days INTEGER NOT NULL DEFAULT 0,
       -- ТЗ-124: CTA-кнопки урока (JSON-массив, валидация на уровне API)

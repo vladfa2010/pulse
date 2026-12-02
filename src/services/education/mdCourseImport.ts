@@ -23,6 +23,7 @@ import { sanitizeLessonHtml } from './contentHtml';
 import { isAllowedEmbedUrl, normalizeEmbedUrl } from './embedUrl';
 import { validateLessonButtons } from './lessonButtons';
 import type { LessonButton } from './lessonButtons';
+import { computeReadingMinutes } from './readingTime';
 
 export interface MdTestQuestion {
   q: string;
@@ -48,6 +49,7 @@ export interface MdLessonDraft {
   text_content: string;          // HTML, УЖЕ прогнанный через sanitizeLessonHtml
   video_embed_url: string | null;
   duration_min: number | null;
+  duration_manual: number;       // ТЗ-243: 0 = авто, 1 = ручное
   is_free_preview: boolean;
   unlock_after_days: number;
   buttons: LessonButton[];       // 0–3, после validateLessonButtons
@@ -467,11 +469,18 @@ export function parseCourseMd(source: string): MdParseResult {
       warn('картинка(и) с внешним URL вырезана — допустимы только /media/…');
     }
 
+    // ТЗ-243: duration_min в frontmatter не указан → считаем из текста урока.
+    // Явно указан (в т.ч. 0) → ручное значение. fm.durationMin инициализирован
+    // null — проверка != null корректна.
+    const durationManual = fm.durationMin != null ? 1 : 0;
+    const durationMin = durationManual ? fm.durationMin : computeReadingMinutes(textContent);
+
     lessons.push({
       title: section.title,
       text_content: textContent,
       video_embed_url: fm.videoUrl,
-      duration_min: fm.durationMin,
+      duration_min: durationMin,
+      duration_manual: durationManual,
       is_free_preview: fm.isFree,
       unlock_after_days: fm.unlockDays,
       buttons: directives.buttons,

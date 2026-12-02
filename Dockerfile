@@ -44,6 +44,8 @@ RUN cp src/migrations/lms_v11_lesson_last_view.sql dist/migrations/lms_v11_lesso
 RUN cp src/migrations/lms_v12_lesson_rm_page.sql dist/migrations/lms_v12_lesson_rm_page.sql
 # ТЗ-237: выделения/заметки для POST /migrate-lms-highlights
 RUN cp src/migrations/lms_v13_lesson_highlights.sql dist/migrations/lms_v13_lesson_highlights.sql
+# ТЗ-243: источник duration_min у уроков для POST /migrate-lms-duration-manual
+RUN cp src/migrations/lms_v14_lesson_duration_manual.sql dist/migrations/lms_v14_lesson_duration_manual.sql
 EXPOSE 3001
 ENV BUILD_TIMESTAMP=1779922500
 CMD ["node", "dist/index.js"]

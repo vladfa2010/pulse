@@ -315,6 +315,21 @@ function check(name: string, cond: boolean, detail?: any) {
   check('внешняя: текст вокруг остался', (ext.lessons[0]?.text_content || '').includes('До.') && (ext.lessons[0]?.text_content || '').includes('После.'), ext.lessons[0]?.text_content);
 }
 
+// ─── 13. ТЗ-243: автодлительность чтения (duration_manual) ─────────────────
+{
+  const auto = parseCourseMd('# Урок авто\n\nТекст из пяти слов.');
+  check('авто: duration_manual === 0', auto.lessons[0]?.duration_manual === 0, auto.lessons[0]);
+  check('авто: duration_min === 1', auto.lessons[0]?.duration_min === 1, auto.lessons[0]);
+
+  const manual = parseCourseMd('# Урок ручной\n---\nduration_min: 15\n---\n\nТекст.');
+  check('ручное: duration_manual === 1', manual.lessons[0]?.duration_manual === 1, manual.lessons[0]);
+  check('ручное: duration_min === 15', manual.lessons[0]?.duration_min === 15, manual.lessons[0]);
+
+  const zero = parseCourseMd('# Урок ноль\n---\nduration_min: 0\n---\n\nТекст.');
+  check('duration_min=0: duration_manual === 1', zero.lessons[0]?.duration_manual === 1, zero.lessons[0]);
+  check('duration_min=0: duration_min === 0', zero.lessons[0]?.duration_min === 0, zero.lessons[0]);
+}
+
 // ─── Итог ──────────────────────────────────────────────────────────────────
 console.log(`\nmdCourseImport: ${passed} passed, ${failed} failed`);
 process.exit(failed > 0 ? 1 : 0);

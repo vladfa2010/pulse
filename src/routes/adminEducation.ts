@@ -45,6 +45,7 @@ import { courseTagIds, matchEventsToCourse } from '../services/education/calenda
 import { putBuffer, removeFile, StorageError } from '../services/storage/driver';
 import { normalizeContentImage, ContentImageError } from '../services/education/contentImage'; // ТЗ-219
 import { processLessonImages, removeBrokenImage } from '../services/education/mdImportImages'; // ТЗ-219
+import { computeReadingMinutes } from '../services/education/readingTime'; // ТЗ-243
 import {
   listFiles, listTrash, restoreFile, purgeTrashFile, readFileBuffer, normalizeMediaPath, UploadKind,
 } from '../services/storage/driver'; // ТЗ-199: галерея файлов
@@ -170,6 +171,7 @@ interface LessonPayload {
   video_embed_url?: string | null;
   video_source?: string | null;
   duration_min?: number | null;
+  duration_manual?: number;
   is_free_preview?: boolean;
   unlock_after_days?: number;
   buttons?: LessonButton[];
@@ -214,6 +216,13 @@ function validateLessonPayload(body: any): LessonPayload | { error: string } {
       if (!Number.isInteger(d) || d < 0) return { error: 'duration_min — целое число ≥ 0' };
       out.duration_min = d;
     }
+  }
+  if (body.duration_manual !== undefined) {
+    const v = body.duration_manual;
+    if (v !== 0 && v !== 1 && v !== false && v !== true) {
+      return { error: 'duration_manual — 0/1 или boolean' };
+    }
+    out.duration_manual = v ? 1 : 0;
   }
   if (body.is_free_preview !== undefined) {
     out.is_free_preview = !!body.is_free_preview;
@@ -614,6 +623,7 @@ async function fetchCourseCard(courseId: string): Promise<any | null> {
       video_embed_url: l.video_embed_url,
       video_file_url: l.video_file_url,
       duration_min: l.duration_min,
+      duration_manual: boolDb(l.duration_manual),
       is_free_preview: boolDb(l.is_free_preview),
       unlock_after_days: l.unlock_after_days,
       buttons: parseJsonField<LessonButton[]>(l.buttons, []),
@@ -1300,6 +1310,7 @@ interface InsertLessonFields {
   video_source: string | null;
   video_embed_url: string | null;
   duration_min: number | null;
+  duration_manual?: number | null;
   is_free_preview: boolean;
   unlock_after_days: number;
   buttons: unknown[];
@@ -1324,14 +1335,19 @@ async function insertLessonIdempotent(
     }
   }
 
+  const durationManual = payload.duration_manual ?? (payload.duration_min != null ? 1 : 0);
+  const durationMin = payload.duration_min != null
+    ? payload.duration_min
+    : computeReadingMinutes(payload.text_content ?? '');
+
   const id = crypto.randomUUID();
   try {
     await query(
       `INSERT INTO course_lessons
          (id, course_id, position, title, kind, text_content, video_source,
-          video_embed_url, video_file_url, duration_min, is_free_preview, unlock_after_days, buttons,
+          video_embed_url, video_file_url, duration_min, duration_manual, is_free_preview, unlock_after_days, buttons,
           idempotency_key)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
       [
         id, courseId, position, payload.title,
         payload.kind,
@@ -1339,7 +1355,8 @@ async function insertLessonIdempotent(
         payload.video_source,
         payload.video_embed_url,
         null,
-        payload.duration_min,
+        durationMin,
+        durationManual,
         payload.is_free_preview,
         payload.unlock_after_days,
         JSON.stringify(payload.buttons),
@@ -1387,6 +1404,7 @@ router.post('/courses/:id/lessons', h(async (req, res) => {
     video_source: payload.video_source ?? null,
     video_embed_url: payload.video_embed_url ?? null,
     duration_min: payload.duration_min ?? null,
+    duration_manual: payload.duration_manual ?? null,
     is_free_preview: payload.is_free_preview ?? false,
     unlock_after_days: payload.unlock_after_days ?? 0,
     buttons: payload.buttons ?? [],
@@ -1470,6 +1488,7 @@ router.post('/courses/:id/import-md', uploadMw(mdImportUpload, 'file'), h(async 
         kind: kindOf(l),
         is_free_preview: l.is_free_preview,
         duration_min: l.duration_min,
+      duration_manual: boolDb(l.duration_manual),
         buttons_count: l.buttons.length,
         test: l.test
           ? { questions: l.test.questions.length, pass_score: l.test.pass_score, is_blocking: l.test.is_blocking }
@@ -1525,6 +1544,7 @@ router.post('/courses/:id/import-md', uploadMw(mdImportUpload, 'file'), h(async 
         video_source: l.video_embed_url ? 'external_embed' : null,
         video_embed_url: l.video_embed_url,
         duration_min: l.duration_min,
+        duration_manual: l.duration_manual,
         is_free_preview: l.is_free_preview,
         unlock_after_days: l.unlock_after_days,
         buttons: l.buttons,
@@ -1727,6 +1747,11 @@ router.put('/lessons/:lessonId', h(async (req, res) => {
   const payload = validateLessonPayload(req.body || {});
   if ('error' in payload) return fail(res, 400, payload.error);
 
+  // ТЗ-243: если авто-режим — пересчитываем duration_min на сервере.
+  const autoDurationMin = payload.duration_manual === 0
+    ? computeReadingMinutes(payload.text_content !== undefined ? (payload.text_content ?? '') : String(lessonR.rows[0].text_content ?? ''))
+    : undefined;
+
   const sets: string[] = [];
   const params: any[] = [];
   const setField = (clause: string, value: any) => {
@@ -1738,7 +1763,10 @@ router.put('/lessons/:lessonId', h(async (req, res) => {
   if (payload.text_content !== undefined) setField('text_content = ?', payload.text_content);
   if (payload.video_embed_url !== undefined) setField('video_embed_url = ?', payload.video_embed_url);
   if (payload.video_source !== undefined) setField('video_source = ?', payload.video_source);
-  if (payload.duration_min !== undefined) setField('duration_min = ?', payload.duration_min);
+  if (payload.duration_min !== undefined || autoDurationMin !== undefined) {
+    setField('duration_min = ?', autoDurationMin !== undefined ? autoDurationMin : payload.duration_min);
+  }
+  if (payload.duration_manual !== undefined) setField('duration_manual = ?', payload.duration_manual);
   if (payload.is_free_preview !== undefined) setField('is_free_preview = ?', payload.is_free_preview);
   if (payload.unlock_after_days !== undefined) setField('unlock_after_days = ?', payload.unlock_after_days);
   if (payload.buttons !== undefined) setField('buttons = ?', JSON.stringify(payload.buttons));
@@ -1764,7 +1792,8 @@ router.put('/lessons/:lessonId', h(async (req, res) => {
     id: l.id, position: l.position, title: l.title, kind: l.kind,
     text_content: l.text_content, video_source: l.video_source,
     video_embed_url: l.video_embed_url, video_file_url: l.video_file_url,
-    duration_min: l.duration_min, is_free_preview: boolDb(l.is_free_preview),
+    duration_min: l.duration_min, duration_manual: boolDb(l.duration_manual),
+    is_free_preview: boolDb(l.is_free_preview),
     unlock_after_days: l.unlock_after_days,
     buttons: parseJsonField<LessonButton[]>(l.buttons, []),
   });
