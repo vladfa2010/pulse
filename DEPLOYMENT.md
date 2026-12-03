@@ -59,7 +59,7 @@
 │                  уведомления, factcheck-воркер      │
 │   pulse-postgres PostgreSQL 18 + pgvector, volume   │
 │                  /var/lib/postgresql (НЕ /data!),   │
-│                  PGDATA=/var/lib/postgresql/18/docker│
+│                  PGDATA=/var/lib/postgresql/data/18/docker│
 │   pulse-embeddings TEI + Qwen3-Embedding-0.6B       │
 │                  (dim 1024, лимит 4500m RAM / 1.5 CPU,│
 │                  порт наружу НЕ опубликован;        │
@@ -67,6 +67,10 @@
 │                  NB: 2 CPU не тянут инференс в 8 с — │
 │                  на сервере SEMANTIC_SEARCH_TIMEOUT_MS=45000 │
 │                  (временно, до апгрейда CPU)        │
+│   pulse-clamav   антивирус LMS-файлов (профиль av;  │
+│                  не стартует без --profile av)      │
+│   topics-worker  one-shot Python HDBSCAN-кластеризация│
+│                  тем (профиль worker; cron 03:40)   │
 │                                                     │
 │  Порты наружу: 22/80/443 (ufw). PG закрыт снаружи.  │
 └─────────────────────────────────────────────────────┘
@@ -914,9 +918,16 @@ up -d --build backend`) вместо `/opt/pulse`. Оба каталога да�
 ssh root@217.114.7.184
 cd /opt/pulse
 
-docker compose ps                              # статус
+docker compose ps                              # статус основных сервисов
+docker compose --profile av --profile worker ps  # + clamav и topics-worker
 docker logs pulse-backend --tail 100 -f        # логи
 docker compose restart backend                 # рестарт
+
+# Проверка моунта dist у backend (ТЗ-164):
+docker inspect pulse-backend --format '{{range .Mounts}}{{.Source}} -> {{.Destination}}{{"\n"}}{{end}}' | grep frontend/dist
+
+# Ручная SEO-пересборка (live-verification после фронтового деплоя):
+docker exec pulse-backend node -e "require('/app/dist/services/education/seoRebuild.js').rebuildEducationSeoNow().then(r => console.log(JSON.stringify(r, null, 2))).catch(e => { console.error(e); process.exit(1); })"
 ```
 
 > **Compose — один файл (с 2026-10-01):** `/opt/pulse/docker-compose.yml` —
@@ -940,6 +951,15 @@ docker compose restart backend                 # рестарт
 > загрузке хоста и сам поднимает контейнеры, стек оживает без ручного
 > `docker compose up` (~1–2 мин). Проверка фактического политик:
 > `docker inspect -f '{{.Name}} {{.HostConfig.RestartPolicy.Name}}' $(docker ps -aq)`.
+>
+> ⚠️ **Питфолл `restart: unless-stopped`:** Docker поднимает **старые**
+> определения контейнеров, а не актуальный compose. После любой правки compose,
+> ручного изменения Caddyfile/`.env` или ребута хоста обязательно:
+> `cd /opt/pulse && docker compose up -d`. Иначе контейнер продолжит работать
+> с устаревшими моунтами/env (как случилось 2026-12-04: backend не видел dist
+> после фронтового деплоя, SEO-пересборка падала с «SEO-шелл не найден»).
+> После `up -d` сверить моунты: `docker inspect pulse-backend --format '{{range .Mounts}}{{.Source}} -> {{.Destination}}{{"\n"}}{{end}}'`.
+>
 > Правило, остающееся в силе: **правки compose на сервере — только через git**
 > (коммит + push + pull), ручные патчи запрещены. То же с 2026-10-04 для
 > **Caddyfile** (`deploy/Caddyfile` в репозитории): update-backend.sh сам
@@ -1413,23 +1433,74 @@ VITE_API_URL=https://pulse-api-bsov.onrender.com
 ```
 
 ### Backend
+Полный актуальный шаблон — `.env.example` в корне репозитория. Ключевые группы:
+
 ```env
-PORT=3000
-USE_SQLITE=true
-DATABASE_URL=postgresql://postgres:password@localhost:5432/pulse
+PORT=3001
+USE_SQLITE=false
+DATABASE_URL=postgresql://pulse_user:password@localhost:5432/pulse
 JWT_SECRET=your-secret-key
+JWT_EXPIRES_IN=7d
 FRONTEND_URL=https://pulse.inside-trade.ru
-YOOKASSA_SHOP_ID=54401
-YOOKASSA_SECRET_KEY=test_secret_key
-KIMI_API_KEY=your-kimi-api-key
-CRON_SECRET_KEY=your-cron-secret
-SENDGRID_API_KEY=your-sendgrid-key
-TELEGRAM_BOT_TOKEN=your-bot-token
+BACKEND_URL=https://pulse.inside-trade.ru
+
+# PostgreSQL (на VPS compose задаёт DB_* отдельно; env_file пробрасывает всё)
+DB_HOST=localhost
+DB_PORT=5432
+DB_NAME=pulse
+DB_USER=pulse_user
+DB_PASSWORD=your_password
+
+# Telegram
+TELEGRAM_BOT_TOKEN=your-telegram-bot-token
+TELEGRAM_CLUB_CHAT_ID=-100xxxxxxxxxx   # TZ-197; пусто = мягкая деградация
+
+# Payments
+YOOKASSA_SHOP_ID=your_shop_id
+YOOKASSA_SECRET_KEY=your_secret_key
 
 # Email
 EMAIL_PROVIDER=resend
 EMAIL_FROM=noreply@pulse.inside-trade.ru
 RESEND_API_KEY=re_xxxxxxxx
+
+# LLM / fact-check / перевод
+KIMI_API_KEY=your-kimi-api-key
+FACT_CHECK_MODEL=kimi-k2.6
+TRANSLATION_API_KEY=your_translation_api_key
+
+# Push-уведомления
+FIREBASE_SERVICE_ACCOUNT_BASE64=base64-service-account-json
+VAPID_PUBLIC_KEY=your_vapid_public_key
+VAPID_PRIVATE_KEY=your_vapid_private_key
+VAPID_SUBJECT=mailto:admin@pulse.app
+
+# Encryption (портфели брокеров)
+ENCRYPTION_KEY=64-hex-chars
+SIGNED_URL_SECRET=another-secret
+
+# Admin / cron / debug
+ADMIN_EMAILS=admin@pulse.app
+CRON_SECRET_KEY=your-cron-secret
+DEBUG_SECRET_KEY=openssl-rand-hex-32
+
+# Market data
+FINAM_MARKET_SECRET=your-finam-secret
+FINNHUB_API_KEY=your-finnhub-key
+
+# Search
+YANDEX_SEARCH_API_KEY=your-yandex-key
+SERPER_API_KEY=your-serper-key
+YANDEX_API_KEY=your-yandex-key
+
+# Фиче-флаги
+TOPICS_ENABLED=true
+CLUSTERING_ENABLED=true
+EDU_SEO_ENABLED=true
+EDU_SEO_DIST=/opt/pulse/frontend/dist
+EDUCATION_MATCH_ENABLED=false
+SEARCH_COURSES_ENABLED=true
+SEARCH_LESSONS_ENABLED=true
 ```
 
 ---
