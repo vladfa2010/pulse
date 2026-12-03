@@ -438,8 +438,8 @@ docker restart pulse-backend
 │   └── .env             # ← SYMLINK на /opt/pulse/.env (интерполяция ${VAR} compose)
 ├── music/, sfx/, uploads/  # bind-mount'ы backend (треки радио, SFX, файлы LMS)
 ├── update-backend.sh    # каноническое обновление бэкенда (git pull + build из /opt/pulse)
-├── update-frontend.sh   # каноническое обновление фронта (источник правды в git:
-│                        # scripts/deploy/update-frontend.sh)
+├── update-frontend.sh   # ← SYMLINK на /opt/pulse/pulse/scripts/deploy/update-frontend.sh
+│                        # (каноническое обновление фронта, источник правды — git)
 ├── logs/                # логи бэкенда (volume)
 ├── backup-nightly.sh    # ночной дамп (cron 02:30) — см. «Бэкапы» ниже
 └── dump.sql.gz          # дамп БД от миграции с Render (2026-09-02, 56 МБ)
@@ -739,9 +739,9 @@ up -d --build backend`) вместо `/opt/pulse`. Оба каталога да�
    (закреплено в «Операции» и в шаге 2 процедуры обновления).
 2. Канонические скрипты `/opt/pulse/update-backend.sh` /
    `/opt/pulse/update-frontend.sh` — оба тянут код из клона, но собирают
-   из `/opt/pulse`. `update-frontend.sh` версионируется в git
-   (`scripts/deploy/update-frontend.sh`) — править только там и копировать
-   на сервер.
+   из `/opt/pulse`. `update-frontend.sh` — symlink на
+   `/opt/pulse/pulse/scripts/deploy/update-frontend.sh`; править только в git
+   (как `docker-compose.yml` и `Caddyfile`).
 3. Длинные команды (сборка, дамп) — через `nohup ... &` + контроль короткими
    вызовами: SSH-соединение с сервером нестабильно (Connection reset by peer).
 
