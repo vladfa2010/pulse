@@ -438,7 +438,8 @@ docker restart pulse-backend
 │   └── .env             # ← SYMLINK на /opt/pulse/.env (интерполяция ${VAR} compose)
 ├── music/, sfx/, uploads/  # bind-mount'ы backend (треки радио, SFX, файлы LMS)
 ├── update-backend.sh    # каноническое обновление бэкенда (git pull + build из /opt/pulse)
-├── update-frontend.sh   # каноническое обновление фронта
+├── update-frontend.sh   # каноническое обновление фронта (источник правды в git:
+│                        # scripts/deploy/update-frontend.sh)
 ├── logs/                # логи бэкенда (volume)
 ├── backup-nightly.sh    # ночной дамп (cron 02:30) — см. «Бэкапы» ниже
 └── dump.sql.gz          # дамп БД от миграции с Render (2026-09-02, 56 МБ)
@@ -738,7 +739,9 @@ up -d --build backend`) вместо `/opt/pulse`. Оба каталога да�
    (закреплено в «Операции» и в шаге 2 процедуры обновления).
 2. Канонические скрипты `/opt/pulse/update-backend.sh` /
    `/opt/pulse/update-frontend.sh` — оба тянут код из клона, но собирают
-   из `/opt/pulse`.
+   из `/opt/pulse`. `update-frontend.sh` версионируется в git
+   (`scripts/deploy/update-frontend.sh`) — править только там и копировать
+   на сервер.
 3. Длинные команды (сборка, дамп) — через `nohup ... &` + контроль короткими
    вызовами: SSH-соединение с сервером нестабильно (Connection reset by peer).
 
@@ -927,7 +930,8 @@ docker compose restart backend                 # рестарт
 > ⚠️ `update-frontend.sh` после копирования dist пересоздаёт `pulse-backend`
 > (`docker compose up -d --force-recreate --no-deps backend`), потому что бэкенд
 > bind-mountит `/opt/pulse/frontend/dist` для SEO-пересборки (ТЗ-164) и может
-> увидеть старый inode каталога.
+> увидеть старый inode каталога. Источник правды скрипта —
+> `scripts/deploy/update-frontend.sh` в этом репозитории.
 
 > **Автоподъём после ребута хоста (проверено 2026-10-10):** политики
 > `restart: unless-stopped` у postgres/backend/embeddings/caddy уже в compose
@@ -1035,18 +1039,24 @@ docker compose restart backend                 # рестарт
 
 #### 3. Frontend — собирается НЕ на сервере (1 ГБ RAM не тянет сборку)
 
+> **Канонический путь:** запустить на сервере `/opt/pulse/update-frontend.sh`
+> (источник правды — `scripts/deploy/update-frontend.sh` в git). Он сам клонирует
+> `pulse-frontend`, собирает в контейнере `node:20`, копирует `dist` и пересоздаёт
+> `pulse-backend` для актуализации bind-mount'а ТЗ-164. Ручные шаги ниже — для
+> понимания/отладки.
+
 ```bash
 cd pulse-frontend
 # 3.1. (устарело ~2026-10) Патч API URL больше НЕ нужен: VPS-домен
 # захардкожен в git (src/lib/api.ts, DownloadPage.tsx). Проверка:
 grep -rn "pulse.inside-trade.ru/api" src/   # > 0, onrender-адресов нет
-# (.env.production уже содержит VITE_FRONTEND_URL=https://pulse.inside-trade.ru — проверить)
+# (.env.production уже содержит VITE_FRONTEND_URL=https://pulse.inside-trade.ru
+#  и VITE_TOPICS_ENABLED=true — проверить)
 
 # 3.2. Собрать и упаковать (COPYFILE_DISABLE убирает macOS-xattr из tar).
-# ⚠️ VITE_TOPICS_ENABLED=true — ОБЯЗАТЕЛЕН для VPS-сборки: без него из «Каскадов»
-# пропадает вкладка «Темы» (ТЗ-115). Флаг не лежит ни в одном .env — передаётся
-# только инлайн здесь (файл .env под git, Render-контур флаг не должен видеть).
-VITE_TOPICS_ENABLED=true npm run build && COPYFILE_DISABLE=1 tar czf dist.tar.gz -C dist .
+# VITE_TOPICS_ENABLED=true уже задан в .env.production; при сборке вне репо
+# передайте явно, чтобы вкладка «Темы» не пропала (ТЗ-115).
+npm run build && COPYFILE_DISABLE=1 tar czf dist.tar.gz -C dist .
 
 # 3.3. (устарело) Откат патча больше не нужен — патча нет, рабочее дерево чисто:
 git status --short   # должно быть пусто (только dist/ и dist.tar.gz — игнорируются)
