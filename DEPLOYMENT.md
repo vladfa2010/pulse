@@ -4,9 +4,9 @@
 > 2026-11-13: ТЗ-215 — runbook чистой установки PostgreSQL (бутовый раннер
 > schema.sql ломает свежий кластер; workaround — psql вручную). Выявлено при
 > чистой установке тестового контура на VPS 217.114.7.184.
-> Последнее обновление: 2026-11-21 (переезд на VPS 217.114.7.184; S3-выгрузка
-> бэкапов не восстановлена — см. «Внешняя копия в S3»; cron-мониторинг
-> восстановлен).
+> Последнее обновление: 2026-12-04 (фикс деплоя фронта: update-frontend.sh
+> теперь пересоздаёт backend-контейнер после обновления dist, т.к. бэкенд
+> bind-mountит /opt/pulse/frontend/dist для SEO-пересборки ТЗ-164).
 > Предыдущее: 2026-10-11 (статус: Render временно отключён, основа — VPS).
 > Предыдущее: 2026-10-04 (Caddyfile унифицирован по образцу compose:
 > источник правды — `deploy/Caddyfile` в git, update-backend.sh сам синхронизирует
@@ -924,6 +924,10 @@ docker compose restart backend                 # рестарт
 > переменные (`CRON_SECRET_KEY`, `ENCRYPTION_KEY`, Firebase и пр.) → crash-loop.
 > Канонические скрипты обновления на сервере:
 > `/opt/pulse/update-backend.sh`, `/opt/pulse/update-frontend.sh`.
+> ⚠️ `update-frontend.sh` после копирования dist пересоздаёт `pulse-backend`
+> (`docker compose up -d --force-recreate --no-deps backend`), потому что бэкенд
+> bind-mountит `/opt/pulse/frontend/dist` для SEO-пересборки (ТЗ-164) и может
+> увидеть старый inode каталога.
 
 > **Автоподъём после ребута хоста (проверено 2026-10-10):** политики
 > `restart: unless-stopped` у postgres/backend/embeddings/caddy уже в compose
@@ -1051,10 +1055,13 @@ git status --short   # должно быть пусто (только dist/ и d
 .kimi/vps-scp.exp dist.tar.gz /opt/pulse/
 rm dist.tar.gz
 
-# 3.5. Распаковать на сервере (именно /* — НЕ удалять сам каталог, bind-mount caddy):
+# 3.5. Распаковать на сервере (именно /* — НЕ удалять сам каталог, bind-mount caddy/backend):
 .kimi/vps-ssh.exp "rm -rf /opt/pulse/frontend/dist/* && tar xzf /opt/pulse/dist.tar.gz -C /opt/pulse/frontend/dist && rm /opt/pulse/dist.tar.gz && du -sh /opt/pulse/frontend/dist"
-# (если каталог dist всё же пересоздавался — bind-mount теряет inode,
-#  лечится: docker compose up -d --force-recreate caddy)
+# ⚠️ ТЗ-164: backend тоже bind-mountит /opt/pulse/frontend/dist для SEO-пересборки.
+# Если каталог dist пересоздавался — bind-mount теряет inode у обоих контейнеров.
+# Лечение: пересоздать и backend, и caddy:
+#   cd /opt/pulse && docker compose up -d --force-recreate --no-deps backend caddy
+# Канонический /opt/pulse/update-frontend.sh делает это сам после rsync.
 ```
 
 #### 4. Проверка после выкатки (с локальной машины)
@@ -1072,7 +1079,12 @@ curl -s "https://pulse.inside-trade.ru/$REMOTE" | grep -c "pulse-api-bsov.onrend
 # 4.3. Backend жив через caddy:
 curl -s https://pulse.inside-trade.ru/api/health   # {"ok":true,...}
 
-# 4.3.1 Статика /media не разбита (обе ветки: файл-сервер dist и бэкенд mediaGuard):
+# 4.3.1 SEO-пересборка курсов видит dist (ТЗ-164):
+# backend-контейнер должен видеть /opt/pulse/frontend/dist/index.html;
+# если нет — пересоздать backend: docker compose up -d --force-recreate --no-deps backend
+docker exec pulse-backend ls /opt/pulse/frontend/dist/index.html >/dev/null && echo OK || echo "BACKEND MOUNT BROKEN"
+
+# 4.3.2 Статика /media не разбита (обе ветки: файл-сервер dist и бэкенд mediaGuard):
 curl -s -o /dev/null -w '%{http_code} %{content_type}\n' \
   https://pulse.inside-trade.ru/media/tile-reveal/life-1.jpg      # 200 image/jpeg
 curl -s -o /dev/null -w '%{http_code} %{content_type}\n' \
