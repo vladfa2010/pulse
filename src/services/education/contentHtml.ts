@@ -126,7 +126,9 @@ export function sanitizeLessonHtml(html: string): string {
     // ТЗ-203: data-glow — флаг подсветки блока (BorderGlow); значение
     // валидируется трансформером div ниже (только «1»).
     allowedAttributes: {
-      a: ['href'],
+      // ТЗ-247: target/rel добавляются transformTags ниже; без них whitelist
+      // вырезал бы эти атрибуты после transform.
+      a: ['href', 'target', 'rel'],
       img: ['src', 'width'],
       div: ['class', 'data-ticker', 'data-exchange', 'data-name', 'data-tf', 'data-range', 'data-width', 'data-glow'],
     },
@@ -145,7 +147,9 @@ export function sanitizeLessonHtml(html: string): string {
         const href = attribs.href || '';
         // Только https: http и прочие схемы (javascript:) вырезаются целиком.
         if (!/^https:\/\//i.test(href)) return { tagName: 'a', attribs: {} };
-        return { tagName: 'a', attribs: { href } };
+        // ТЗ-247: у https-ссылок форсируем новую вкладку + noopener/noreferrer —
+        // ученик не теряет позицию в уроке, вкладка не имеет доступа к opener.
+        return { tagName: 'a', attribs: { href, target: '_blank', rel: 'noopener noreferrer' } };
       },
       img: (tagName, attribs): { tagName: string; attribs: Record<string, string> } => {
         const src = attribs.src || '';

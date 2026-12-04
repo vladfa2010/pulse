@@ -143,6 +143,27 @@ function check(name: string, cond: boolean, detail?: any) {
     evilCell.includes('<td>1</td>') && evilCell.includes('<td>2</td>'), evilCell);
 }
 
+// ─── 6. Ссылки (ТЗ-247) ─────────────────────────────────────────────────────
+{
+  const httpsLink = sanitizeLessonHtml('<p><a href="https://example.com">Ссылка</a></p>');
+  check('https-ссылка получает target="_blank" и rel="noopener noreferrer"',
+    httpsLink.includes('href="https://example.com"') &&
+    httpsLink.includes('target="_blank"') &&
+    httpsLink.includes('rel="noopener noreferrer"'), httpsLink);
+
+  const httpLink = sanitizeLessonHtml('<p><a href="http://example.com">Ссылка</a></p>');
+  check('http-ссылка остаётся <a> без атрибутов (контракт безопасности)',
+    !httpLink.includes('href=') && !httpLink.includes('target=') && !httpLink.includes('rel='), httpLink);
+
+  const jsLink = sanitizeLessonHtml('<p><a href="javascript:alert(1)">Ссылка</a></p>');
+  check('javascript:-ссылка остаётся <a> без атрибутов',
+    !jsLink.includes('href=') && !jsLink.includes('target=') && !jsLink.includes('rel='), jsLink);
+
+  const once = sanitizeLessonHtml('<p><a href="https://example.com">Ссылка</a></p>');
+  const twice = sanitizeLessonHtml(once);
+  check('sanitize идемпотентен: повторный прогон не меняет HTML', once === twice, { once, twice });
+}
+
 console.log(`\ncontentHtml: ${passed} passed, ${failed} failed`);
 process.exit(failed > 0 ? 1 : 0);
 
