@@ -22,6 +22,7 @@ import { setSubscription, getSubscription, setQuietHours, ensureDefaultSubscript
 import { nowSql } from '../utils/nowSql';
 import { getUserPlanId } from '../utils/users';
 import { selectNewsByTags, buildSummaryPrompt, callSummaryLLM } from '../services/userSummary';
+import { listAdapters } from '../services/llm/registry';
 
 const router = Router();
 const USE_SQLITE = process.env.USE_SQLITE === 'true';
@@ -675,7 +676,6 @@ router.post('/email-settings', authMiddleware, async (req: AuthRequest, res) => 
 
 // ТЗ-182 Задача 5: выборка новостей и сборка промпта/LLM-вызов вынесены в
 // services/userSummary.ts (библиотека модуля advisor). Поведение не меняется.
-const KIMI_API_KEY_SUMMARY = process.env.KIMI_API_KEY;
 
 interface SummaryCacheEntry {
   text: string;
@@ -790,8 +790,8 @@ router.get('/summary', authMiddleware, async (req: AuthRequest, res) => {
       // Fetch recent news matching user's active tags (ТЗ-182 Задача 5: библиотека)
       const articles = await selectNewsByTags(tagIds, hours);
 
-      // If no LLM key — return fallback (not cached)
-      if (!KIMI_API_KEY_SUMMARY) {
+      // If no LLM provider configured — return fallback (not cached)
+      if (!listAdapters().some(a => a.isConfigured())) {
         return {
           summary: `Новостей по вашим активам (${tagNames.join(', ')}) за последние ${hours} часов: ${articles.length}. LLM недоступен для генерации саммари.`,
           generatedAt: null,

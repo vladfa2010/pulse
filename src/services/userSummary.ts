@@ -15,7 +15,7 @@
  *                         при hours=12 текст промпта идентичен прежнему)
  */
 
-import axios from 'axios';
+
 import { query } from '../config/db';
 
 const USE_SQLITE = process.env.USE_SQLITE === 'true';
@@ -72,8 +72,10 @@ function mapNewsRow(row: any): SummaryArticle {
   };
 }
 
-export const SUMMARY_LLM_MODEL = process.env.KIMI_MODEL || 'kimi-k2.6';
-const SUMMARY_LLM_API_KEY = process.env.KIMI_API_KEY;
+import { chat } from './llm/client';
+import { listAdapters, resolveActiveAdapter } from './llm/registry';
+
+
 
 /** Значимые новости за окно `hours` по набору тегов (LIMIT 30 — как в ядре;
  * limit — опциональный параметр для потребителей модуля, ядро не меняется). */
@@ -154,38 +156,24 @@ export interface LlmSummaryResult {
  * Бросает ошибку при недоступности ключа/сети — вызывающий решает фолбэк.
  */
 export async function callSummaryLLM(prompt: string): Promise<LlmSummaryResult> {
-  if (!SUMMARY_LLM_API_KEY) {
-    throw new Error('KIMI_API_KEY is not configured');
+  if (!listAdapters().some(a => a.isConfigured())) {
+    throw new Error('No LLM provider configured');
   }
-  const model = SUMMARY_LLM_MODEL;
-  let llmResponse: any;
+  const adapter = await resolveActiveAdapter();
+  const model = adapter.defaultModel();
   try {
-    llmResponse = await axios.post(
-      'https://api.moonshot.ai/v1/chat/completions',
-      {
-        model,
-        messages: [{ role: 'user', content: prompt }],
-        temperature: model.startsWith('kimi-k') ? 0.6 : 0.3,
-        max_tokens: 600,
-        thinking: model.startsWith('kimi-k') ? { type: 'disabled' } : undefined,
-      },
-      {
-        headers: {
-          'Authorization': `Bearer ${SUMMARY_LLM_API_KEY}`,
-          'Content-Type': 'application/json',
-        },
-        timeout: 30000,
-      }
-    );
+    const result = await chat({
+      task: 'SummaryLLM',
+      messages: [{ role: 'user', content: prompt }],
+      temperature: 0.6,
+      maxTokens: 600,
+      timeoutMs: 30000,
+    });
+    const text = result.content.trim()
+      || 'Не удалось сгенерировать саммари. Попробуйте обновить позже.';
+    return { text, model: result.model };
   } catch (err: any) {
-    // ТЗ-50 (п.4): body ответа Moonshot логируем для диагностики
-    console.error('[Summary] LLM error:', err.message,
-      'status:', err.response?.status,
-      'body:', JSON.stringify(err.response?.data ?? null).slice(0, 500));
+    console.error('[Summary] LLM error:', err.message);
     throw err;
   }
-
-  const text = llmResponse.data?.choices?.[0]?.message?.content?.trim()
-    || 'Не удалось сгенерировать саммари. Попробуйте обновить позже.';
-  return { text, model };
 }

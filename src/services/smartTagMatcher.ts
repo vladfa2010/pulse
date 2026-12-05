@@ -18,13 +18,12 @@
  *   6. For related tags → LLM suggests semantically connected tags
  */
 
-import axios from 'axios';
 import crypto from 'crypto';
 import { query } from '../config/db';
 import { getAllUserDefinedTags, getAllTagNames } from './tagManager';
+import { chat, withLlmRetry } from './llm/client';
+import { listAdapters } from './llm/registry';
 
-const KIMI_API_KEY = process.env.KIMI_API_KEY;
-const KIMI_MODEL = process.env.KIMI_MODEL || 'kimi-k2.6';
 const USE_SQLITE = process.env.USE_SQLITE === 'true';
 
 const CACHE_WINDOW_SQL = USE_SQLITE
@@ -233,10 +232,10 @@ Instructions:
 Response format: ["tag1", "tag2"] or []`;
 }
 
-// Call Kimi API for smart matching
+// Call LLM for smart matching
 async function callLLMForTags(title: string, summary: string, availableTags: string[]): Promise<string[]> {
-  if (!KIMI_API_KEY) {
-    console.log('[SmartTags] No KIMI_API_KEY, skipping LLM matching');
+  if (!listAdapters().some(a => a.isConfigured())) {
+    console.log('[SmartTags] No LLM provider configured, skipping LLM matching');
     return [];
   }
 
@@ -256,26 +255,16 @@ async function callLLMForTags(title: string, summary: string, availableTags: str
   }
 
   try {
-    const response = await axios.post(
-      'https://api.moonshot.ai/v1/chat/completions',
-      {
-        model: KIMI_MODEL,
-        messages: [{ role: 'user', content: prompt }],
-        temperature: KIMI_MODEL.startsWith('kimi-k') ? 0.6 : 0.1,
-        max_tokens: 200,
-        response_format: { type: 'json_object' },
-        thinking: KIMI_MODEL.startsWith('kimi-k') ? { type: 'disabled' } : undefined,
-      },
-      {
-        headers: {
-          'Authorization': `Bearer ${KIMI_API_KEY}`,
-          'Content-Type': 'application/json',
-        },
-        timeout: KIMI_MODEL.startsWith('kimi-k') ? 30000 : 15000,
-      }
-    );
+    const result = await chat({
+      task: 'SmartTags',
+      messages: [{ role: 'user', content: prompt }],
+      temperature: 0.6,
+      maxTokens: 200,
+      json: true,
+      timeoutMs: 30000,
+    });
 
-    const content = response.data?.choices?.[0]?.message?.content || '';
+    const content = result.content;
 
     // Extract JSON array from response
     const jsonMatch = content.match(/\[[\s\S]*?\]/);
@@ -347,8 +336,8 @@ async function callLLMForTagsBatch(
   availableTags: string[],
   signal?: AbortSignal
 ): Promise<string[][]> {
-  if (!KIMI_API_KEY) {
-    console.log('[SmartTags] No KIMI_API_KEY, skipping LLM batch matching');
+  if (!listAdapters().some(a => a.isConfigured())) {
+    console.log('[SmartTags] No LLM provider configured, skipping LLM batch matching');
     return items.map(() => []);
   }
 
@@ -359,30 +348,20 @@ async function callLLMForTagsBatch(
 
   const prompt = buildTagPromptBatch(items, availableTags);
 
-  const response = await llmRequestWithRetry(
-    () => axios.post(
-      'https://api.moonshot.ai/v1/chat/completions',
-      {
-        model: KIMI_MODEL,
-        messages: [{ role: 'user', content: prompt }],
-        temperature: KIMI_MODEL.startsWith('kimi-k') ? 0.6 : 0.1,
-        max_tokens: 200 * items.length,
-        response_format: { type: 'json_object' },
-        thinking: KIMI_MODEL.startsWith('kimi-k') ? { type: 'disabled' } : undefined,
-      },
-      {
-        headers: {
-          'Authorization': `Bearer ${KIMI_API_KEY}`,
-          'Content-Type': 'application/json',
-        },
-        timeout: KIMI_MODEL.startsWith('kimi-k') ? 30000 : 15000,
-        signal,
-      }
-    ),
+  const result = await withLlmRetry(
+    () => chat({
+      task: 'SmartTagsBatch',
+      messages: [{ role: 'user', content: prompt }],
+      temperature: 0.6,
+      maxTokens: 200 * items.length,
+      json: true,
+      timeoutMs: 30000,
+      signal,
+    }),
     'SmartTagsBatch'
   );
 
-  const content = response.data?.choices?.[0]?.message?.content || '';
+  const content = result.content;
   const parsedResults = parseTagBatchResponse(content, items.length);
   const tagCounts = parsedResults.map(r => Array.isArray(r) ? r.length : 0);
   console.log(`[SmartTags] LLM batch returned tags for ${items.length} articles: ${tagCounts.join(', ')}`);
@@ -488,7 +467,7 @@ export async function getRelatedTags(tagId: string, allTagIds?: string[]): Promi
     return cached.tags;
   }
 
-  if (!KIMI_API_KEY) {
+  if (!listAdapters().some(a => a.isConfigured())) {
     return [];
   }
 
@@ -514,26 +493,16 @@ Instructions:
 Response format: ["tag1", "tag2"] or []`;
 
   try {
-    const response = await axios.post(
-      'https://api.moonshot.ai/v1/chat/completions',
-      {
-        model: KIMI_MODEL,
-        messages: [{ role: 'user', content: prompt }],
-        temperature: KIMI_MODEL.startsWith('kimi-k') ? 0.6 : 0.1,
-        max_tokens: 150,
-        response_format: { type: 'json_object' },
-        thinking: KIMI_MODEL.startsWith('kimi-k') ? { type: 'disabled' } : undefined,
-      },
-      {
-        headers: {
-          'Authorization': `Bearer ${KIMI_API_KEY}`,
-          'Content-Type': 'application/json',
-        },
-        timeout: 15000,
-      }
-    );
+    const result = await chat({
+      task: 'RelatedTags',
+      messages: [{ role: 'user', content: prompt }],
+      temperature: 0.6,
+      maxTokens: 150,
+      json: true,
+      timeoutMs: 15000,
+    });
 
-    const content = response.data?.choices?.[0]?.message?.content || '';
+    const content = result.content;
     const jsonMatch = content.match(/\[[\s\S]*?\]/);
 
     if (jsonMatch) {
@@ -570,7 +539,7 @@ export async function smartMatchTags(
   // Layer 2: LLM matching — по умолчанию ТОЛЬКО если Layer 1 ничего не нашёл (оптимизация).
   // forceLLM=true вызывает Layer 2 даже при непустом Layer 1 (полный pipeline для статей с тегами).
   let llmTags: string[] = [];
-  const shouldUseLLM = options.useLLM !== false && KIMI_API_KEY;
+  const shouldUseLLM = options.useLLM !== false && listAdapters().some(a => a.isConfigured());
   const needLLM = keywordTags.length === 0 || options.forceLLM === true;
   if (needLLM && shouldUseLLM) {
     const availableTags = options.availableTags ?? await getAllTagNames();
@@ -613,7 +582,7 @@ export async function smartMatchTagsWithVia(
     return { tag_ids: [...new Set(keywordTags)], matched_via: 'keyword' };
   }
 
-  if (options.useLLM === false || !KIMI_API_KEY) {
+  if (options.useLLM === false || !listAdapters().some(a => a.isConfigured())) {
     return { tag_ids: [], matched_via: null };
   }
 
@@ -646,44 +615,10 @@ interface BatchArticle {
 }
 
 const BATCH_SIZE = 5;
-const MAX_RETRIES = 3;
-const RETRY_DELAY_MS = 2000; // 2s base delay
-
-// Retry helper: retries on 429 (rate limit) or 502 (bad gateway) with exponential backoff
-async function llmRequestWithRetry<T>(
-  fn: () => Promise<T>,
-  label: string,
-): Promise<T> {
-  let lastError: any;
-  for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-    try {
-      return await fn();
-    } catch (err: any) {
-      lastError = err;
-      const status = err.response?.status;
-      const isRetryable = status === 429 || status === 502 || err.code === 'ECONNRESET' || err.code === 'ETIMEDOUT';
-
-      if (!isRetryable) {
-        console.error(`[${label}] Non-retryable error (status=${status}): ${err.message?.slice(0, 100)}`);
-        throw err; // Don't retry non-retryable errors
-      }
-
-      if (attempt < MAX_RETRIES) {
-        const delay = RETRY_DELAY_MS * Math.pow(2, attempt - 1); // 2s, 4s, 8s
-        console.log(`[${label}] Attempt ${attempt}/${MAX_RETRIES} failed (status=${status}). Retrying in ${delay}ms...`);
-        await new Promise(r => setTimeout(r, delay));
-      } else {
-        console.error(`[${label}] All ${MAX_RETRIES} attempts failed. Giving up.`);
-        throw err;
-      }
-    }
-  }
-  throw lastError;
-}
 
 export async function analyzeSentimentBatch(articles: BatchArticle[]): Promise<SentimentResult[]> {
-  if (!KIMI_API_KEY) {
-    console.log('[SentimentBatch] No KIMI_API_KEY');
+  if (!listAdapters().some(a => a.isConfigured())) {
+    console.log('[SentimentBatch] No LLM provider configured');
     return articles.map(() => ({ sentiment: 'neutral' as const, score: 0, reasoning: '' }));
   }
 
@@ -748,26 +683,19 @@ Rules:
 5. Lawsuits = always negative
 6. Return ONLY JSON, no markdown, no extra text`;
 
-  const response = await llmRequestWithRetry(
-    () => axios.post(
-      'https://api.moonshot.ai/v1/chat/completions',
-      {
-        model: KIMI_MODEL,
-        messages: [{ role: 'user', content: prompt }],
-        temperature: KIMI_MODEL.startsWith('kimi-k') ? 0.6 : 0.1,
-        max_tokens: 200 * batch.length,
-        response_format: { type: 'json_object' },
-        thinking: KIMI_MODEL.startsWith('kimi-k') ? { type: 'disabled' } : undefined,
-      },
-      {
-        headers: { 'Authorization': `Bearer ${KIMI_API_KEY}`, 'Content-Type': 'application/json' },
-        timeout: 30000,
-      }
-    ),
+  const result = await withLlmRetry(
+    () => chat({
+      task: 'SentimentBatchChunk',
+      messages: [{ role: 'user', content: prompt }],
+      temperature: 0.6,
+      maxTokens: 200 * batch.length,
+      json: true,
+      timeoutMs: 30000,
+    }),
     'SentimentBatchChunk'
   );
 
-  const content = response.data?.choices?.[0]?.message?.content || '';
+  const content = result.content;
   console.log(`[SentimentBatch] Raw: "${content.slice(0, 200)}..."`);
 
   // Parse JSON: { results: [{score, reasoning}, ...] }
@@ -883,7 +811,7 @@ interface TagImpactBatchItem {
 }
 
 export async function analyzeTagImpactBatch(items: TagImpactBatchItem[]): Promise<TagImpact[][]> {
-  if (!KIMI_API_KEY || items.length === 0) {
+  if (!listAdapters().some(a => a.isConfigured()) || items.length === 0) {
     return items.map(it => it.tags.map(t => ({ tag: t, score: 0, reasoning: '' })));
   }
 
@@ -934,26 +862,19 @@ Rules:
 4. Consider ONLY investor perspective
 5. Return ONLY JSON array, no markdown, no extra text`;
 
-  const response = await llmRequestWithRetry(
-    () => axios.post(
-      'https://api.moonshot.ai/v1/chat/completions',
-      {
-        model: KIMI_MODEL,
-        messages: [{ role: 'user', content: prompt }],
-        temperature: KIMI_MODEL.startsWith('kimi-k') ? 0.6 : 0.1,
-        max_tokens: 300 * batch.length,
-        response_format: { type: 'json_object' },
-        thinking: KIMI_MODEL.startsWith('kimi-k') ? { type: 'disabled' } : undefined,
-      },
-      {
-        headers: { 'Authorization': `Bearer ${KIMI_API_KEY}`, 'Content-Type': 'application/json' },
-        timeout: 30000,
-      }
-    ),
+  const result = await withLlmRetry(
+    () => chat({
+      task: 'TagImpactBatchChunk',
+      messages: [{ role: 'user', content: prompt }],
+      temperature: 0.6,
+      maxTokens: 300 * batch.length,
+      json: true,
+      timeoutMs: 30000,
+    }),
     'TagImpactBatchChunk'
   );
 
-  const content = response.data?.choices?.[0]?.message?.content || '';
+  const content = result.content;
   console.log(`[TagImpactBatch] Raw: "${content.slice(0, 200)}..."`);
 
   // Parse JSON: { results: [[{tag, impact, reasoning}], ...] }
@@ -1026,7 +947,7 @@ interface UnifiedBatchItem {
 }
 
 export async function analyzeUnifiedBatch(items: UnifiedBatchItem[], signal?: AbortSignal): Promise<UnifiedResult[]> {
-  if (!KIMI_API_KEY || items.length === 0) {
+  if (!listAdapters().some(a => a.isConfigured()) || items.length === 0) {
     return items.map(() => ({
       sentiment: 'neutral' as const, score: 0, reasoning: '', is_political: false, article_type: 'micro' as const, tag_impacts: [],
     }));
@@ -1101,27 +1022,22 @@ MANDATORY:
 
   console.log(`[UnifiedBatch] Prompt: ${prompt.length} chars for ${batch.length} articles`);
 
-  const response = await llmRequestWithRetry(
-    () => axios.post(
-      'https://api.moonshot.ai/v1/chat/completions',
-      {
-        model: KIMI_MODEL,
-        messages: [{ role: 'user', content: prompt }],
-        temperature: KIMI_MODEL.startsWith('kimi-k') ? 0.6 : 0.1,
-        max_tokens: 800 * batch.length, // 3 paragraphs reasoning + detailed tag_impacts — 500×n не хватает на длинные статьи
-        response_format: { type: 'json_object' },
-        thinking: KIMI_MODEL.startsWith('kimi-k') ? { type: 'disabled' } : undefined,
-      },
-      {
-        headers: { 'Authorization': `Bearer ${KIMI_API_KEY}`, 'Content-Type': 'application/json' },
-        timeout: 60000, // эмпирика: 30–35 с на коротких, в проде с длинным Bridgewater-промптом 35–45 с
-        signal,
-      }
-    ),
+  const result = await withLlmRetry(
+    () => chat({
+      task: 'UnifiedBatchChunk',
+      messages: [{ role: 'user', content: prompt }],
+      temperature: 0.6,
+      // ТЗ-217: maxTokens поднят с 800×n до 3000×n (решение владельца 2026-12-04) —
+      // 3 paragraphs reasoning + detailed tag_impacts не влезали в 800×n на длинных статьях
+      maxTokens: 3000 * batch.length,
+      json: true,
+      timeoutMs: 60000, // эмпирика: 30–35 с на коротких, в проде с длинным Bridgewater-промптом 35–45 с
+      signal,
+    }),
     'UnifiedBatchChunk'
   );
 
-  const content = response.data?.choices?.[0]?.message?.content || '';
+  const content = result.content;
   lastLlmRawContent = content;
   lastLlmTimestamp = new Date().toISOString();
   console.log(`[UnifiedBatch] Raw (${content.length} chars): "${content.slice(0, 300)}..."`);

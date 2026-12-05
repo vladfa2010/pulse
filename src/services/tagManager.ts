@@ -10,14 +10,12 @@
  */
 
 import { query } from '../config/db';
-import axios from 'axios';
 import { invalidateUserTagsCache } from './smartTagMatcher';
 import { backfillTagMatches } from './tagBackfill';
 import { getPlanById } from './subscription';
 import { getUserPlanId } from '../utils/users';
-
-const KIMI_API_KEY = process.env.KIMI_API_KEY;
-const KIMI_MODEL = process.env.KIMI_MODEL || 'kimi-k2.6';
+import { chat, withLlmRetry, webSearch } from './llm/client';
+import { listAdapters } from './llm/registry';
 
 // Допустимые типы тегов
 export const TAG_TYPES = [
@@ -75,8 +73,8 @@ export interface TagEnrichment {
  * This is called ONCE when tag is created — not per-news.
  */
 export async function enrichTagViaLLM(tagName: string): Promise<TagEnrichment | null> {
-  if (!KIMI_API_KEY) {
-    console.log('[TagEnrich] No KIMI_API_KEY, skipping enrichment');
+  if (!listAdapters().some(a => a.isConfigured())) {
+    console.log('[TagEnrich] No LLM provider configured, skipping enrichment');
     return null;
   }
 
@@ -236,94 +234,43 @@ Return JSON:
 
 Return ONLY JSON. If not found, use null for optional fields.`;
 
-  const messages: any[] = [
-    { role: 'system', content: systemPrompt },
-    { role: 'user', content: userPrompt },
-  ];
-
-  const isKimiK = KIMI_MODEL.startsWith('kimi-k');
-
   try {
-    // --- Round 1: force web search ---
+    // --- Round 1: web search (ТЗ-217: forced $web_search заменён на webSearch из LLM-клиента) ---
     console.log(`[TagEnrichSearch] Starting web search for "${tagName}"...`);
 
-    let response = await llmRequestWithRetry(
-      () => axios.post(
-        'https://api.moonshot.ai/v1/chat/completions',
-        {
-          model: KIMI_MODEL,
-          messages,
-          max_tokens: 2000,
-          response_format: { type: 'json_object' },
-          thinking: isKimiK ? { type: 'disabled' } : undefined,
-          tools: [
-            {
-              type: 'builtin_function',
-              function: { name: '$web_search' },
-            },
-          ],
-          tool_choice: {
-            type: 'builtin_function',
-            function: { name: '$web_search' },
-          },
-        },
-        {
-          headers: {
-            'Authorization': `Bearer ${KIMI_API_KEY}`,
-            'Content-Type': 'application/json',
-          },
-          timeout: 30000,
-        }
-      ),
+    const sources = await withLlmRetry(
+      () => webSearch({ query: searchQuery, task: 'TagEnrichSearch' }),
       'TagEnrichSearch'
     );
 
-    // --- Round 2: if search was called, feed results back ---
-    const choice = response.data?.choices?.[0];
-    const toolCalls = choice?.message?.tool_calls || [];
-
-    if (toolCalls.length > 0) {
-      messages.push({
-        role: 'assistant',
-        content: choice.message.content || '',
-        tool_calls: toolCalls,
-      });
-
-      for (const toolCall of toolCalls) {
-        if (toolCall.function?.name === '$web_search') {
-          messages.push({
-            role: 'tool',
-            tool_call_id: toolCall.id,
-            content: JSON.stringify(toolCall.function.arguments),
-          });
-        }
-      }
-
-      console.log(`[TagEnrichFinal] Processing search results for "${tagName}"...`);
-
-      response = await llmRequestWithRetry(
-        () => axios.post(
-          'https://api.moonshot.ai/v1/chat/completions',
-          {
-            model: KIMI_MODEL,
-            messages,
-            max_tokens: 2000,
-            response_format: { type: 'json_object' },
-            thinking: isKimiK ? { type: 'disabled' } : undefined,
-          },
-          {
-            headers: {
-              'Authorization': `Bearer ${KIMI_API_KEY}`,
-              'Content-Type': 'application/json',
-            },
-            timeout: 30000,
-          }
-        ),
-        'TagEnrichFinal'
-      );
+    if (sources.length === 0) {
+      console.log(`[TagEnrich] No search results for "${tagName}"`);
+      return null;
     }
 
-    const content = response.data?.choices?.[0]?.message?.content || '';
+    // --- Round 2: результаты поиска подкладываем в user-сообщение (структурированный JSON) ---
+    console.log(`[TagEnrichFinal] Processing search results for "${tagName}"...`);
+
+    const messages: any[] = [
+      { role: 'system', content: systemPrompt },
+      {
+        role: 'user',
+        content: `${userPrompt}\n\nРезультаты веб-поиска (JSON):\n${JSON.stringify(sources, null, 2)}`,
+      },
+    ];
+
+    const result = await withLlmRetry(
+      () => chat({
+        task: 'TagEnrichFinal',
+        messages,
+        json: true,
+        maxTokens: 2000,
+        timeoutMs: 30000,
+      }),
+      'TagEnrichFinal'
+    );
+
+    const content = result.content;
 
     const parsed = parseLlmJson(content);
     if (!parsed) {
@@ -415,41 +362,6 @@ function parseLlmJson(content: string): any | null {
   } catch {
     return null;
   }
-}
-
-// ─── Retry helper for LLM requests ─────────────────────────────────────────
-
-const MAX_RETRIES = 3;
-const RETRY_DELAY_MS = 2000;
-
-async function llmRequestWithRetry<T>(
-  fn: () => Promise<T>,
-  label: string
-): Promise<T> {
-  let lastError: any;
-  for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-    try {
-      return await fn();
-    } catch (err: any) {
-      lastError = err;
-      const status = err.response?.status;
-      const isRetryable = status === 429 || status === 502 || status === 503 || err.code === 'ECONNRESET' || err.code === 'ETIMEDOUT';
-
-      if (!isRetryable) {
-        throw err;
-      }
-
-      if (attempt < MAX_RETRIES) {
-        const delay = RETRY_DELAY_MS * Math.pow(2, attempt - 1);
-        console.log(`[${label}] Attempt ${attempt}/${MAX_RETRIES} failed (status=${status}). Retrying in ${delay}ms...`);
-        await new Promise(r => setTimeout(r, delay));
-      } else {
-        console.error(`[${label}] All ${MAX_RETRIES} attempts failed. Giving up.`);
-        throw err;
-      }
-    }
-  }
-  throw lastError;
 }
 
 /**
@@ -549,13 +461,13 @@ export function generateTagKeywords(tagName: string): string[] {
 // ═══════════════════════════════════════════════════════════════════════════
 
 /**
- * Автоопределение типа тега через LLM (Kimi API).
+ * Автоопределение типа тега через LLM (единый LLM-клиент, ТЗ-217).
  * Отправляем название → получаем один из TAG_TYPES.
  * Fallback: 'company' если LLM недоступен.
  */
 export async function detectTagTypeViaLLM(tagName: string): Promise<TagType> {
-  if (!KIMI_API_KEY) {
-    console.log('[TagTypeDetect] No KIMI_API_KEY, fallback to company');
+  if (!listAdapters().some(a => a.isConfigured())) {
+    console.log('[TagTypeDetect] No LLM provider configured, fallback to company');
     return 'company';
   }
 
@@ -582,24 +494,14 @@ Rules:
 Response format: company (or ticker, sector, trend, person, commodity, index, currency)`;
 
   try {
-    const response = await axios.post(
-      'https://api.moonshot.ai/v1/chat/completions',
-      {
-        model: KIMI_MODEL,
-        messages: [{ role: 'user', content: prompt }],
-        max_tokens: 10,
-        thinking: KIMI_MODEL.startsWith('kimi-k') ? { type: 'disabled' } : undefined,
-      },
-      {
-        headers: {
-          'Authorization': `Bearer ${KIMI_API_KEY}`,
-          'Content-Type': 'application/json',
-        },
-        timeout: 10000,
-      }
-    );
+    const result = await chat({
+      task: 'TagTypeDetect',
+      messages: [{ role: 'user', content: prompt }],
+      maxTokens: 10,
+      timeoutMs: 10000,
+    });
 
-    const content = response.data?.choices?.[0]?.message?.content?.toLowerCase().trim() || '';
+    const content = result.content.toLowerCase().trim();
     console.log(`[TagTypeDetect] LLM raw: "${content}" for "${tagName}"`);
 
     // Extract type from response

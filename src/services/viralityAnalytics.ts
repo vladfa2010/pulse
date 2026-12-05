@@ -20,16 +20,14 @@
  * runViralityAnalytics() (критерий приёмки №2).
  */
 
-import axios from 'axios';
 import { query } from '../config/db';
 import {
   VERIFIER_MODEL_TEMPERATURE,
   VERIFIER_TIMEOUT_MS,
 } from '../config/clustering';
 import { isRubricTitle } from './clustering';
-
-const KIMI_API_KEY = process.env.KIMI_API_KEY;
-const KIMI_MODEL = process.env.KIMI_MODEL || 'kimi-k2.6';
+import { chat } from './llm/client';
+import { listAdapters } from './llm/registry';
 
 // ТЗ-185 задача 2: выборка 30 кандидатов → фильтр рубрик в коде → топ-20
 const CANDIDATE_LIMIT = 30;
@@ -257,8 +255,8 @@ async function analyzeAndStore(
   entitiesText: string,
   inputIds: string[]
 ): Promise<void> {
-  if (!KIMI_API_KEY) {
-    console.warn('[Virality] KIMI_API_KEY не задан — пропуск');
+  if (!listAdapters().some(a => a.isConfigured())) {
+    console.warn('[Virality] LLM не сконфигурирован — пропуск');
     return;
   }
 
@@ -266,22 +264,15 @@ async function analyzeAndStore(
 
   let content = '';
   try {
-    const response = await axios.post(
-      'https://api.moonshot.ai/v1/chat/completions',
-      {
-        model: KIMI_MODEL,
-        messages: [{ role: 'user', content: prompt }],
-        temperature: KIMI_MODEL.startsWith('kimi-k') ? VERIFIER_MODEL_TEMPERATURE : 0.1,
-        max_tokens: MAX_TOKENS,
-        response_format: { type: 'json_object' },
-        thinking: KIMI_MODEL.startsWith('kimi-k') ? { type: 'disabled' } : undefined,
-      },
-      {
-        headers: { Authorization: `Bearer ${KIMI_API_KEY}`, 'Content-Type': 'application/json' },
-        timeout: VERIFIER_TIMEOUT_MS,
-      }
-    );
-    content = response.data?.choices?.[0]?.message?.content || '';
+    const result = await chat({
+      task: 'Virality',
+      messages: [{ role: 'user', content: prompt }],
+      temperature: VERIFIER_MODEL_TEMPERATURE,
+      maxTokens: MAX_TOKENS,
+      json: true,
+      timeoutMs: VERIFIER_TIMEOUT_MS,
+    });
+    content = result.content;
   } catch (err: any) {
     console.warn(`[Virality] ${scope}: LLM-ошибка: ${err.message?.slice(0, 120)} — старый отчёт остаётся`);
     return;

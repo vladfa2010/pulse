@@ -16,11 +16,9 @@
  * на фронте, escapeHtml в email/Telegram — Задача 5).
  */
 
-import axios from 'axios';
 import { WeeklyReportContent } from './weeklyReportContent';
-
-const KIMI_API_KEY = process.env.KIMI_API_KEY;
-const KIMI_MODEL = process.env.KIMI_MODEL || 'kimi-k2.6';
+import { chat } from '../llm/client';
+import { listAdapters, resolveActiveAdapter } from '../llm/registry';
 
 const OVERALL_MAX_ARTICLES = 100;  // ТЗ-191: до 100 шт. на общее саммари
 const PER_TAG_MAX_ARTICLES = 30;   // пер-теговое — короче и уже
@@ -127,25 +125,15 @@ ${formatArticles(articles, opts.compact ?? false)}
 // LLM call
 // ═══════════════════════════════════════════════════════════════════════════
 
-async function callKimi(prompt: string): Promise<string> {
-  const response = await axios.post(
-    'https://api.moonshot.ai/v1/chat/completions',
-    {
-      model: KIMI_MODEL,
-      messages: [{ role: 'user', content: prompt }],
-      temperature: KIMI_MODEL.startsWith('kimi-k') ? 0.6 : 0.3,
-      max_tokens: MAX_TOKENS,
-      thinking: KIMI_MODEL.startsWith('kimi-k') ? { type: 'disabled' } : undefined,
-    },
-    {
-      headers: {
-        Authorization: `Bearer ${KIMI_API_KEY}`,
-        'Content-Type': 'application/json',
-      },
-      timeout: TIMEOUT_MS,
-    }
-  );
-  const text = response.data?.choices?.[0]?.message?.content?.trim();
+async function callLlm(prompt: string): Promise<string> {
+  const result = await chat({
+    task: 'WeeklySummaryAI',
+    messages: [{ role: 'user', content: prompt }],
+    temperature: 0.6,
+    maxTokens: MAX_TOKENS,
+    timeoutMs: TIMEOUT_MS,
+  });
+  const text = result.content.trim();
   if (!text) throw new Error('empty LLM response');
   return text;
 }
@@ -158,23 +146,20 @@ async function generateWithCompactRetry(
   buildPrompt: (compact: boolean) => string,
   onCall: () => void
 ): Promise<string | null> {
-  if (!KIMI_API_KEY) return null;
+  if (!listAdapters().some(a => a.isConfigured())) return null;
   onCall();
   try {
-    return await callKimi(buildPrompt(false));
+    return await callLlm(buildPrompt(false));
   } catch (err: any) {
     console.error('[WeeklySummaryAI] LLM error:', err.message,
-      'status:', err.response?.status,
-      'body:', JSON.stringify(err.response?.data ?? null).slice(0, 500));
-    if (err.response?.status === 400) {
+      'status:', err?.status || err?.response?.status);
+    if ((err?.status || err?.response?.status) === 400) {
       try {
         onCall();
-        return await callKimi(buildPrompt(true));
+        return await callLlm(buildPrompt(true));
       } catch (retryErr: any) {
-        // Тело второго отказа тоже логируем (конвенция globalSummary.ts)
         console.error('[WeeklySummaryAI] LLM compact-retry error:', retryErr.message,
-          'status:', retryErr.response?.status,
-          'body:', JSON.stringify(retryErr.response?.data ?? null).slice(0, 500));
+          'status:', retryErr?.status || retryErr?.response?.status);
         return null;
       }
     }
@@ -274,7 +259,7 @@ export async function generateWeeklyAISummaries(
       perTag,
       meta: anySuccess
         ? {
-            model: KIMI_MODEL,
+            model: (await resolveActiveAdapter()).defaultModel(),
             generated_at: new Date().toISOString(),
             articles_count: Math.min(weekArticles.length, OVERALL_MAX_ARTICLES),
           }

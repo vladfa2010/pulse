@@ -248,6 +248,7 @@ CREATE TABLE IF NOT EXISTS news (
   tag_impact      JSONB DEFAULT '[]',  -- [{"tag":"tesla","impact":"negative","reasoning":"Stock dropped"}]
   -- LLM-поля (были только в /migrate-v3 — свежие БД их не получали)
   llm_error        TEXT,
+  llm_provider     VARCHAR(20) DEFAULT 'kimi', -- ТЗ-217: id LLM-провайдера ошибки
   llm_attempts     INTEGER DEFAULT 0,
   last_retry_at    TIMESTAMP,
   llm_raw_preview  TEXT,

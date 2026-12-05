@@ -30,7 +30,7 @@ import { AuthRequest } from '../middleware/auth';
 import { validate } from '../middleware/validate';
 import { z } from 'zod';
 import {
-  selectNewsByTags, buildSummaryPrompt, callSummaryLLM, SUMMARY_LLM_MODEL,
+  selectNewsByTags, buildSummaryPrompt, callSummaryLLM,
 } from '../services/userSummary';
 import { hasFeature } from '../services/subscription';
 import { acquireCronLock, releaseCronLock } from '../services/cron';
@@ -174,7 +174,7 @@ export async function generateClientSummary(clientId: number, hours: number = DE
   const llm = await callSummaryLLM(buildSummaryPrompt(tagNames, articles, hours));
   const mix = computeSentimentMix(articles);
   await upsertSummary(clientId, hours, llm.text, articles.length, mix, tags);
-  console.log(`[AdvisorSummaries] Client ${clientId} (${clientName}): generated ${llm.text.length} chars, articles=${articles.length}, model=${SUMMARY_LLM_MODEL}`);
+  console.log(`[AdvisorSummaries] Client ${clientId} (${clientName}): generated ${llm.text.length} chars, articles=${articles.length}, model=${llm.model}`);
   return { generated: true, skippedEmpty: false, articlesCount: articles.length, summary: llm.text };
 }
 

@@ -14,6 +14,7 @@ import {
   sendTestAlert,
   ALERT_EVENT_TYPES,
 } from '../services/adminAlerts';
+import { listAdapters } from '../services/llm/registry';
 
 const router = Router();
 const USE_SQLITE = process.env.USE_SQLITE === 'true';
@@ -142,7 +143,7 @@ router.get('/llm-errors', adminMiddleware, async (req, res) => {
       `);
 
       const recent = await query(`
-        SELECT id, title_ru, published_at, sentiment_source, llm_error, llm_attempts, llm_raw_preview, matched_tags
+        SELECT id, title_ru, published_at, sentiment_source, llm_error, llm_provider, llm_attempts, llm_raw_preview, matched_tags
         FROM news
         WHERE llm_error IS NOT NULL
           AND llm_attempts IS NOT NULL
@@ -219,7 +220,7 @@ router.post('/backfill', adminMiddleware, async (req, res) => {
       return res.json({ processed: 0, succeeded: 0, failed: 0, message: 'No articles to backfill' });
     }
 
-    const llmAvailable = !!process.env.KIMI_API_KEY;
+    const llmAvailable = listAdapters().some(a => a.isConfigured());
     let succeeded = 0;
     let failed = 0;
 

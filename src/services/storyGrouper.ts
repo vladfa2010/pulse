@@ -24,15 +24,13 @@
  * чтобы не ломать ручную разметку владельца.
  */
 
-import axios from 'axios';
 import { query } from '../config/db';
 import {
   VERIFIER_MODEL_TEMPERATURE,
   VERIFIER_TIMEOUT_MS,
 } from '../config/clustering';
-
-const KIMI_API_KEY = process.env.KIMI_API_KEY;
-const KIMI_MODEL = process.env.KIMI_MODEL || 'kimi-k2.6';
+import { chat } from './llm/client';
+import { listAdapters } from './llm/registry';
 
 // Батч до 30 кластеров с генерацией до 4000 токенов не укладывается
 // в VERIFIER_TIMEOUT_MS (60 с) — реальный таймаут генерации наблюдался
@@ -78,8 +76,8 @@ function fillTemplate(prompt: string, vars: Record<string, string>): string {
 }
 
 export async function runStoryGrouping(): Promise<{ assigned: number; candidates: number }> {
-  if (!KIMI_API_KEY) {
-    console.warn('[StoryGrouper] KIMI_API_KEY не задан — пропуск');
+  if (!listAdapters().some(a => a.isConfigured())) {
+    console.warn('[StoryGrouper] LLM не сконфигурирован — пропуск');
     return { assigned: 0, candidates: 0 };
   }
 
@@ -148,22 +146,15 @@ export async function runStoryGrouping(): Promise<{ assigned: number; candidates
 
   let content = '';
   try {
-    const response = await axios.post(
-      'https://api.moonshot.ai/v1/chat/completions',
-      {
-        model: KIMI_MODEL,
-        messages: [{ role: 'user', content: prompt }],
-        temperature: KIMI_MODEL.startsWith('kimi-k') ? VERIFIER_MODEL_TEMPERATURE : 0.1,
-        max_tokens: MAX_TOKENS,
-        response_format: { type: 'json_object' },
-        thinking: KIMI_MODEL.startsWith('kimi-k') ? { type: 'disabled' } : undefined,
-      },
-      {
-        headers: { Authorization: `Bearer ${KIMI_API_KEY}`, 'Content-Type': 'application/json' },
-        timeout: STORY_GROUPING_TIMEOUT_MS,
-      }
-    );
-    content = response.data?.choices?.[0]?.message?.content || '';
+    const result = await chat({
+      task: 'StoryGrouper',
+      messages: [{ role: 'user', content: prompt }],
+      temperature: VERIFIER_MODEL_TEMPERATURE,
+      maxTokens: MAX_TOKENS,
+      json: true,
+      timeoutMs: STORY_GROUPING_TIMEOUT_MS,
+    });
+    content = result.content;
   } catch (err: any) {
     console.warn(`[StoryGrouper] LLM-ошибка: ${err.message?.slice(0, 120)}`);
     return { assigned: 0, candidates: candidates.length };

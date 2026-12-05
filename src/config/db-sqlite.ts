@@ -1155,6 +1155,14 @@ export async function initSQLiteSchema(): Promise<void> {
     // Column already exists — ignore
   }
 
+  // Migration: ТЗ-217 — llm_provider для атрибуции ошибок LLM
+  try {
+    db.run("ALTER TABLE news ADD COLUMN llm_provider TEXT DEFAULT 'kimi'");
+    console.log('[SQLite] Migration: added news.llm_provider column');
+  } catch {
+    // Column already exists — ignore
+  }
+
   // Migration: ТЗ-102 (UGC + модерация) — SQLite-диалект: ADD COLUMN без
   // IF NOT EXISTS и строго по одной колонке на ALTER (диалектный риск ТЗ-102 §4).
   // created_at сверх буквы ТЗ-102: индекс idx_materials_moderation и FIFO-

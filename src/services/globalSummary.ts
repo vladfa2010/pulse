@@ -1,10 +1,8 @@
-import axios from 'axios';
 import { query } from '../config/db';
 import { nowSql } from '../utils/nowSql';
 import { primeMarketDialog } from './radioPodcast'; // аудит кеша F1: диалог в паре со сводкой
-
-const KIMI_API_KEY = process.env.KIMI_API_KEY;
-const KIMI_MODEL = process.env.KIMI_MODEL || 'kimi-k2.6';
+import { chat } from './llm/client';
+import { listAdapters } from './llm/registry';
 
 const USE_SQLITE = process.env.USE_SQLITE === 'true';
 
@@ -229,7 +227,7 @@ export async function generateGlobalSummary(
   const computePromise = (async (): Promise<GlobalSummaryCache> => {
     const { articles, count } = await fetchGlobalArticles();
 
-    if (!KIMI_API_KEY) {
+    if (!listAdapters().some(a => a.isConfigured())) {
       return {
         summary: `Новостей в ленте за последние 6 часов: ${count}. LLM недоступен для генерации обзора.`,
         generatedAt: null,
@@ -241,57 +239,37 @@ export async function generateGlobalSummary(
     const prompt = buildGlobalSummaryPrompt(articles);
     console.log(`[GlobalSummary] Generating, articles: ${count}`);
 
-    let llmResponse: any;
+    let content = '';
     try {
-      llmResponse = await axios.post(
-        'https://api.moonshot.ai/v1/chat/completions',
-        {
-          model: KIMI_MODEL,
-          messages: [{ role: 'user', content: prompt }],
-          temperature: KIMI_MODEL.startsWith('kimi-k') ? 0.6 : 0.3,
-          max_tokens: 600,
-          thinking: KIMI_MODEL.startsWith('kimi-k') ? { type: 'disabled' } : undefined,
-        },
-        {
-          headers: {
-            Authorization: `Bearer ${KIMI_API_KEY}`,
-            'Content-Type': 'application/json',
-          },
-          timeout: 180000,
-        }
-      );
+      const result = await chat({
+        task: 'GlobalSummary',
+        messages: [{ role: 'user', content: prompt }],
+        temperature: 0.6,
+        maxTokens: 600,
+        timeoutMs: 180000,
+      });
+      content = result.content;
     } catch (err: any) {
-      // ТЗ-50: тело ответа Moonshot с причиной отказа раньше терялось — логируем
+      // ТЗ-50: тело ответа с причиной отказа раньше терялось — логируем
       console.error('[GlobalSummary] LLM error:', err.message,
-        'status:', err.response?.status,
-        'body:', JSON.stringify(err.response?.data ?? null).slice(0, 500));
+        'status:', err?.status || err?.response?.status);
       // ТЗ-50: авто-деградация — один ретрай с ужатым промптом из уже выбранных статей
-      if (err.response?.status === 400 && articles.length > 40) {
+      const status = err?.status || err?.response?.status;
+      if (status === 400 && articles.length > 40) {
         console.warn('[GlobalSummary] 400 on full prompt, retrying with reduced (80 articles, compact)');
         const reduced = articles.slice(0, 80);
         try {
-          llmResponse = await axios.post(
-            'https://api.moonshot.ai/v1/chat/completions',
-            {
-              model: KIMI_MODEL,
-              messages: [{ role: 'user', content: buildGlobalSummaryPrompt(reduced, { compact: true }) }],
-              temperature: KIMI_MODEL.startsWith('kimi-k') ? 0.6 : 0.3,
-              max_tokens: 600,
-              thinking: KIMI_MODEL.startsWith('kimi-k') ? { type: 'disabled' } : undefined,
-            },
-            {
-              headers: {
-                Authorization: `Bearer ${KIMI_API_KEY}`,
-                'Content-Type': 'application/json',
-              },
-              timeout: 180000,
-            }
-          );
+          const retryResult = await chat({
+            task: 'GlobalSummary',
+            messages: [{ role: 'user', content: buildGlobalSummaryPrompt(reduced, { compact: true }) }],
+            temperature: 0.6,
+            maxTokens: 600,
+            timeoutMs: 180000,
+          });
+          content = retryResult.content;
         } catch (retryErr: any) {
-          // Тело второго отказа тоже логируем — по двум body видно, та ли причина (размер vs содержимое/параметры)
           console.error('[GlobalSummary] LLM retry error:', retryErr.message,
-            'status:', retryErr.response?.status,
-            'body:', JSON.stringify(retryErr.response?.data ?? null).slice(0, 500));
+            'status:', retryErr?.status || retryErr?.response?.status);
           throw retryErr;
         }
       } else {
@@ -300,7 +278,7 @@ export async function generateGlobalSummary(
     }
 
     const summaryText =
-      llmResponse.data?.choices?.[0]?.message?.content?.trim() ||
+      content.trim() ||
       'Не удалось сгенерировать обзор. Попробуйте обновить позже.';
 
     const now = new Date().toISOString();

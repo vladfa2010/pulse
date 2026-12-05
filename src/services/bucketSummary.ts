@@ -24,13 +24,12 @@
  */
 
 import { createHash } from 'crypto';
-import axios from 'axios';
 import { query } from '../config/db';
 import { sanitizeNewsTitle } from './newsTitle'; // ТЗ-222
+import { chat } from './llm/client';
+import { listAdapters, resolveActiveAdapter } from './llm/registry';
 
 const USE_SQLITE = process.env.USE_SQLITE === 'true';
-const KIMI_API_KEY = process.env.KIMI_API_KEY || '';
-const KIMI_MODEL = process.env.KIMI_MODEL || 'kimi-k2.6'; // конвенция проекта (cron.ts, tagManager.ts, match.ts)
 const LLM_TIMEOUT_MS = 30_000;
 const TOP_N_PROMPT = 30;
 
@@ -173,28 +172,20 @@ function buildPrompt(variant: 'bucket' | 'older', bucketKeyName: string | null, 
 }
 
 async function callLlm(prompt: string): Promise<string | null> {
-  if (!KIMI_API_KEY) {
-    console.log('[BucketSummary] no LLM key');
+  if (!listAdapters().some(a => a.isConfigured())) {
+    console.log('[BucketSummary] no LLM provider configured');
     return null;
   }
   try {
-    const response = await axios.post(
-      'https://api.moonshot.ai/v1/chat/completions',
-      {
-        model: KIMI_MODEL,
-        messages: [{ role: 'user', content: prompt }],
-        // ТЗ-218: kimi-k2.6 (reasoning) принимает ТОЛЬКО temperature 0.6 —
-        // иначе 400 "invalid temperature" (проверено на проде)
-        temperature: KIMI_MODEL.startsWith('kimi-k2.6') ? 0.6 : KIMI_MODEL.startsWith('kimi-k') ? 0.3 : 0.1,
-        max_tokens: 500,
-        thinking: KIMI_MODEL.startsWith('kimi-k') ? { type: 'disabled' } : undefined,
-      },
-      {
-        headers: { Authorization: `Bearer ${KIMI_API_KEY}`, 'Content-Type': 'application/json' },
-        timeout: LLM_TIMEOUT_MS,
-      }
-    );
-    return response.data?.choices?.[0]?.message?.content?.trim() || null;
+    const result = await chat({
+      task: 'BucketSummary',
+      messages: [{ role: 'user', content: prompt }],
+      // ТЗ-218: temperature 0.6 (из ветки kimi-k реестра 2.1-A21)
+      temperature: 0.6,
+      maxTokens: 500,
+      timeoutMs: LLM_TIMEOUT_MS,
+    });
+    return result.content.trim() || null;
   } catch (err: any) {
     console.warn(`[BucketSummary] LLM-ошибка: ${err.message?.slice(0, 120)}`);
     return null;
@@ -221,6 +212,7 @@ async function generateAndStore(
   const summary = await callLlm(buildPrompt(variant, bucketKeyName, articles));
   if (!summary) return;
 
+  const activeModel = (await resolveActiveAdapter()).defaultModel();
   const topNews = variant === 'bucket'
     ? JSON.stringify(articles.slice(0, 4).map((a) => ({ id: a.id, slug: a.slug, title: a.title, source: a.source, sentiment: a.sentiment, source_count: a.source_count, cascade: a.cluster_id != null })))
     : '[]';
@@ -249,10 +241,10 @@ async function generateAndStore(
            model = EXCLUDED.model,
            generated_at = NOW()`,
     USE_SQLITE
-      ? [userId, tagsHash, rs, re, variant, summary, topNews, KIMI_MODEL]
-      : [userId, tagsHash, rs, re, variant, summary, topNews, KIMI_MODEL]
+      ? [userId, tagsHash, rs, re, variant, summary, topNews, activeModel]
+      : [userId, tagsHash, rs, re, variant, summary, topNews, activeModel]
   );
-  memSet(tagsHash, { summary, generated_at: new Date().toISOString(), model: KIMI_MODEL }, variant);
+  memSet(tagsHash, { summary, generated_at: new Date().toISOString(), model: activeModel }, variant);
 }
 
 /**
@@ -364,6 +356,7 @@ export async function pregenBucketSummaries(
 
   let done = 0;
   let failed = 0;
+  const activeModel = (await resolveActiveAdapter()).defaultModel();
   for (const group of groups.values()) {
     try {
       const articles = await selectTopNewsForPrompt(group.tagIds, variant === 'bucket' ? rangeStart : null, rangeEnd);
@@ -394,8 +387,8 @@ export async function pregenBucketSummaries(
                  variant = EXCLUDED.variant, summary = EXCLUDED.summary,
                  top_news = EXCLUDED.top_news, model = EXCLUDED.model, generated_at = NOW()`,
           USE_SQLITE
-            ? [userId, groupHash, rs, re, variant, summary, topNews, KIMI_MODEL]
-            : [userId, groupHash, rs, re, variant, summary, topNews, KIMI_MODEL]
+            ? [userId, groupHash, rs, re, variant, summary, topNews, activeModel]
+            : [userId, groupHash, rs, re, variant, summary, topNews, activeModel]
         );
       }
       done++;

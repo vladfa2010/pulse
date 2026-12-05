@@ -174,7 +174,6 @@ async function main(): Promise<void> {
   const snap = await import('../services/notifications/weeklyReportSnapshot');
   const fmtMod = await import('../services/notifications/formatters');
   const statsMod = await import('../services/notifications/weeklyStats');
-  const axios = (await import('axios')).default;
   // ПРАВКА-2 к ТЗ-191: генерация пишет снапшот в ОТЧЁТНУЮ неделю (в пн–сб —
   // завершившаяся на прошлом вс) — сиды новостей кладём внутрь её окна
   const genTargetWs = statsMod.weeklyReportTargetWeekStart();
@@ -227,24 +226,50 @@ async function main(): Promise<void> {
     stats: null,
   });
 
-  // 3a. Без ключа (модуль загружен без KIMI_API_KEY): все null, 0 HTTP
-  let moonshotCalls = 0;
-  const origPost = axios.post;
-  (axios as any).post = async (url: string) => {
-    if (String(url).includes('moonshot')) { moonshotCalls++; return { data: { choices: [{ message: { content: 'x' } }] } }; }
-    return { data: { ok: true } };
+  // ТЗ-217: мок client.chat вместо axios. Мокаем модули services/llm/client
+  // и services/llm/registry в require.cache ДО require weeklySummaryAI.
+  let llmChatCalls = 0;
+  let llmChatShouldFail = false;
+  const llmClientPath = require.resolve('../services/llm/client');
+  const llmRegistryPath = require.resolve('../services/llm/registry');
+  const mockLlmClient = {
+    chat: async (opts: any) => {
+      llmChatCalls++;
+      if (llmChatShouldFail) {
+        const err: any = new Error('Request failed');
+        err.status = 500;
+        throw err;
+      }
+      return { content: 'ok', usage: { input: 10, output: 5 }, provider: 'kimi', model: 'kimi-k2.6' };
+    },
+    withLlmRetry: async (fn: any, _label: string) => fn(),
+    webSearch: async () => [],
   };
-  const aiNoKey = await import('../services/notifications/weeklySummaryAI');
+  const mockLlmRegistry = {
+    listAdapters: () => [{ id: 'kimi', isConfigured: () => !!process.env.KIMI_API_KEY, defaultModel: () => 'kimi-k2.6' }],
+    resolveActiveAdapter: async () => ({ id: 'kimi', isConfigured: () => true, defaultModel: () => 'kimi-k2.6' }),
+    getAdapter: (id: string) => id === 'kimi' ? { id: 'kimi', isConfigured: () => true, defaultModel: () => 'kimi-k2.6' } : undefined,
+    defaultAdapterId: 'kimi',
+  };
+  const origLlmClient = require.cache[llmClientPath];
+  const origLlmRegistry = require.cache[llmRegistryPath];
+  require.cache[llmClientPath] = { id: llmClientPath, filename: llmClientPath, loaded: true, exports: mockLlmClient } as any;
+  require.cache[llmRegistryPath] = { id: llmRegistryPath, filename: llmRegistryPath, loaded: true, exports: mockLlmRegistry } as any;
+
+  // 3a. Без ключа (KIMI_API_KEY не задан): все null, 0 LLM-вызовов
+  delete process.env.KIMI_API_KEY;
+  const aiPath = require.resolve('../services/notifications/weeklySummaryAI');
+  delete require.cache[aiPath];
+  const aiNoKey = require(aiPath);
   const rNoKey = await aiNoKey.generateWeeklyAISummaries(aiContent(2), { perTagEnabled: true, sleepMs: 0 });
   check('без ключа: overall=null, пер-теговые null, meta=null',
     rNoKey.summaries.overall === null
     && rNoKey.summaries.perTag.every((t: any) => t.summary === null)
     && rNoKey.summaries.meta === null, rNoKey.summaries);
-  check('без ключа: 0 HTTP-вызовов Moonshot', moonshotCalls === 0, moonshotCalls);
+  check('без ключа: 0 LLM-вызовов', llmChatCalls === 0, llmChatCalls);
 
   // 3b. Мок 200 (fresh-модуль с ключом): структура + ≤6 вызовов (1 + топ-5 тегов)
   process.env.KIMI_API_KEY = 'test-kimi-key';
-  const aiPath = require.resolve('../services/notifications/weeklySummaryAI');
   delete require.cache[aiPath];
   const aiWithKey = require(aiPath);
   const rOk = await aiWithKey.generateWeeklyAISummaries(aiContent(6), { perTagEnabled: true, sleepMs: 0 });
@@ -257,31 +282,30 @@ async function main(): Promise<void> {
   check('мок 200: вызовов ≤6 (1 общее + 5 по тегам)', rOk.llmCalls <= 6 && rOk.llmCalls === 6, rOk.llmCalls);
 
   // 3c. Мок 500: null без падения
-  (axios as any).post = async (url: string) => {
-    if (String(url).includes('moonshot')) {
-      moonshotCalls++;
-      const err: any = new Error('Request failed');
-      err.response = { status: 500, data: {} };
-      throw err;
-    }
-    return { data: { ok: true } };
-  };
-  const r500 = await aiWithKey.generateWeeklyAISummaries(aiContent(2), { perTagEnabled: true, sleepMs: 0 });
+  llmChatShouldFail = true;
+  delete require.cache[aiPath];
+  const aiFail = require(aiPath);
+  const r500 = await aiFail.generateWeeklyAISummaries(aiContent(2), { perTagEnabled: true, sleepMs: 0 });
   check('мок 500: overall=null, пер-теговые null, meta=null, без throw',
     r500.summaries.overall === null && r500.summaries.meta === null
     && r500.summaries.perTag.every((t: any) => t.summary === null), r500.summaries);
+  llmChatShouldFail = false;
 
   // 3d. Без фичи ai_summary: пер-теговые null БЕЗ вызовов (только 1 общее)
-  (axios as any).post = async (url: string) => {
-    if (String(url).includes('moonshot')) { moonshotCalls++; return { data: { choices: [{ message: { content: 'ok' } }] } }; }
-    return { data: { ok: true } };
-  };
-  const before = moonshotCalls;
-  const rNoFeature = await aiWithKey.generateWeeklyAISummaries(aiContent(6), { perTagEnabled: false, sleepMs: 0 });
+  delete require.cache[aiPath];
+  const aiNoFeature = require(aiPath);
+  const before = llmChatCalls;
+  const rNoFeature = await aiNoFeature.generateWeeklyAISummaries(aiContent(6), { perTagEnabled: false, sleepMs: 0 });
   check('без фичи: пер-теговые null БЕЗ вызовов, общее — 1 вызов',
     rNoFeature.summaries.perTag.every((t: any) => t.summary === null)
     && typeof rNoFeature.summaries.overall === 'string'
-    && moonshotCalls - before === 1, { calls: moonshotCalls - before });
+    && llmChatCalls - before === 1, { calls: llmChatCalls - before });
+
+  // Восстанавливаем оригинальные модули
+  if (origLlmClient) require.cache[llmClientPath] = origLlmClient;
+  else delete require.cache[llmClientPath];
+  if (origLlmRegistry) require.cache[llmRegistryPath] = origLlmRegistry;
+  else delete require.cache[llmRegistryPath];
 
   // 3e. Недоступный LLM в фазе генерации: снапшот создан, ai=null, крон не падает.
   // Модули перечитываем ПОСЛЕ снятия ключа — иначе сработал бы реальный HTTP к Moonshot.
@@ -297,7 +321,6 @@ async function main(): Promise<void> {
   check('генерация при недоступном LLM: снапшот создан, ai.overall=null, errors=0, 0 LLM-вызовов',
     !!errSnap && errSnap.ai?.overall === null && genRes.errors === 0 && genRes.llmCalls === 0,
     { generated: genRes.generated, errors: genRes.errors, llm: genRes.llmCalls });
-  (axios as any).post = origPost;
 
   // ═════════════════════════════════════════════════════════════════════════
   console.log('\nТЗ-191.9 (unit) Live-агрегаты: perDay только прошедшие будни, pace, без % дельт');
@@ -789,11 +812,18 @@ async function main(): Promise<void> {
         && 'id' in r && 'week_start' in r && 'total' in r && 'top_tag' in r));
 
     // ── 9. Live ─────────────────────────────────────────────────────────────
-    let moonshotDuringLive = 0;
-    (axios as any).post = async (url: string) => {
-      if (String(url).includes('moonshot')) { moonshotDuringLive++; return { data: {} }; }
-      return { data: { ok: true } };
-    };
+    // ТЗ-217: live не должен дёргать LLM — мок client.chat со счётчиком
+    let llmCallsDuringLive = 0;
+    const llmClientPathLive = require.resolve('../services/llm/client');
+    const origLlmClientLive = require.cache[llmClientPathLive];
+    require.cache[llmClientPathLive] = {
+      id: llmClientPathLive, filename: llmClientPathLive, loaded: true,
+      exports: {
+        chat: async () => { llmCallsDuringLive++; return { content: 'x', usage: { input: 0, output: 0 }, provider: 'kimi', model: 'kimi-k2.6' }; },
+        withLlmRetry: async (fn: any) => fn(),
+        webSearch: async () => [],
+      },
+    } as any;
     const elapsed = statsMod.elapsedWeekdays();
     const live1 = await httpGet(`/weekly/current`, J('live-user'));
     check('live → 200, live:true, elapsed_days = прошедшие будни',
@@ -805,7 +835,10 @@ async function main(): Promise<void> {
       typeof live1.data.pace?.elapsed_total === 'number'
       && typeof live1.data.pace?.prev_same_weekdays_total === 'number'
       && liveStats?.kpis?.totalDeltaWeekPct === null, live1.data.pace);
-    check('live: 0 LLM-вызовов', moonshotDuringLive === 0, moonshotDuringLive);
+    check('live: 0 LLM-вызовов', llmCallsDuringLive === 0, llmCallsDuringLive);
+    // Восстанавливаем оригинальный модуль
+    if (origLlmClientLive) require.cache[llmClientPathLive] = origLlmClientLive;
+    else delete require.cache[llmClientPathLive];
     const live2 = await httpGet(`/weekly/current`, J('live-user'));
     check('live: повторный запрос — из кэша 5 мин (X-Cache: hit)', live2.headers.get('x-cache') === 'hit');
     // live-chart: события из live-контента
@@ -823,7 +856,6 @@ async function main(): Promise<void> {
       // news_id из БД доехал до точки (CAST(id AS TEXT))
       && lc.data.sentiment[0].news_id === 'live-2' && lc.data.sentiment[1].news_id === 'live-1',
       lc.data.sentiment);
-    (axios as any).post = origPost;
     // воскресный сценарий: снапшот появился → {snapshot_id}
     const liveSnap = await snap.saveWeeklyReportSnapshot('live-user', ownerContent, null);
     const live3 = await httpGet(`/weekly/current`, J('live-user'));

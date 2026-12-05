@@ -23,16 +23,15 @@
  */
 
 import crypto from 'crypto';
-import axios from 'axios';
 import { query } from '../../config/db';
 import { nowSql } from '../../utils/nowSql';
 import { embedBatch, EMBEDDING_DIM, EMBEDDING_MAX_TEXT } from '../embeddings';
 import { VERIFIER_MODEL_TEMPERATURE } from '../../config/clustering';
 import { isMatchLlmEnabled } from './settings'; // ТЗ-172: рантайм-выключатель LLM-ранкера
+import { chat } from '../llm/client';
+import { listAdapters } from '../llm/registry';
 
 const USE_SQLITE = process.env.USE_SQLITE === 'true';
-const KIMI_API_KEY = process.env.KIMI_API_KEY;
-const KIMI_MODEL = process.env.KIMI_MODEL || 'kimi-k2.6';
 
 /** Суточный потолок LLM-вызовов ранкера (страховка стоимости, ТЗ-103 §4.1) */
 const MATCH_LLM_DAILY_LIMIT = parseInt(process.env.EDUCATION_MATCH_LLM_DAILY_LIMIT || '500', 10);
@@ -310,8 +309,8 @@ async function llmRankBatch(items: RankItem[], llmEnabled: boolean): Promise<Map
 
   // ТЗ-172: настройка выключена — пары пишутся только по тег-матчу (score NULL)
   if (!llmEnabled) return verdicts;
-  if (!KIMI_API_KEY) {
-    console.warn('[EducationMatch] KIMI_API_KEY не задан — RANK пропущен (пары только по тег-матчу, score NULL)');
+  if (!listAdapters().some(a => a.isConfigured())) {
+    console.warn('[EducationMatch] LLM не сконфигурирован — RANK пропущен (пары только по тег-матчу, score NULL)');
     return verdicts; // fail-closed по паттерну clusterVerifier
   }
   if (!matchLimitAvailable()) {
@@ -326,22 +325,15 @@ async function llmRankBatch(items: RankItem[], llmEnabled: boolean): Promise<Map
 
   let content = '';
   try {
-    const response = await axios.post(
-      'https://api.moonshot.ai/v1/chat/completions',
-      {
-        model: KIMI_MODEL,
-        messages: [{ role: 'user', content: RANK_PROMPT.split('{{PAIRS}}').join(pairsText) }],
-        temperature: KIMI_MODEL.startsWith('kimi-k') ? VERIFIER_MODEL_TEMPERATURE : 0.1,
-        max_tokens: 1024,
-        response_format: { type: 'json_object' },
-        thinking: KIMI_MODEL.startsWith('kimi-k') ? { type: 'disabled' } : undefined,
-      },
-      {
-        headers: { Authorization: `Bearer ${KIMI_API_KEY}`, 'Content-Type': 'application/json' },
-        timeout: 60_000,
-      },
-    );
-    content = response.data?.choices?.[0]?.message?.content || '';
+    const result = await chat({
+      task: 'EducationMatch',
+      messages: [{ role: 'user', content: RANK_PROMPT.split('{{PAIRS}}').join(pairsText) }],
+      temperature: VERIFIER_MODEL_TEMPERATURE,
+      maxTokens: 1024,
+      json: true,
+      timeoutMs: 60_000,
+    });
+    content = result.content;
   } catch (err: any) {
     console.warn(`[EducationMatch] LLM-ошибка ранкера: ${err.message?.slice(0, 120)}`);
     return verdicts;

@@ -3,10 +3,6 @@
  * PULSE — LLM-верификатор пар зоны сомнений (ТЗ-92, задача 3)
  * =============================================================================
  *
- * Конвенции вызова — строго как у smartTagMatcher (ТЗ-92): модель kimi-k2.6,
- * temperature 0.6 (thinking disabled), max_tokens с запасом, timeout 60000,
- * response_format: { type: 'json_object' }.
- *
  * Парсинг — ТОЛЬКО по явным ключам. ЗАПРЕЩЁН паттерн translate.ts:152-172
  * (Object.values без явных ключей — корневая причина утечки промпта в
  * title_ru, Методология §9.3): любое отсутствие ключа = пара ОТКЛОНЕНА
@@ -18,7 +14,6 @@
  * Все вызовы логируются (пара id, sim, вердикт, latency) — данные для аудита.
  */
 
-import axios from 'axios';
 import { CLUSTER_VERIFIER_PROMPT_TEMPLATE } from './clusterVerifierPrompt';
 import {
   VERIFIER_DAILY_LIMIT,
@@ -26,9 +21,8 @@ import {
   VERIFIER_TIMEOUT_MS,
   VERIFIER_MAX_TOKENS,
 } from '../config/clustering';
-
-const KIMI_API_KEY = process.env.KIMI_API_KEY;
-const KIMI_MODEL = process.env.KIMI_MODEL || 'kimi-k2.6';
+import { chat } from './llm/client';
+import { listAdapters } from './llm/registry';
 
 export interface PairSide {
   id: string;
@@ -77,8 +71,8 @@ export async function verifyPair(a: PairSide, b: PairSide, sim: number): Promise
     return { sameEvent: false, confidence: 0, reason: 'daily_limit' };
   }
 
-  if (!KIMI_API_KEY) {
-    console.warn('[ClusterVerifier] KIMI_API_KEY не задан — пара отклонена (fail-closed)');
+  if (!listAdapters().some(ad => ad.isConfigured())) {
+    console.warn('[ClusterVerifier] LLM не сконфигурирован — пара отклонена (fail-closed)');
     return { sameEvent: false, confidence: 0, reason: 'no_api_key' };
   }
 
@@ -100,22 +94,15 @@ export async function verifyPair(a: PairSide, b: PairSide, sim: number): Promise
   const startedAt = Date.now();
   let content = '';
   try {
-    const response = await axios.post(
-      'https://api.moonshot.ai/v1/chat/completions',
-      {
-        model: KIMI_MODEL,
-        messages: [{ role: 'user', content: prompt }],
-        temperature: KIMI_MODEL.startsWith('kimi-k') ? VERIFIER_MODEL_TEMPERATURE : 0.1,
-        max_tokens: VERIFIER_MAX_TOKENS,
-        response_format: { type: 'json_object' },
-        thinking: KIMI_MODEL.startsWith('kimi-k') ? { type: 'disabled' } : undefined,
-      },
-      {
-        headers: { Authorization: `Bearer ${KIMI_API_KEY}`, 'Content-Type': 'application/json' },
-        timeout: VERIFIER_TIMEOUT_MS,
-      }
-    );
-    content = response.data?.choices?.[0]?.message?.content || '';
+    const result = await chat({
+      task: 'ClusterVerifier',
+      messages: [{ role: 'user', content: prompt }],
+      temperature: VERIFIER_MODEL_TEMPERATURE,
+      maxTokens: VERIFIER_MAX_TOKENS,
+      json: true,
+      timeoutMs: VERIFIER_TIMEOUT_MS,
+    });
+    content = result.content;
   } catch (err: any) {
     console.warn(`[ClusterVerifier] LLM-ошибка (sim=${sim.toFixed(3)}): ${err.message?.slice(0, 120)}`);
     return { sameEvent: false, confidence: 0, reason: 'llm_error' };

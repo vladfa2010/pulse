@@ -24,6 +24,7 @@ import { slugify } from '../utils/slugify';
 import { populateNewsTagLinksBatch, EnrichmentTask } from './enrichment';
 import { embedAndClusterBatch } from './clustering';
 import { matchNewsToCourses } from './education/match'; // ТЗ-103: мэтчинг курсов (async, fail-safe)
+import { listAdapters } from './llm/registry';
 
 const INSTANCE_ID = `${process.env.HOSTNAME || 'unknown'}-${Date.now()}`;
 const SQL_NOW = "NOW()";
@@ -353,7 +354,7 @@ async function analyzeSentiment(
   signal: AbortSignal
 ): Promise<UnifiedResult[]> {
 
-  const llmAvailable = !!process.env.KIMI_API_KEY;
+  const llmAvailable = listAdapters().some(a => a.isConfigured());
   const unifiedResults: UnifiedResult[] = new Array(articles.length);
 
   // Batch dedup: 1 запрос вместо N

@@ -504,43 +504,43 @@ app.get('/debug/verify-delete/:userId', async (req, res) => {
 // Test model availability — checks if a specific model is accessible
 // ═══════════════════════════════════════════════════════════════════════════
 app.get('/test-model', async (req, res) => {
-  const testModel = (req.query.model as string) || 'kimi-k2.6';
-  const apiKey = process.env.KIMI_API_KEY;
+  const { chatAs } = await import('./services/llm/client');
+  const { resolveActiveAdapter, getAdapter } = await import('./services/llm/registry');
 
-  if (!apiKey) {
-    return res.status(500).json({ available: false, error: 'KIMI_API_KEY not set' });
+  // ТЗ-217: ?provider=<id> — тест конкретного адаптера; без параметра — активный
+  const providerId = req.query.provider as string | undefined;
+  const adapter = providerId ? getAdapter(providerId) : await resolveActiveAdapter();
+  if (!adapter) {
+    return res.status(400).json({ available: false, error: `Unknown provider: '${providerId}'` });
+  }
+  if (!adapter.isConfigured()) {
+    return res.status(500).json({ available: false, provider: adapter.id, error: `${adapter.id} API key not set` });
   }
 
   try {
-    const axios = (await import('axios')).default;
-    const response = await axios.post(
-      'https://api.moonshot.ai/v1/chat/completions',
-      {
-        model: testModel,
-        messages: [{ role: 'user', content: 'Say "OK"' }],
-        max_tokens: 10,
-      },
-      {
-        headers: { 'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
-        timeout: 10000,
-      }
-    );
-
+    const result = await chatAs(adapter.id, {
+      task: 'TestModel',
+      messages: [{ role: 'user', content: 'Say "OK"' }],
+      maxTokens: 10,
+      timeoutMs: 10000,
+    });
     res.json({
       available: true,
-      model: testModel,
-      response: response.data.choices?.[0]?.message?.content || 'no content',
-      usage: response.data.usage,
+      provider: result.provider,
+      model: result.model,
+      response: result.content || 'no content',
+      usage: result.usage,
     });
   } catch (err: any) {
     res.json({
       available: false,
-      model: testModel,
-      error: err.response?.status === 401 ? 'Unauthorized — model not available on current plan' :
-             err.response?.status === 404 ? 'Model not found' :
-             err.response?.status ? `HTTP ${err.response.status}: ${err.response.data?.error?.message || err.message}` :
+      provider: adapter.id,
+      model: adapter.defaultModel(),
+      error: err?.status === 401 ? 'Unauthorized — model not available on current plan' :
+             err?.status === 404 ? 'Model not found' :
+             err?.status ? `HTTP ${err.status}: ${err?.error?.message || err.message}` :
              err.message,
-      status_code: err.response?.status || null,
+      status_code: err?.status || null,
     });
   }
 });
@@ -2345,14 +2345,26 @@ app.get('/debug-cron', async (req, res) => {
 });
 
 app.get('/debug-env', async (req, res) => {
+  // ТЗ-217: провайдер-агностичный список из реестров (без хардкода имён)
+  const { listAdapters } = await import('./services/llm/registry');
+  const llmProviders = listAdapters().map((a) => {
+    const key = a.id === 'kimi' ? process.env.KIMI_API_KEY : a.id === 'deepseek' ? process.env.DEEPSEEK_API_KEY : undefined;
+    return {
+      id: a.id,
+      key_set: a.isConfigured(),
+      key_length: key ? key.length : 0,
+      key_prefix: key ? key.slice(0, 12) + '...' : null,
+      model: a.defaultModel(),
+    };
+  });
   res.json({
     has_database_url: !!process.env.DATABASE_URL,
     database_url_prefix: process.env.DATABASE_URL ? process.env.DATABASE_URL.slice(0, 20) + '...' : null,
     use_sqlite: process.env.USE_SQLITE === 'true',
-    kimi_key_set: !!process.env.KIMI_API_KEY,
-    kimi_key_length: process.env.KIMI_API_KEY ? process.env.KIMI_API_KEY.length : 0,
-    kimi_key_prefix: process.env.KIMI_API_KEY ? process.env.KIMI_API_KEY.slice(0, 12) + '...' : null,
-    kimi_model: process.env.KIMI_MODEL || 'kimi-k2.6 (default)',
+    providers: {
+      llm: llmProviders,
+      voice: [{ id: 'minimax', key_set: !!process.env.MINIMAX_API_KEY, model: process.env.MINIMAX_TTS_MODEL || 'speech-2.8-hd' }],
+    },
     cron_secret_set: !!CRON_SECRET_KEY,
     telegram_bot_set: !!process.env.TELEGRAM_BOT_TOKEN,
     telegram_bot_prefix: process.env.TELEGRAM_BOT_TOKEN ? process.env.TELEGRAM_BOT_TOKEN.split(':')[0] + ':...' : null,
@@ -4300,6 +4312,7 @@ async function start() {
     { sql: `ALTER TABLE news ADD COLUMN IF NOT EXISTS needs_translation BOOLEAN DEFAULT TRUE`, name: 'needs_translation' },
     { sql: `ALTER TABLE news ADD COLUMN IF NOT EXISTS is_political BOOLEAN DEFAULT FALSE`, name: 'is_political' },
     { sql: `ALTER TABLE news ADD COLUMN IF NOT EXISTS article_type VARCHAR(10) DEFAULT 'micro'`, name: 'article_type' },
+    { sql: `ALTER TABLE news ADD COLUMN IF NOT EXISTS llm_provider VARCHAR(20) DEFAULT 'kimi'`, name: 'llm_provider' },
     { sql: `CREATE TABLE IF NOT EXISTS cron_locks (job_name VARCHAR(50) PRIMARY KEY, locked_at TIMESTAMP, locked_by VARCHAR(100), expires_at TIMESTAMP DEFAULT ${_SQL_NOW})`, name: 'cron_locks' },
     // Notification matrix v1: product × channel subscriptions
     {

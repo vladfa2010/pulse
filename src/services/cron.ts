@@ -43,6 +43,8 @@ import { runSourceStatsDaily } from './sourceStatsDaily'; // ТЗ-186: срез�
 import { matchUnprocessedNews } from './education/match'; // ТЗ-103, задача 3: cron-страховка мэтчинга курсов
 import { rebuildKnowledgeGraph } from './education/knowledgeGraph'; // ТЗ-107 v3: ночной пересчёт графа знаний
 import { sendMcpRotationReminderEmail } from './mcpEmails'; // ТЗ-183 Задача 5: напоминания о ротации токенов
+import { chat } from './llm/client';
+import { listAdapters, resolveActiveAdapter } from './llm/registry';
 import { runMcpSecurityDaily } from './mcpSecurity'; // ТЗ-190: оценка безопасности /mcp, алертинг админу
 import { auditClubAccess, isClubConfigured } from './club'; // TZ-197-club: ежедневный аудит доступа в канал «Клуб»
 import { isEducationGraphEnabled } from '../config/knowledgeGraph'; // ТЗ-107 v3: фичефлаг графа
@@ -347,8 +349,8 @@ export async function releaseCronLock(jobName: string): Promise<void> {
 // ═══════════════════════════════════════════════════════════════════════════
 
 export async function processDeferredArticles(): Promise<void> {
-  // Проверяем есть ли ключ API
-  const llmAvailable = !!process.env.KIMI_API_KEY;
+  // Проверяем есть ли сконфигурированный LLM-провайдер (ТЗ-217)
+  const llmAvailable = listAdapters().some(a => a.isConfigured());
   if (!llmAvailable) {
     return; // LLM выключен — нечего retry'ить
   }
@@ -394,6 +396,7 @@ export async function processDeferredArticles(): Promise<void> {
               sentiment_reasoning = $3,
               sentiment_source = $4,
               llm_error = NULL,
+              llm_provider = NULL,
               last_retry_at = NOW(),
               tag_impact = $5,
               is_political = $6,
@@ -407,14 +410,16 @@ export async function processDeferredArticles(): Promise<void> {
       }
     } catch (err: any) {
       // Просто increment attempts — повторим позже
+      const activeProviderId = (await resolveActiveAdapter()).id;
       for (const article of batch) {
         await query(`
           UPDATE news
           SET llm_attempts = COALESCE(llm_attempts, 0) + 1,
               last_retry_at = NOW(),
-              llm_error = $1
+              llm_error = $1,
+              llm_provider = $3
           WHERE id = $2
-        `, [err.message?.slice(0, 200), article.id]);
+        `, [err.message?.slice(0, 200), article.id, activeProviderId]);
         failedAgain++;
       }
     }
@@ -606,8 +611,6 @@ export function startClusteringCron(opts?: { isShuttingDown?: () => boolean }) {
 // VERIFIER_MODEL_TEMPERATURE, thinking disabled для kimi-k*, response_format
 // json_object, fail-closed (§9.3): невалидный JSON → тема остаётся unnamed.
 const TOPICS_ENABLED = process.env.TOPICS_ENABLED === 'true';
-const KIMI_API_KEY = process.env.KIMI_API_KEY;
-const KIMI_MODEL = process.env.KIMI_MODEL || 'kimi-k2.6';
 
 const TOPICS_NAMING_LIMIT = 100;       // тем за запуск — разгребает накопленное после сбоев
 const TOPICS_NAMING_TIMEOUT_MS = 60_000;
@@ -635,7 +638,7 @@ interface TopicToName {
  *  Экспортировано для разовых джобов ручного нейминга (например, после
  *  внепланового перезапуска кластеризации — см. баг 2026-09-18). */
 export async function nameTopicWithLlm(topic: TopicToName): Promise<boolean> {
-  if (!KIMI_API_KEY) return false;
+  if (!listAdapters().some(a => a.isConfigured())) return false;
 
   // top-8 заголовков, максимум 2 на источник — берём свежие, дальше режем в JS.
   // Fallback на title_original: свежие новости часто ещё без перевода (title_ru
@@ -667,22 +670,15 @@ export async function nameTopicWithLlm(topic: TopicToName): Promise<boolean> {
 
   let content = '';
   try {
-    const response = await axios.post(
-      'https://api.moonshot.ai/v1/chat/completions',
-      {
-        model: KIMI_MODEL,
-        messages: [{ role: 'user', content: prompt }],
-        temperature: KIMI_MODEL.startsWith('kimi-k') ? VERIFIER_MODEL_TEMPERATURE : 0.1,
-        max_tokens: TOPICS_NAMING_MAX_TOKENS,
-        response_format: { type: 'json_object' },
-        thinking: KIMI_MODEL.startsWith('kimi-k') ? { type: 'disabled' } : undefined,
-      },
-      {
-        headers: { Authorization: `Bearer ${KIMI_API_KEY}`, 'Content-Type': 'application/json' },
-        timeout: TOPICS_NAMING_TIMEOUT_MS,
-      }
-    );
-    content = response.data?.choices?.[0]?.message?.content || '';
+    const result = await chat({
+      task: 'TopicsNaming',
+      messages: [{ role: 'user', content: prompt }],
+      temperature: VERIFIER_MODEL_TEMPERATURE,
+      maxTokens: TOPICS_NAMING_MAX_TOKENS,
+      json: true,
+      timeoutMs: TOPICS_NAMING_TIMEOUT_MS,
+    });
+    content = result.content;
   } catch (err: any) {
     console.warn(`[TopicsNaming] LLM-ошибка: ${err.message?.slice(0, 120)}`);
     return false;
