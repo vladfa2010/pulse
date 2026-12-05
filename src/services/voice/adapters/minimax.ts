@@ -7,9 +7,9 @@
  * Сами вызовы TTS и подкаст-чата в адаптер НЕ мигрируются (фасад для таба).
  */
 import type { VoiceAdapter } from '../types';
+import { MINIMAX_TTS_MODEL } from '../../../config/radio';
 
 const MINIMAX_API_KEY = process.env.MINIMAX_API_KEY;
-const MINIMAX_TTS_MODEL = process.env.MINIMAX_TTS_MODEL || 'speech-2.8-hd';
 const MINIMAX_CHAT_MODEL = process.env.MINIMAX_CHAT_MODEL || null;
 
 export const minimaxAdapter: VoiceAdapter = {

@@ -52,7 +52,7 @@ export const deepseekAdapter: LlmAdapter = {
     if (opts.thinkingDisabled !== false) params.thinking = { type: 'disabled' };
 
     let lastError: any;
-    // Пустой/whitespace content → один повтор (D6)
+    // Пустой/whitespace content → один повтор, затем throw (D6)
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const completion = await c.chat.completions.create(params, {
@@ -61,9 +61,12 @@ export const deepseekAdapter: LlmAdapter = {
         });
         const choice = completion.choices[0];
         const content = choice?.message?.content ?? '';
-        if (content.trim().length === 0 && attempt === 0) {
-          console.log(`[${opts.task}] provider=deepseek empty content, retrying once...`);
-          continue;
+        if (content.trim().length === 0) {
+          if (attempt === 0) {
+            console.log(`[${opts.task}] provider=deepseek empty content, retrying once...`);
+            continue;
+          }
+          throw new Error(`[${opts.task}] provider=deepseek empty content after retry`);
         }
         return {
           content,
@@ -79,7 +82,7 @@ export const deepseekAdapter: LlmAdapter = {
         throw err; // retry на уровне client.withLlmRetry, не здесь
       }
     }
-    throw lastError;
+    throw lastError ?? new Error(`[${opts.task}] provider=deepseek unexpected retry exhaustion`);
   },
 
   /**
@@ -150,7 +153,7 @@ export const deepseekAdapter: LlmAdapter = {
         throw err;
       }
     }
-    throw lastError;
+    throw lastError ?? new Error(`[${task}] provider=deepseek search: all retries exhausted (429)`);
   },
 
   pricing(): LlmPricing {

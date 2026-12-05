@@ -10,7 +10,7 @@
 import { Router } from 'express';
 import { adminMiddleware } from './admin';
 import { listAdapters, getAdapter, resolveActiveAdapter } from '../services/llm/registry';
-import { listVoiceAdapters } from '../services/voice/registry';
+import { listVoiceAdapters, defaultVoiceAdapterId } from '../services/voice/registry';
 import { getActiveProviderId, setActiveProvider, isFactCheckDeepSeekSearch, setFactCheckDeepSeekSearch } from '../services/llm/settings';
 import { chatAs } from '../services/llm/client';
 
@@ -50,7 +50,7 @@ router.get('/providers', adminMiddleware, async (req, res) => {
         providers: llmProviders,
       },
       radio: {
-        active: 'minimax',
+        active: defaultVoiceAdapterId,
         selectable: false,
         providers: voiceProviders,
       },

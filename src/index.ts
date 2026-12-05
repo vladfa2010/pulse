@@ -2348,8 +2348,11 @@ app.get('/debug-cron', async (req, res) => {
 app.get('/debug-env', async (req, res) => {
   // ТЗ-217: провайдер-агностичный список из реестров (без хардкода имён)
   const { listAdapters } = await import('./services/llm/registry');
+  const { listVoiceAdapters } = await import('./services/voice/registry');
+  // Ключ по конвенции env: {ID}_API_KEY в верхнем регистре
+  const envKeyFor = (id: string) => process.env[`${id.toUpperCase()}_API_KEY`];
   const llmProviders = listAdapters().map((a) => {
-    const key = a.id === 'kimi' ? process.env.KIMI_API_KEY : a.id === 'deepseek' ? process.env.DEEPSEEK_API_KEY : undefined;
+    const key = envKeyFor(a.id);
     return {
       id: a.id,
       key_set: a.isConfigured(),
@@ -2358,13 +2361,18 @@ app.get('/debug-env', async (req, res) => {
       model: a.defaultModel(),
     };
   });
+  const voiceProviders = listVoiceAdapters().map((a) => ({
+    id: a.id,
+    key_set: a.isConfigured(),
+    model: a.ttsModel(),
+  }));
   res.json({
     has_database_url: !!process.env.DATABASE_URL,
     database_url_prefix: process.env.DATABASE_URL ? process.env.DATABASE_URL.slice(0, 20) + '...' : null,
     use_sqlite: process.env.USE_SQLITE === 'true',
     providers: {
       llm: llmProviders,
-      voice: [{ id: 'minimax', key_set: !!process.env.MINIMAX_API_KEY, model: process.env.MINIMAX_TTS_MODEL || 'speech-2.8-hd' }],
+      voice: voiceProviders,
     },
     cron_secret_set: !!CRON_SECRET_KEY,
     telegram_bot_set: !!process.env.TELEGRAM_BOT_TOKEN,
