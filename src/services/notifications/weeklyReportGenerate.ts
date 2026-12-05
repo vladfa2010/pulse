@@ -32,8 +32,10 @@ export interface WeeklyGenerateResult {
   generated: number;
   /** юзеров с ошибкой (LLM/БД/что угодно) */
   errors: number;
-  /** фактических HTTP-вызовов Moonshot (аудит) */
+  /** фактических LLM-вызовов (аудит) */
   llmCalls: number;
+  /** ТЗ-217: id фактического LLM-провайдера (аудит) */
+  provider: string;
 }
 
 /**
@@ -97,7 +99,9 @@ export async function generateWeeklySnapshots(): Promise<WeeklyGenerateResult> {
   const candidates = await listCandidateUsers();
   console.log(`[WeeklyReportGenerate] ${candidates.length} candidate users, concurrency=${CONCURRENCY}`);
 
-  const result: WeeklyGenerateResult = { generated: 0, errors: 0, llmCalls: 0 };
+  const { resolveActiveAdapter } = await import('../llm/registry');
+  const activeProvider = (await resolveActiveAdapter()).id;
+  const result: WeeklyGenerateResult = { generated: 0, errors: 0, llmCalls: 0, provider: activeProvider };
   let cursor = 0;
 
   async function worker(): Promise<void> {

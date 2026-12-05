@@ -44,8 +44,10 @@ export interface WeeklyAISummaries {
 
 export interface WeeklyAIGenerationResult {
   summaries: WeeklyAISummaries;
-  /** фактическое число HTTP-вызовов Moonshot (аудит cron_log) */
+  /** фактическое число LLM-вызовов (аудит cron_log) */
   llmCalls: number;
+  /** ТЗ-217: id фактического LLM-провайдера (аудит) */
+  provider: string;
 }
 
 interface PromptArticle {
@@ -253,18 +255,20 @@ export async function generateWeeklyAISummaries(
     if (pauseMs > 0) await sleep(pauseMs);
   }
 
+  const activeAdapter = await resolveActiveAdapter();
   return {
     summaries: {
       overall,
       perTag,
       meta: anySuccess
         ? {
-            model: (await resolveActiveAdapter()).defaultModel(),
+            model: activeAdapter.defaultModel(),
             generated_at: new Date().toISOString(),
             articles_count: Math.min(weekArticles.length, OVERALL_MAX_ARTICLES),
           }
         : null,
     },
     llmCalls,
+    provider: activeAdapter.id,
   };
 }

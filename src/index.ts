@@ -70,6 +70,7 @@ import { ensureMusicDir } from './services/radioMusic'; // TZ70: папка фо
 import { ensureSfxDir } from './services/radioSfx'; // TZ71: папка SFX
 import appRoutes from './routes/app';
 import adminEducationRoutes from './routes/adminEducation'; // ТЗ-101: админка LMS «Образование»
+import adminLlmRoutes from './routes/adminLlm'; // ТЗ-217: админка LLM-провайдеров
 import educationRoutes from './routes/education';           // ТЗ-100 Задача 2: публичный API LMS
 import { authMiddleware, AuthRequest } from './middleware/auth';
 import { bootstrapStorage } from './services/storage/driver'; // ТЗ-100 v15: LMS storage bootstrap
@@ -3461,6 +3462,7 @@ app.use('/api/admin', adminLimiter, adminRoutes);     // GET /api/admin/users, /
 app.use('/api/admin', adminLimiter, adminMetricsRoutes); // GET /api/admin/metrics?section=...
 app.use('/api/admin/radio/mp3-cache', adminLimiter, adminRadioCacheRoutes); // ТЗ-65: dashboard MP3-кеша (stats/history/top-keys/clear/prewarm)
 app.use('/api/admin/education', adminLimiter, adminEducationRoutes); // ТЗ-101: LMS «Образование» (все методы за adminMiddleware)
+app.use('/api/admin/llm', adminLimiter, adminLlmRoutes); // ТЗ-217: LLM-провайдеры (adminMiddleware внутри)
 app.use('/api/admin/mcp', adminLimiter, adminMcpRoutes); // ТЗ-185: таба «МСП» — реестр токенов + отзыв (adminMiddleware внутри)
 app.use('/api/admin', adminLimiter, adminFactCheckingRoutes); // ТЗ-207: таба «Фактчекинг» — stats/list/detail сессий (adminMiddleware внутри)
 // ТЗ-118: dual mount. Legacy-префикс '/admin' удалить в Задаче 3.
