@@ -1162,6 +1162,12 @@ export async function initSQLiteSchema(): Promise<void> {
   } catch {
     // Column already exists — ignore
   }
+  try {
+    db.run("ALTER TABLE fact_check_sessions ADD COLUMN llm_provider TEXT DEFAULT 'kimi'");
+    console.log('[SQLite] Migration: added fact_check_sessions.llm_provider column');
+  } catch {
+    // Column already exists — ignore
+  }
 
   // Migration: ТЗ-102 (UGC + модерация) — SQLite-диалект: ADD COLUMN без
   // IF NOT EXISTS и строго по одной колонке на ALTER (диалектный риск ТЗ-102 §4).

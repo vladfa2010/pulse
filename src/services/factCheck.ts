@@ -22,6 +22,8 @@ import { serperSearch, SerperSource } from './serperSearch';
 import { sendFactCheckNotifications } from './factCheckNotifications';
 import { notifyAdmins } from './adminAlerts';
 import { computeCostUsd, DAILY_BUDGET_USD } from '../config/factCheckPricing';
+import { isFactCheckDeepSeekSearch } from './llm/settings';
+import { getAdapter } from './llm/registry';
 import { nowSql } from '../utils/nowSql';
 
 const USE_SQLITE = process.env.USE_SQLITE === 'true';
@@ -52,18 +54,18 @@ export interface SourceV4 {
   url: string;
   title: string;
   date: string;
-  engine?: 'kimi' | 'yandex_ru' | 'yandex_com' | 'serper_ru' | 'serper_en';
+  engine?: 'kimi' | 'yandex_ru' | 'yandex_com' | 'serper_ru' | 'serper_en' | 'deepseek';
 }
 
 interface SearchSource {
   title: string;
   url: string;
   snippet: string;
-  engine: 'kimi' | 'yandex_ru' | 'yandex_com' | 'serper_ru' | 'serper_en';
+  engine: 'kimi' | 'yandex_ru' | 'yandex_com' | 'serper_ru' | 'serper_en' | 'deepseek';
 }
 
 interface EngineStatus {
-  engine: 'kimi' | 'yandex_ru' | 'yandex_com' | 'serper_ru' | 'serper_en';
+  engine: 'kimi' | 'yandex_ru' | 'yandex_com' | 'serper_ru' | 'serper_en' | 'deepseek';
   status: 'ok' | 'error';
   sources: number;
   error?: string;
@@ -559,6 +561,36 @@ async function step1MultiSearch(
     emitStage(newsId, userId, 'search', { status: 'kimi_error', error: message });
   }
 
+  // ─── DeepSeek search (ТЗ-217, D3: включается ключом factcheck_deepseek_search) ───
+  if (await isFactCheckDeepSeekSearch()) {
+    emitStage(newsId, userId, 'search', { status: 'deepseek_search' });
+    const deepseekStart = Date.now();
+    try {
+      const deepseekAdapter = getAdapter('deepseek');
+      if (deepseekAdapter?.search && deepseekAdapter.isConfigured()) {
+        const dsSources = await deepseekAdapter.search(articleText.slice(0, 400), 10, 'FactCheckDeepSeek');
+        allSources.push(...dsSources.map((s) => ({
+          title: s.title,
+          url: s.url,
+          snippet: s.snippet,
+          engine: 'deepseek' as const,
+        })));
+        engineStatuses.push({ engine: 'deepseek', status: 'ok', sources: dsSources.length });
+        if (meter) meter.webSearchCalls += 1;
+        console.log(`[FactCheckPerf] job=${jobId || '-'} stage=engine:deepseek durationMs=${Date.now() - deepseekStart} sources=${dsSources.length}`);
+        emitStage(newsId, userId, 'search', { status: 'deepseek_done', sources: dsSources.length });
+      } else {
+        engineStatuses.push({ engine: 'deepseek', status: 'error', sources: 0, error: 'not configured' });
+        emitStage(newsId, userId, 'search', { status: 'deepseek_error', error: 'not configured' });
+      }
+    } catch (err: any) {
+      const message = err instanceof Error ? err.message : String(err);
+      engineStatuses.push({ engine: 'deepseek', status: 'error', sources: 0, error: message });
+      console.log(`[FactCheckPerf] job=${jobId || '-'} stage=engine:deepseek durationMs=${Date.now() - deepseekStart} error=${message}`);
+      emitStage(newsId, userId, 'search', { status: 'deepseek_error', error: message });
+    }
+  }
+
   // ─── Yandex RU ───
   emitStage(newsId, userId, 'search', { status: 'yandex_ru_search' });
   const yandexRuStart = Date.now();
@@ -749,14 +781,14 @@ async function step3Sources(
 
   // Восстанавливаем engine по достоверным данным из Step 1 (rawSources)
   // Приоритет: точный URL → домен → оставляем как есть
-  const engineByUrl = new Map<string, 'kimi' | 'yandex_ru' | 'yandex_com' | 'serper_ru' | 'serper_en'>();
+  const engineByUrl = new Map<string, 'kimi' | 'yandex_ru' | 'yandex_com' | 'serper_ru' | 'serper_en' | 'deepseek'>();
   for (const rs of rawSources) {
     if (rs.url && !engineByUrl.has(rs.url)) {
       engineByUrl.set(rs.url, rs.engine);
     }
   }
 
-  const engineByDomain = new Map<string, 'kimi' | 'yandex_ru' | 'yandex_com' | 'serper_ru' | 'serper_en'>();
+  const engineByDomain = new Map<string, 'kimi' | 'yandex_ru' | 'yandex_com' | 'serper_ru' | 'serper_en' | 'deepseek'>();
   for (const rs of rawSources) {
     if (rs.url) {
       try {

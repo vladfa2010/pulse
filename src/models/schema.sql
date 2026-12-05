@@ -752,6 +752,7 @@ CREATE TABLE IF NOT EXISTS fact_check_sessions (
   tokens_output     INTEGER DEFAULT 0,
   tokens_breakdown_json JSONB,
   model             TEXT,
+  llm_provider      VARCHAR(20) DEFAULT 'kimi', -- ТЗ-217: id LLM-провайдера сессии
   started_at        TIMESTAMPTZ DEFAULT NOW(),
   completed_at      TIMESTAMPTZ,
   updated_at        TIMESTAMPTZ DEFAULT NOW()

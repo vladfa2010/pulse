@@ -32,11 +32,10 @@ import crypto from 'crypto';
 import { query } from '../config/db';
 import { nowSql } from '../utils/nowSql';
 import { runFactCheckPipelineV4, getEmitter, FactCheckResultV4 } from './factCheck';
+import { chat } from './llm/client';
+import { listAdapters, getAdapter, resolveActiveAdapter } from './llm/registry';
 
 const USE_SQLITE = process.env.USE_SQLITE === 'true';
-const KIMI_API_KEY = process.env.KIMI_API_KEY;
-const KIMI_BASE_URL = process.env.KIMI_BASE_URL || 'https://api.moonshot.ai/v1';
-const FACT_CHECK_MODEL = process.env.FACT_CHECK_MODEL || 'kimi-k2.6';
 
 const POLL_INTERVAL_SECONDS = 5;
 const MAX_CONCURRENT_REQUESTS = 3;
@@ -187,44 +186,16 @@ export async function extractFromFile(
   fileName: string,
   mime: string
 ): Promise<ExtractedContent> {
-  if (!KIMI_API_KEY) throw new Error('KIMI_API_KEY not configured');
+  // ТЗ-217 (D8): Files API — Kimi-only, жёсткая привязка к адаптеру kimi
+  const adapter = getAdapter('kimi');
+  if (!adapter?.extractFileText || !adapter.isConfigured()) {
+    throw new Error('Загрузка файлов работает на Kimi — ключ KIMI_API_KEY не задан');
+  }
 
   const buffer = Buffer.from(fileBase64, 'base64');
   if (buffer.length === 0) throw new Error('Пустой файл');
 
-  const form = new FormData();
-  form.append('purpose', 'file-extract');
-  form.append('file', new Blob([buffer], { type: mime || 'application/octet-stream' }), fileName || 'file');
-
-  const headers: Record<string, string> = { Authorization: `Bearer ${KIMI_API_KEY}` };
-  const upload = await axios.post(`${KIMI_BASE_URL}/files`, form, {
-    timeout: 120000,
-    headers,
-    maxBodyLength: Infinity,
-    maxContentLength: Infinity,
-  });
-  const fileId = upload.data?.id;
-  if (!fileId) throw new Error('Kimi Files API не вернул id файла');
-
-  const content = await axios.get(`${KIMI_BASE_URL}/files/${fileId}/content`, {
-    timeout: 120000,
-    headers,
-  });
-
-  let text = '';
-  const data = content.data;
-  if (typeof data === 'string') {
-    text = data;
-  } else if (Array.isArray(data?.content)) {
-    text = data.content.map((c: any) => c?.text || '').join('\n');
-  } else {
-    text = data?.text || data?.content || '';
-  }
-  text = String(text || '').trim();
-
-  if (text.length < 100) {
-    throw new Error('Не удалось извлечь текст из файла (меньше 100 символов)');
-  }
+  const text = await adapter.extractFileText(fileBase64, fileName || 'file', mime || 'application/octet-stream');
 
   return {
     title: fileName || 'Файл',
@@ -311,24 +282,21 @@ const PREFILTER_SYSTEM = `Ты классификатор коротких вв�
  */
 export async function prefilterVerifiableText(text: string): Promise<string | null> {
   if (!PREFILTER_ENABLED) return null;
-  if (!KIMI_API_KEY) return null;
+  if (!listAdapters().some(a => a.isConfigured())) return null;
 
   try {
-    const response = await axios.post(
-      `${KIMI_BASE_URL}/chat/completions`,
-      {
-        model: FACT_CHECK_MODEL,
-        max_tokens: 10,
-        temperature: 0,
-        messages: [
-          { role: 'system', content: PREFILTER_SYSTEM },
-          { role: 'user', content: text.slice(0, 2000) },
-        ],
-      },
-      { timeout: 30000, headers: { Authorization: `Bearer ${KIMI_API_KEY}` } }
-    );
+    const result = await chat({
+      task: 'FactCheckPrefilter',
+      messages: [
+        { role: 'system', content: PREFILTER_SYSTEM },
+        { role: 'user', content: text.slice(0, 2000) },
+      ],
+      maxTokens: 10,
+      temperature: 0,
+      timeoutMs: 30000,
+    });
 
-    const content: string = response.data?.choices?.[0]?.message?.content || '';
+    const content: string = result.content;
     // Парсим первое слово в upper-case (response_format json_object не требуем)
     const first = content.trim().split(/\s+/)[0]?.replace(/[^A-ZА-Я]/gi, '').toUpperCase() || '';
 
@@ -568,7 +536,7 @@ async function processFactCheckRequest(requestId: string): Promise<void> {
       ...result,
       engines: result.engineStatuses,
       checked_at: new Date().toISOString(),
-      model: FACT_CHECK_MODEL,
+      model: (await resolveActiveAdapter()).defaultModel(),
       error: null,
     };
 

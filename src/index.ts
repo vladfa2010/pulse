@@ -4313,6 +4313,7 @@ async function start() {
     { sql: `ALTER TABLE news ADD COLUMN IF NOT EXISTS is_political BOOLEAN DEFAULT FALSE`, name: 'is_political' },
     { sql: `ALTER TABLE news ADD COLUMN IF NOT EXISTS article_type VARCHAR(10) DEFAULT 'micro'`, name: 'article_type' },
     { sql: `ALTER TABLE news ADD COLUMN IF NOT EXISTS llm_provider VARCHAR(20) DEFAULT 'kimi'`, name: 'llm_provider' },
+    { sql: `ALTER TABLE fact_check_sessions ADD COLUMN IF NOT EXISTS llm_provider VARCHAR(20) DEFAULT 'kimi'`, name: 'fc_sessions_llm_provider' },
     { sql: `CREATE TABLE IF NOT EXISTS cron_locks (job_name VARCHAR(50) PRIMARY KEY, locked_at TIMESTAMP, locked_by VARCHAR(100), expires_at TIMESTAMP DEFAULT ${_SQL_NOW})`, name: 'cron_locks' },
     // Notification matrix v1: product × channel subscriptions
     {
