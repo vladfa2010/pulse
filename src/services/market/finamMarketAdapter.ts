@@ -224,16 +224,19 @@ export interface QuoteWithChange {
   changePct: number;  // 24h % (0 если Finam не вернул)
 }
 
-/** ТЗ-56: парсит change_pct из Finam /quotes/latest.
- *  Приоритет: явное поле change_pct. Фолбэк: change / prev_close * 100. */
-function parseChangePct(quote: any): number {
+/** ТЗ-56/ТЗ-255: change / prevClose * 100.
+ *  Поля proto Quote: change (15), close (14) — prev close.
+ *  Поля change_pct и prev_close в proto НЕТ — мёртвая ветка удалена (ТЗ-255). */
+let finamQuoteKeysLogged = false;
+export function parseChangePct(quote: any): number {
   if (!quote) return 0;
-  if (quote.change_pct !== undefined && quote.change_pct !== null) {
-    const v = parseFloat(String(quote.change_pct.value ?? quote.change_pct));
-    return Number.isFinite(v) ? v : 0;
+  // ТЗ-255: диагностический лог один раз на процесс — подтверждение семантики close
+  if (!finamQuoteKeysLogged) {
+    finamQuoteKeysLogged = true;
+    console.log('[finam] quote keys:', Object.keys(quote), 'change:', quote.change, 'close:', quote.close);
   }
   const change = parseDecimal(quote.change);
-  const prevClose = parseDecimal(quote.prev_close);
+  const prevClose = parseDecimal(quote.close);
   if (prevClose > 0) return (change / prevClose) * 100;
   return 0;
 }
@@ -258,7 +261,21 @@ export async function getCurrentPrice(ticker: string, exchange: string): Promise
     priceCache.set(key, { data: null, expiresAt: Date.now() + TTL_PRICE_MS });
     return null;
   }
-  const result: QuoteWithChange = { price: last, changePct: parseChangePct(res.data?.quote) };
+  let changePct = parseChangePct(res.data?.quote);
+  // ТЗ-255 задача 2: фолбэк — Finam не заполнил change/close (экзотика).
+  // Считаем от последней D1-свечи. Ошибки → 0, цену не терять.
+  if (changePct === 0 && parseDecimal(res.data?.quote?.change) === 0 && parseDecimal(res.data?.quote?.close) === 0) {
+    try {
+      const candles = await getDailyCandles(ticker, exchange, 2);
+      if (candles.length >= 2) {
+        const prevClose = candles[candles.length - 2].close;
+        if (prevClose > 0) {
+          changePct = ((last - prevClose) / prevClose) * 100;
+        }
+      }
+    } catch { /* фолбэк молчаливый — changePct остаётся 0 */ }
+  }
+  const result: QuoteWithChange = { price: last, changePct };
   priceCache.set(key, { data: result, expiresAt: Date.now() + TTL_PRICE_MS });
   return result;
 }
