@@ -4474,6 +4474,11 @@ async function start() {
     { sql: `CREATE INDEX IF NOT EXISTS idx_news_fetched_at ON news(fetched_at DESC)`, name: 'idx_news_fetched_at' },
     { sql: `CREATE TABLE IF NOT EXISTS rss_source_meta (source_id VARCHAR(50) PRIMARY KEY, last_fetched_at TIMESTAMP NOT NULL DEFAULT ${USE_SQLITE ? "datetime('now', '-24 hours')" : "NOW() - INTERVAL '24 hours'"}, updated_at TIMESTAMP DEFAULT ${_SQL_NOW})`, name: 'rss_source_meta' },
     { sql: `CREATE TABLE IF NOT EXISTS llm_batches (id SERIAL PRIMARY KEY, status VARCHAR(20) NOT NULL, started_at TIMESTAMP NOT NULL, finished_at TIMESTAMP NOT NULL, articles_count INTEGER NOT NULL DEFAULT 0, success_count INTEGER NOT NULL DEFAULT 0, failed_count INTEGER NOT NULL DEFAULT 0, partial_count INTEGER NOT NULL DEFAULT 0, error_types JSONB DEFAULT '{}', created_at TIMESTAMP DEFAULT ${_SQL_NOW})`, name: 'llm_batches' },
+    // ТЗ-253: учёт LLM-токенов и стоимости
+    { sql: `CREATE TABLE IF NOT EXISTS llm_usage (id ${USE_SQLITE ? 'INTEGER PRIMARY KEY AUTOINCREMENT' : 'SERIAL PRIMARY KEY'}, provider VARCHAR(20) NOT NULL, model VARCHAR(50) NOT NULL, task VARCHAR(60) NOT NULL, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, search_calls INTEGER NOT NULL DEFAULT 0, cost_usd ${USE_SQLITE ? 'REAL' : 'NUMERIC(14,8)'} NOT NULL DEFAULT 0, created_at TIMESTAMP NOT NULL DEFAULT ${_SQL_NOW})`, name: 'llm_usage' },
+    { sql: `CREATE INDEX IF NOT EXISTS idx_llm_usage_created ON llm_usage(created_at)`, name: 'idx_llm_usage_created' },
+    { sql: `CREATE INDEX IF NOT EXISTS idx_llm_usage_provider ON llm_usage(provider)`, name: 'idx_llm_usage_provider' },
+    { sql: `CREATE INDEX IF NOT EXISTS idx_llm_usage_task ON llm_usage(task)`, name: 'idx_llm_usage_task' },
     // TGparser — RSS source (exists in rssSources.ts but missing in news_sources table)
     { sql: `INSERT INTO news_sources (name, display_name, type, config, enabled) VALUES ('tgparser', 'TG Parser News', 'rss', '{"url": "https://tgparser-web.onrender.com/rss", "lang": "ru", "category": "news"}', true) ON CONFLICT (name) DO NOTHING`, name: 'news_source_tgparser' },
     // Sentiment Index tables

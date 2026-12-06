@@ -10,6 +10,8 @@
  */
 import { resolveActiveAdapter, getAdapter, defaultAdapterId } from './registry';
 import type { LlmChatOptions, LlmChatResult, SearchSource } from './types';
+import { computeCostUsd } from './pricing';
+import { recordUsage } from './usage';
 
 /**
  * Вызов LLM через активный адаптер (из рантайм-настройки БД).
@@ -22,6 +24,12 @@ export async function chat(opts: LlmChatOptions): Promise<LlmChatResult> {
   }
   const result = await adapter.chat(opts);
   console.log(`[${opts.task}] provider=${result.provider} model=${result.model} in=${result.usage.input} out=${result.usage.output}`);
+  // ТЗ-253: fire-and-forget запись usage
+  recordUsage({
+    provider: result.provider, model: result.model, task: opts.task,
+    input: result.usage.input, output: result.usage.output, searchCalls: 0,
+    cost: computeCostUsd(result.provider, result.usage.input, result.usage.output, 0),
+  }).catch((e) => console.warn(`[LLM] usage write failed: ${e.message}`));
   return result;
 }
 
@@ -37,6 +45,12 @@ export async function chatAs(adapterId: string, opts: LlmChatOptions): Promise<L
   }
   const result = await adapter.chat(opts);
   console.log(`[${opts.task}] provider=${result.provider} model=${result.model} in=${result.usage.input} out=${result.usage.output}`);
+  // ТЗ-253: fire-and-forget запись usage
+  recordUsage({
+    provider: result.provider, model: result.model, task: opts.task,
+    input: result.usage.input, output: result.usage.output, searchCalls: 0,
+    cost: computeCostUsd(result.provider, result.usage.input, result.usage.output, 0),
+  }).catch((e) => console.warn(`[LLM] usage write failed: ${e.message}`));
   return result;
 }
 
@@ -47,16 +61,29 @@ export async function chatAs(adapterId: string, opts: LlmChatOptions): Promise<L
 export async function webSearch(opts: { query: string; count?: number; task: string }): Promise<SearchSource[]> {
   const adapter = await resolveActiveAdapter();
   const count = opts.count ?? 10;
+  let usedAdapter = adapter;
+  let sources: SearchSource[];
   if (adapter.search) {
-    return adapter.search(opts.query, count, opts.task);
+    sources = await adapter.search(opts.query, count, opts.task);
+  } else {
+    // Fallback на дефолтный адаптер с поиском
+    const fallback = getAdapter(defaultAdapterId);
+    if (fallback?.search) {
+      console.log(`[${opts.task}] provider=${adapter.id} has no search, falling back to '${defaultAdapterId}'`);
+      usedAdapter = fallback;
+      sources = await fallback.search(opts.query, count, opts.task);
+    } else {
+      throw new Error(`No search-capable LLM provider available (active: '${adapter.id}')`);
+    }
   }
-  // Fallback на дефолтный адаптер с поиском
-  const fallback = getAdapter(defaultAdapterId);
-  if (fallback?.search) {
-    console.log(`[${opts.task}] provider=${adapter.id} has no search, falling back to '${defaultAdapterId}'`);
-    return fallback.search(opts.query, count, opts.task);
-  }
-  throw new Error(`No search-capable LLM provider available (active: '${adapter.id}')`);
+  // ТЗ-253: fire-and-forget запись usage (searchCalls=1, cost=searchUsdPerCall)
+  const pricing = usedAdapter.pricing();
+  recordUsage({
+    provider: usedAdapter.id, model: usedAdapter.defaultModel(), task: opts.task,
+    input: 0, output: 0, searchCalls: 1,
+    cost: pricing.searchUsdPerCall,
+  }).catch((e) => console.warn(`[LLM] usage write failed: ${e.message}`));
+  return sources;
 }
 
 /**

@@ -28,7 +28,7 @@ let inflight: Promise<GlobalSummaryCache> | null = null;
 // ═══════════════════════════════════════════════════════════════════════════
 // Prompt builder
 // ═══════════════════════════════════════════════════════════════════════════
-function buildGlobalSummaryPrompt(
+export function buildGlobalSummaryPrompt(
   articles: { title: string; summary: string; tags: string[]; sentiment: string }[],
   opts: { compact?: boolean } = {}
 ): string {

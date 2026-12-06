@@ -1051,3 +1051,21 @@ CREATE TABLE IF NOT EXISTS telegram_club_members (
 
 CREATE INDEX IF NOT EXISTS idx_tg_club_members_status ON telegram_club_members(status);
 CREATE INDEX IF NOT EXISTS idx_tg_club_members_tg_user ON telegram_club_members(tg_user_id);
+
+-- ============================================================
+-- 28. llm_usage — учёт LLM-токенов и стоимости (ТЗ-253)
+-- ============================================================
+CREATE TABLE IF NOT EXISTS llm_usage (
+  id            SERIAL PRIMARY KEY,
+  provider      VARCHAR(20)  NOT NULL,
+  model         VARCHAR(50)  NOT NULL,
+  task          VARCHAR(60)  NOT NULL,
+  input_tokens  INTEGER      NOT NULL DEFAULT 0,
+  output_tokens INTEGER      NOT NULL DEFAULT 0,
+  search_calls  INTEGER      NOT NULL DEFAULT 0,
+  cost_usd      NUMERIC(14,8) NOT NULL DEFAULT 0,
+  created_at    TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_created ON llm_usage (created_at);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_provider ON llm_usage (provider);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_task ON llm_usage (task);

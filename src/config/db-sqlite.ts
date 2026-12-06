@@ -1169,6 +1169,27 @@ export async function initSQLiteSchema(): Promise<void> {
     // Column already exists — ignore
   }
 
+  // Migration: ТЗ-253 — llm_usage для учёта токенов и стоимости
+  try {
+    db.run(`CREATE TABLE IF NOT EXISTS llm_usage (
+      id            INTEGER PRIMARY KEY AUTOINCREMENT,
+      provider      TEXT NOT NULL,
+      model         TEXT NOT NULL,
+      task          TEXT NOT NULL,
+      input_tokens  INTEGER NOT NULL DEFAULT 0,
+      output_tokens INTEGER NOT NULL DEFAULT 0,
+      search_calls  INTEGER NOT NULL DEFAULT 0,
+      cost_usd      REAL NOT NULL DEFAULT 0,
+      created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+    )`);
+    db.run(`CREATE INDEX IF NOT EXISTS idx_llm_usage_created ON llm_usage (created_at)`);
+    db.run(`CREATE INDEX IF NOT EXISTS idx_llm_usage_provider ON llm_usage (provider)`);
+    db.run(`CREATE INDEX IF NOT EXISTS idx_llm_usage_task ON llm_usage (task)`);
+    console.log('[SQLite] Migration: created llm_usage table');
+  } catch {
+    // Table already exists — ignore
+  }
+
   // Migration: ТЗ-102 (UGC + модерация) — SQLite-диалект: ADD COLUMN без
   // IF NOT EXISTS и строго по одной колонке на ALTER (диалектный риск ТЗ-102 §4).
   // created_at сверх буквы ТЗ-102: индекс idx_materials_moderation и FIFO-

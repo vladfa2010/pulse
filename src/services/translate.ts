@@ -6,7 +6,7 @@ import { listAdapters } from './llm/registry';
 // ═══════════════════════════════════════════════════════════════════════════
 // Enhanced system prompt for high-quality Russian financial translation
 // ═══════════════════════════════════════════════════════════════════════════
-const TRANSLATION_PROMPT = `You are a senior financial news editor translating English headlines into Russian for a premium investment platform PULSE.
+export const TRANSLATION_PROMPT = `You are a senior financial news editor translating English headlines into Russian for a premium investment platform PULSE.
 
 STRICT RULES:
 1. Use professional business Russian — confident, precise, editorial quality

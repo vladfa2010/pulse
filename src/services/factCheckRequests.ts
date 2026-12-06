@@ -273,7 +273,7 @@ export function validateVerifiableText(text: string): string | null {
 
 const PREFILTER_ENABLED = (process.env.FACT_CHECK_PREFILTER || 'true') !== 'false';
 
-const PREFILTER_SYSTEM = `Ты классификатор коротких вводов. Определи тип ввода пользователя и ответь ОДНИМ словом из списка: FACT (проверяемое фактическое утверждение), OPINION (мнение, оценка, эмоция), NONSENSE (бессвязный набор символов), QUESTION (вопрос).`;
+export const PREFILTER_SYSTEM = `Ты классификатор коротких вводов. Определи тип ввода пользователя и ответь ОДНИМ словом из списка: FACT (проверяемое фактическое утверждение), OPINION (мнение, оценка, эмоция), NONSENSE (бессвязный набор символов), QUESTION (вопрос).`;
 
 /**
  * Слой 2 — один дешёвый LLM-вызов (max_tokens 10): FACT / OPINION / NONSENSE / QUESTION.

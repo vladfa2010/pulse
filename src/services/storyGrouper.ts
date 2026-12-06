@@ -41,7 +41,7 @@ const MAX_CANDIDATES = 30;
 const MAX_EXISTING_STORIES = 30;
 const MAX_TOKENS = 4000; // батч до 30 кластеров — с запасом
 
-const STORY_GROUPING_PROMPT = `Ты — редактор новостной ленты PULSE. Сгруппируй новостные каскады в СЮЖЕТЫ — развивающиеся истории.
+export const STORY_GROUPING_PROMPT = `Ты — редактор новостной ленты PULSE. Сгруппируй новостные каскады в СЮЖЕТЫ — развивающиеся истории.
 
 Критерий «одна история»: общий предмет И причинная цепочка. Примеры:
 - ежедневные сводки ПВО с разными числами — ОДИН сюжет (продолжающаяся история);
@@ -67,7 +67,7 @@ interface ClusterCandidate {
   samples: { title: string; source: string; published_at: string }[];
 }
 
-function fillTemplate(prompt: string, vars: Record<string, string>): string {
+export function fillTemplate(prompt: string, vars: Record<string, string>): string {
   let out = prompt;
   for (const [k, v] of Object.entries(vars)) {
     out = out.split(`{{${k}}}`).join(v);

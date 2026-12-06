@@ -39,7 +39,7 @@ const TOPICS_ENABLED = process.env.TOPICS_ENABLED === 'true';
 
 type ViralityScope = 'cascades_24h' | 'stories_7d' | 'topics';
 
-const VIRALITY_PROMPT = `Ты — редактор новостной ленты PULSE. Проанализируй, что провоцирует массовые перепечатки.
+export const VIRALITY_PROMPT = `Ты — редактор новостной ленты PULSE. Проанализируй, что провоцирует массовые перепечатки.
 
 Вход: список из до 20 самых цитируемых сущностей (заголовки, размеры, источники, длительность).
 {{ENTITIES}}

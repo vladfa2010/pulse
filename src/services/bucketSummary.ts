@@ -153,7 +153,7 @@ async function selectTopNewsForPrompt(
   return res.rows;
 }
 
-function buildPrompt(variant: 'bucket' | 'older', bucketKeyName: string | null, articles: Array<{ title: string; source: string }>): string {
+export function buildPrompt(variant: 'bucket' | 'older', bucketKeyName: string | null, articles: Array<{ title: string; source: string }>): string {
   const windowText = variant === 'bucket' && bucketKeyName
     ? BUCKET_LABEL[bucketKeyName] || 'за период'
     : 'за прошедшие дни';

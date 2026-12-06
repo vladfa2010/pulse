@@ -212,7 +212,7 @@ async function saveLLMCacheBatch(rows: { textHash: string; tags: string[] }[]): 
 }
 
 // Build LLM prompt for tag matching
-function buildTagPrompt(title: string, summary: string, availableTags: string[]): string {
+export function buildTagPrompt(title: string, summary: string, availableTags: string[]): string {
   const tagList = availableTags.map(id => `- ${id}`).join('\n');
 
   return `Analyze this news article and determine which of the following tags apply.
@@ -228,6 +228,21 @@ Instructions:
 2. Be strict — only include tags that are clearly relevant
 3. Consider both direct mentions and strong thematic connections
 4. Return empty array [] if no tags match
+
+Response format: ["tag1", "tag2"] or []`;
+}
+
+// ТЗ-253: builder-функции промптов для каталога методов (A4-A7)
+export function buildRelatedTagsPrompt(tagId: string, otherTags: string[]): string {
+  return `Given the tag "${tagId}", which of the following tags are semantically related or commonly associated with it?
+
+Candidate tags: ${otherTags.join(', ')}
+
+Instructions:
+1. Return ONLY a JSON array of related tag IDs
+2. Tags are related if they belong to the same sector, industry, or are commonly mentioned together
+3. Be selective — return only strongly related tags (0-5 tags)
+4. Return empty array [] if no strong connections exist
 
 Response format: ["tag1", "tag2"] or []`;
 }
@@ -295,7 +310,7 @@ export interface TagMatchBatchItem {
   keywordTags?: string[];
 }
 
-function buildTagPromptBatch(items: TagMatchBatchItem[], availableTags: string[]): string {
+export function buildTagPromptBatch(items: TagMatchBatchItem[], availableTags: string[]): string {
   const tagList = availableTags.map(id => `- ${id}`).join('\n');
   const articlesText = items.map((it, i) => {
     return `[${i + 1}] Title: ${it.title.slice(0, 200)}\nSummary: ${it.summary.slice(0, 400)}`;
@@ -480,17 +495,7 @@ export async function getRelatedTags(tagId: string, allTagIds?: string[]): Promi
     return [];
   }
 
-  const prompt = `Given the tag "${tagId}", which of the following tags are semantically related or commonly associated with it?
-
-Candidate tags: ${otherTags.join(', ')}
-
-Instructions:
-1. Return ONLY a JSON array of related tag IDs
-2. Tags are related if they belong to the same sector, industry, or are commonly mentioned together
-3. Be selective — return only strongly related tags (0-5 tags)
-4. Return empty array [] if no strong connections exist
-
-Response format: ["tag1", "tag2"] or []`;
+  const prompt = buildRelatedTagsPrompt(tagId, otherTags);
 
   try {
     const result = await chat({
@@ -650,14 +655,9 @@ export async function analyzeSentimentBatch(articles: BatchArticle[]): Promise<S
   return results;
 }
 
-async function analyzeSentimentBatchChunk(batch: BatchArticle[]): Promise<SentimentResult[]> {
-  // Build numbered prompt
-  let articlesText = '';
-  batch.forEach((a, i) => {
-    articlesText += `\n[${i + 1}] Title: ${a.title.slice(0, 150)}\nSummary: ${a.summary.slice(0, 250)}\n`;
-  });
-
-  const prompt = `You are an experienced investment analyst. Evaluate the sentiment of ${batch.length} financial news articles from an investor's perspective.
+// ТЗ-253: builder для A5 (сентимент-батч)
+export function buildSentimentBatchPrompt(batchSize: number, articlesText: string): string {
+  return `You are an experienced investment analyst. Evaluate the sentiment of ${batchSize} financial news articles from an investor's perspective.
 
 ${articlesText}
 
@@ -676,12 +676,22 @@ Return ONLY a JSON object with "results" key containing an array (one object per
 ]}
 
 Rules:
-1. Return EXACTLY ${batch.length} objects — same order as articles above
+1. Return EXACTLY ${batchSize} objects — same order as articles above
 2. Each reasoning: 2 paragraphs separated by \\n\\n. P1 = facts (what happened). P2 = investment significance (why it matters to investors).
 3. **ALL reasoning MUST be in Russian**
 4. Consider ONLY investor perspective (layoff may be positive for investors = cost cutting)
 5. Lawsuits = always negative
 6. Return ONLY JSON, no markdown, no extra text`;
+}
+
+async function analyzeSentimentBatchChunk(batch: BatchArticle[]): Promise<SentimentResult[]> {
+  // Build numbered prompt
+  let articlesText = '';
+  batch.forEach((a, i) => {
+    articlesText += `\n[${i + 1}] Title: ${a.title.slice(0, 150)}\nSummary: ${a.summary.slice(0, 250)}\n`;
+  });
+
+  const prompt = buildSentimentBatchPrompt(batch.length, articlesText);
 
   const result = await withLlmRetry(
     () => chat({
@@ -838,14 +848,9 @@ export async function analyzeTagImpactBatch(items: TagImpactBatchItem[]): Promis
   return results;
 }
 
-async function analyzeTagImpactBatchChunk(batch: TagImpactBatchItem[]): Promise<TagImpact[][]> {
-  // Build numbered prompt with all articles and their tags
-  let articlesText = '';
-  batch.forEach((it, i) => {
-    articlesText += `\n[${i + 1}] Title: ${it.title.slice(0, 120)}\nSummary: ${it.summary.slice(0, 200)}\nTags: ${it.tags.join(', ')}\n`;
-  });
-
-  const prompt = `Analyze how each financial news article affects its tags. Return score (-10..+10) + brief reasoning for EACH tag.
+// ТЗ-253: builder для A6 (tag impact батч)
+export function buildTagImpactBatchPrompt(batchSize: number, articlesText: string): string {
+  return `Analyze how each financial news article affects its tags. Return score (-10..+10) + brief reasoning for EACH tag.
 
 ${articlesText}
 
@@ -856,11 +861,21 @@ Return ONLY a JSON object with "results" key. Each element in results is an arra
 ]}
 
 Rules:
-1. Return EXACTLY ${batch.length} inner arrays — same order as articles
+1. Return EXACTLY ${batchSize} inner arrays — same order as articles
 2. Each inner array must have one object per tag from that article
 3. **ALL reasoning MUST be in Russian**
 4. Consider ONLY investor perspective
 5. Return ONLY JSON array, no markdown, no extra text`;
+}
+
+async function analyzeTagImpactBatchChunk(batch: TagImpactBatchItem[]): Promise<TagImpact[][]> {
+  // Build numbered prompt with all articles and their tags
+  let articlesText = '';
+  batch.forEach((it, i) => {
+    articlesText += `\n[${i + 1}] Title: ${it.title.slice(0, 120)}\nSummary: ${it.summary.slice(0, 200)}\nTags: ${it.tags.join(', ')}\n`;
+  });
+
+  const prompt = buildTagImpactBatchPrompt(batch.length, articlesText);
 
   const result = await withLlmRetry(
     () => chat({
@@ -964,13 +979,9 @@ export async function analyzeUnifiedBatch(items: UnifiedBatchItem[], signal?: Ab
   return results;
 }
 
-async function analyzeUnifiedBatchChunk(batch: UnifiedBatchItem[], signal?: AbortSignal): Promise<UnifiedResult[]> {
-  let articlesText = '';
-  batch.forEach((it, idx) => {
-    articlesText += `\n[${idx + 1}] Title: ${it.title.slice(0, 120)}\nSummary: ${it.summary.slice(0, 200)}\nTags: ${it.tags.join(', ')}\n`;
-  });
-
-  const prompt = `You are a senior portfolio manager at Bridgewater Associates. Analyze ${batch.length} financial news articles from a STRICT INVESTOR perspective.
+// ТЗ-253: builder для A7 (unified-анализ Bridgewater)
+export function buildUnifiedBatchPrompt(batchSize: number, articlesText: string): string {
+  return `You are a senior portfolio manager at Bridgewater Associates. Analyze ${batchSize} financial news articles from a STRICT INVESTOR perspective.
 
 For each article you MUST provide:
 
@@ -1013,12 +1024,21 @@ Return ONLY JSON with "results" array:
 {"results": [{"score": 5, "article_type": "micro", "reasoning": "Apple отчиталась о рекордной прибыли в $2.18 на акцию за Q3, превысив прогнозы аналитиков на 15%. Выручка выросла на 8% г/г до $94.9 млрд благодаря сильным продажам iPhone 16.\\n\\nДля акционеров Apple это сильный позитивный сигнал. Превышение прогнозов подтверждает стратегию премиального ценообразования и устойчивый спрос несмотря на экономические трудности. Дивиденды остаются надёжными.\\n\\nКонкуренты вроде Samsung столкнутся с давлением, чтобы соответствовать результатам Apple. Поставщики (TSMC, Foxconn) выиграют от увеличения заказов. Технологический сектор в целом может получить позитивный импульс.", "is_political": false, "tag_impacts": [{"tag": "apple", "score": 8, "reasoning": "Прибыль превысила прогнозы на 15%"}]}]}
 
 MANDATORY:
-- EXACTLY ${batch.length} objects
+- EXACTLY ${batchSize} objects
 - MICRO: full -10..+10 scale. MACRO: score ALWAYS 0
 - Reasoning MUST have 3 paragraphs separated by \\n\\n
 - **ALL reasoning and tag_impact reasoning MUST be in Russian**
 - Tag impacts MUST be context-aware
 - ONLY JSON, no markdown`;
+}
+
+async function analyzeUnifiedBatchChunk(batch: UnifiedBatchItem[], signal?: AbortSignal): Promise<UnifiedResult[]> {
+  let articlesText = '';
+  batch.forEach((it, idx) => {
+    articlesText += `\n[${idx + 1}] Title: ${it.title.slice(0, 120)}\nSummary: ${it.summary.slice(0, 200)}\nTags: ${it.tags.join(', ')}\n`;
+  });
+
+  const prompt = buildUnifiedBatchPrompt(batch.length, articlesText);
 
   console.log(`[UnifiedBatch] Prompt: ${prompt.length} chars for ${batch.length} articles`);
 

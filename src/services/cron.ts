@@ -616,7 +616,7 @@ const TOPICS_NAMING_LIMIT = 100;       // тем за запуск — разг�
 const TOPICS_NAMING_TIMEOUT_MS = 60_000;
 const TOPICS_NAMING_MAX_TOKENS = 500;  // {"name": "2–5 слов", "summary": "1 предложение"}
 
-const TOPICS_NAMING_PROMPT = `Ты — редактор новостной ленты PULSE. Дай короткое название теме новостей.
+export const TOPICS_NAMING_PROMPT = `Ты — редактор новостной ленты PULSE. Дай короткое название теме новостей.
 
 Заголовки новостей темы (top-8, максимум 2 на источник):
 {{HEADLINES}}

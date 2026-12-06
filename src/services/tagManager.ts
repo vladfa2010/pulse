@@ -67,18 +67,8 @@ export interface TagEnrichment {
   description_ru: string;      // 2-paragraph description in Russian
 }
 
-/**
- * Enrich tag via LLM (SINGLE call per tag creation).
- * Returns: type, ticker, related entities, synonyms, key products.
- * This is called ONCE when tag is created — not per-news.
- */
-export async function enrichTagViaLLM(tagName: string): Promise<TagEnrichment | null> {
-  if (!listAdapters().some(a => a.isConfigured())) {
-    console.log('[TagEnrich] No LLM provider configured, skipping enrichment');
-    return null;
-  }
-
-  const systemPrompt = `You are a financial data enrichment system. Your task is to research entities using web search and return structured data.
+// ТЗ-253: system prompt для enrichTagViaLLM (A9) — вынесен на уровень модуля для каталога
+export const TAG_ENRICH_SYSTEM_PROMPT = `You are a financial data enrichment system. Your task is to research entities using web search and return structured data.
 
 You MUST use $web_search to find current information about the tag before responding. Do not rely on your training data.
 
@@ -196,6 +186,19 @@ For the requested tag you must research and return the REAL data using $web_sear
 If you don't know the entity, return null for optional fields and a generic description.
 NEVER return Apple/Microsoft/Google data for an unrelated tag.
 DO NOT copy the example data.`;
+
+/**
+ * Enrich tag via LLM (SINGLE call per tag creation).
+ * Returns: type, ticker, related entities, synonyms, key products.
+ * This is called ONCE when tag is created — not per-news.
+ */
+export async function enrichTagViaLLM(tagName: string): Promise<TagEnrichment | null> {
+  if (!listAdapters().some(a => a.isConfigured())) {
+    console.log('[TagEnrich] No LLM provider configured, skipping enrichment');
+    return null;
+  }
+
+  const systemPrompt = TAG_ENRICH_SYSTEM_PROMPT;
 
   const isRussian = /[а-яё]/i.test(tagName);
   const searchQuery = isRussian
@@ -465,13 +468,9 @@ export function generateTagKeywords(tagName: string): string[] {
  * Отправляем название → получаем один из TAG_TYPES.
  * Fallback: 'company' если LLM недоступен.
  */
-export async function detectTagTypeViaLLM(tagName: string): Promise<TagType> {
-  if (!listAdapters().some(a => a.isConfigured())) {
-    console.log('[TagTypeDetect] No LLM provider configured, fallback to company');
-    return 'company';
-  }
-
-  const prompt = `You are a financial tag classifier. Analyze the tag name and return the most appropriate type.
+// ТЗ-253: builder для A10 (классификация типа тега)
+export function buildTagTypeDetectPrompt(tagName: string): string {
+  return `You are a financial tag classifier. Analyze the tag name and return the most appropriate type.
 
 Tag name: "${tagName}"
 
@@ -492,6 +491,15 @@ Rules:
 4. Return ONLY one word from the list above
 
 Response format: company (or ticker, sector, trend, person, commodity, index, currency)`;
+}
+
+export async function detectTagTypeViaLLM(tagName: string): Promise<TagType> {
+  if (!listAdapters().some(a => a.isConfigured())) {
+    console.log('[TagTypeDetect] No LLM provider configured, fallback to company');
+    return 'company';
+  }
+
+  const prompt = buildTagTypeDetectPrompt(tagName);
 
   try {
     const result = await chat({
