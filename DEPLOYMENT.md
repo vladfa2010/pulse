@@ -936,13 +936,20 @@ docker exec pulse-backend node -e "require('/app/dist/services/education/seoRebu
 > Историческая справка (инциденты 2026-09-15 и 2026-10-01): раньше файлы
 > различались, и пересоздание контейнера из «не того» каталога молча теряло
 > переменные (`CRON_SECRET_KEY`, `ENCRYPTION_KEY`, Firebase и пр.) → crash-loop.
-> Канонические скрипты обновления на сервере:
-> `/opt/pulse/update-backend.sh`, `/opt/pulse/update-frontend.sh`.
+> Канонические скрипты обновления на сервере (оба — symlinks на git):
+> `/opt/pulse/update-backend.sh` → `scripts/deploy/update-backend.sh`,
+> `/opt/pulse/update-frontend.sh` → `scripts/deploy/update-frontend.sh`.
+>
+> **Оба скрипта включают автоматические проверки (§4):**
+> - Pre-build: `git log HEAD..origin/main` — пропуск пересборки при 0 коммитов
+> - Pre-build (backend): авто-бэкап БД при изменениях schema.sql/migrations
+> - Post-deploy: `/api/health`, SEO dist mount, DB signature, `/media` static
+> - Post-deploy (frontend): chunk hash, API URL check
+>
 > ⚠️ `update-frontend.sh` после копирования dist пересоздаёт `pulse-backend`
 > (`docker compose up -d --force-recreate --no-deps backend`), потому что бэкенд
 > bind-mountит `/opt/pulse/frontend/dist` для SEO-пересборки (ТЗ-164) и может
-> увидеть старый inode каталога. Источник правды скрипта —
-> `scripts/deploy/update-frontend.sh` в этом репозитории.
+> увидеть старый inode каталога.
 
 > **Автоподъём после ребута хоста (проверено 2026-10-10):** политики
 > `restart: unless-stopped` у postgres/backend/embeddings/caddy уже в compose
