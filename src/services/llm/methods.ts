@@ -175,14 +175,14 @@ const METHODS: LlmMethodInfo[] = [
     contour: 'content', file: 'services/cron.ts',
     params: { temperature: 0.6, maxTokens: '500', timeoutMs: 60000, retry: 'нет' },
     promptKind: 'template',
-    getPrompt: () => TOPICS_NAMING_PROMPT.split('{{HEADLINES}}').join('{{headlines}}').split('{{KEYWORDS}}').join('{{keywords}}'),
+    getPrompt: () => TOPICS_NAMING_PROMPT,
   },
   {
     id: 'A20', task: 'AdminLlmTest', title: 'Admin-тест соединения /test',
     contour: 'admin', file: 'routes/adminLlm.ts',
     params: { temperature: 'default', maxTokens: '10', timeoutMs: 10000, retry: 'нет' },
-    promptKind: 'template',
-    getPrompt: () => 'Say "OK"',
+    promptKind: 'none',
+    getPrompt: () => 'Промпт отсутствует — тестовый вызов «Say "OK"» (adminLlm.ts:123).',
   },
   {
     id: 'A21', task: 'BucketSummary', title: 'Сводки бакетов',
