@@ -345,7 +345,8 @@ router.get('/cascades', async (req, res) => {
               EXTRACT(EPOCH FROM (c.last_seen_at - c.first_published_at)) / 60 AS life_min,
               fn.title AS first_title, fn.source AS first_source, fn.url AS first_url,
               fn.published_at AS first_news_at,
-              sc.sources AS sources
+              sc.sources AS sources,
+              tg.effective_tags AS effective_tags
        FROM clusters c
        LEFT JOIN LATERAL (
          SELECT COALESCE(n.title_ru, n.title_original) AS title, n.source, n.url, n.published_at
@@ -361,6 +362,17 @@ router.get('/cascades', async (req, res) => {
          JOIN news n ON n.id = ci.news_id
          WHERE ci.cluster_id = c.id
        ) sc ON true
+       -- ТЗ-261: производные теги каскада из matched_tags новостей-членов
+       -- (живой пайплайн clusters.tags не заполняет — паттерн как у
+       -- /cascade-chart). Fallback на колонку — в маппинге payload.
+       LEFT JOIN LATERAL (
+         SELECT array_agg(DISTINCT t) AS effective_tags
+         FROM cluster_items ci
+         JOIN news n ON n.id = ci.news_id,
+              unnest(n.matched_tags) t
+         WHERE ci.cluster_id = c.id
+           AND n.matched_tags IS NOT NULL
+       ) tg ON true
        WHERE c.last_seen_at > NOW() - INTERVAL '${interval}'
        -- ТЗ-184 v4: дефолт «от свежего к прошлому». LIMIT 200→500 (Правка 1):
        -- клиентская сортировка «Разм.» не теряет крупные затухшие каскады длинных окон.
@@ -377,7 +389,10 @@ router.get('/cascades', async (req, res) => {
         life_min: r.life_min != null ? Math.round(Number(r.life_min)) : null,
         max_sim: r.max_sim != null ? Number(r.max_sim) : null,
         verdict: r.verdict,
-        tags: r.tags || [],
+        // ТЗ-261: производные теги из matched_tags приоритетнее колонки
+        // (array_agg по нулю строк — NULL, см. LATERAL tg; контракт: всегда
+        // массив, никогда null).
+        tags: (r.effective_tags ?? r.tags) || [],
         source: r.cluster_source,
         story_id: r.story_id,
         first_news: r.first_title
