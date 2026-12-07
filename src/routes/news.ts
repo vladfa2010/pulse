@@ -602,7 +602,7 @@ router.get('/tags/:tagId/unread', authMiddleware, async (req: AuthRequest, res) 
     const userId = req.user!.userId;
     const timeFilter = timeFilterSql();
     const unreadFilter = USE_SQLITE
-      ? `AND NOT EXISTS (SELECT 1 FROM user_news_reads r WHERE r.user_id = $2 AND r.news_id = id)`
+      ? `AND NOT EXISTS (SELECT 1 FROM user_news_reads r WHERE r.user_id = $2 AND r.news_id = news.id)`
       : `AND NOT EXISTS (SELECT 1 FROM user_news_reads r WHERE r.user_id = $2 AND r.news_id = n.id)`;
 
     let result;
