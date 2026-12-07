@@ -74,11 +74,15 @@ echo "[deploy-backend] backend на $COMMIT (ветка $BRANCH)"
 echo ""
 echo "[deploy-backend] === Проверки после деплоя ==="
 
-# Ждём старт backend
-sleep 5
-
-# 4.3. Backend health
-HEALTH=$(curl -sf http://localhost:3001/api/health 2>/dev/null || echo '{"ok":false}')
+# Ждём старт backend: миграции и прогревы занимают до 2–3 минут,
+# health-чек крутим до 180 секунд, прежде чем признавать FAIL
+HEALTH=""
+for i in $(seq 1 36); do
+  HEALTH=$(curl -sf -m 5 http://localhost:3001/api/health 2>/dev/null)
+  if echo "$HEALTH" | grep -q '"ok":true'; then break; fi
+  [ "$i" = "36" ] && HEALTH='{"ok":false,"error":"timeout 180s"}'
+  sleep 5
+done
 if echo "$HEALTH" | grep -q '"ok":true'; then
   echo "[deploy-backend] ✅ /api/health: OK"
 else
