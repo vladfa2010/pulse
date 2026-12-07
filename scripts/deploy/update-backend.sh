@@ -50,6 +50,8 @@ fi
 # ─── Git pull ────────────────────────────────────────────────────────────────
 git checkout "$BRANCH"
 git pull origin "$BRANCH"
+# Пересчитываем ПОСЛЕ pull: иначе label уедет на коммит назад навсегда
+HEAD_COMMIT=$(git rev-parse --short HEAD)
 
 # ─── Синхронизация Caddyfile ────────────────────────────────────────────────
 # Источник правды — deploy/Caddyfile в репозитории.
