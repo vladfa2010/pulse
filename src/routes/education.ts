@@ -1479,6 +1479,11 @@ router.post('/expansions/:id/report', authMiddleware, h(async (req, res) => {
   const row = await getExpansionById(id);
   if (!row) return fail(res, 404, 'Материал не найден');
   const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 500) : null;
+  // ТЗ-263 (решение 1): жалоба = немедленное скрытие материала до решения
+  // админа. INSERT (UNIQUE-гард → 409) + UPDATE status — последовательно;
+  // при падении UPDATE жалоба остаётся, но материал не скрыт — допустимо
+  // (инверсия хуже: скрытый без жалобы). Транзакция не критична: UPDATE
+  // идемпотентен, повторный POST той же жалобы упрётся в 409 раньше.
   try {
     await query(
       `INSERT INTO expansion_reports (expansion_id, user_id, reason) VALUES ($1, $2, $3)`,
@@ -1489,10 +1494,14 @@ router.post('/expansions/:id/report', authMiddleware, h(async (req, res) => {
     if (/unique|duplicate|constraint/i.test(msg)) return fail(res, 409, 'Вы уже жаловались на этот материал');
     throw e;
   }
+  await query(
+    `UPDATE lesson_expansions SET status = 'hidden' WHERE id = $1 AND deleted_at IS NULL`,
+    [id],
+  );
   logUserEvent(userId, 'lesson_expansion_reported', { expansion_id: id }).catch(() => undefined);
   notifyExpansionReported(id, userId, reason).catch((e) =>
     console.warn(`[expansions] report notify failed: ${e?.message}`));
-  res.json({ ok: true });
+  res.json({ ok: true, hidden: true });
 }));
 
 // ═══════════════════════════════════════════════════════════════════════════

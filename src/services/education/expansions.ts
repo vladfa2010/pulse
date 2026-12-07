@@ -468,6 +468,28 @@ export async function listCourseExpansions(courseId: string): Promise<any[]> {
   return r.rows;
 }
 
+/** ТЗ-263 Задача 3: витрина жалоб (глобальная + по курсу). Жалобы на
+ *  удалённые материалы не отдаём — hard delete каскадит reports по FK. */
+export async function listExpansionReports(courseId: string | null): Promise<any[]> {
+  const r = await query(
+    `SELECT r.id AS report_id, r.reason, r.created_at,
+            ru.email AS reporter_email,
+            e.id AS expansion_id, e.title AS expansion_title, e.exact_text, e.status AS expansion_status,
+            cl.id AS lesson_id, cl.title AS lesson_title, cl.position AS lesson_position,
+            c.id AS course_id, c.title AS course_title
+       FROM expansion_reports r
+       JOIN lesson_expansions e ON e.id = r.expansion_id
+       JOIN course_lessons cl ON cl.id = e.lesson_id
+       JOIN courses c ON c.id = cl.course_id
+       LEFT JOIN users ru ON ru.id = r.user_id
+      ${courseId ? 'WHERE c.id = $1' : ''}
+      ORDER BY r.created_at DESC
+      LIMIT 200`,
+    courseId ? [courseId] : [],
+  );
+  return r.rows;
+}
+
 // ─── Уведомления (Задача 4) ──────────────────────────────────────────────────
 
 async function loadExpansionContext(id: string): Promise<any | null> {
@@ -546,9 +568,10 @@ export async function notifyExpansionReported(id: string, reporterId: string, re
   const row = await loadExpansionContext(id);
   if (!row) return;
   const reporter = await getUserEmail(reporterId);
+  // ТЗ-263 (решение 1): жалоба немедленно скрывает материал — алерт честен
   await notifyCourseCreator(
     row,
-    `Жалоба на материал «${row.title}»${reason ? `: ${reason}` : ''} (от ${reporter ?? reporterId})`,
+    `Жалоба на материал «${row.title}»${reason ? `: ${reason}` : ''} (от ${reporter ?? reporterId}). Материал скрыт до проверки.`,
   );
 }
 

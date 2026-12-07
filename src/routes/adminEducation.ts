@@ -31,6 +31,7 @@ import { adminMiddleware } from '../middleware/admin';
 // ТЗ-259 «Детальнее»: общий ИИ-слой раскрытия выделений — админ-контур
 import {
   listCourseExpansions, listExpansionAnchors, cascadeDeleteMissingExpansions,
+  listExpansionReports,
 } from '../services/education/expansions';
 import { checkRateLimit, lmsUploadLimiter } from '../middleware/rateLimit';
 import { logUserEvent } from '../services/activityLog';
@@ -3453,6 +3454,19 @@ router.delete('/moderation/:kind/:id', h(async (req, res) => {
 // ═══════════════════════════════════════════════════════════════════════════
 // ТЗ-259 «Детальнее»: админ-контур курса («Заказанные материалы»)
 // ═══════════════════════════════════════════════════════════════════════════
+
+// GET /expansion-reports[?course_id=] — витрина жалоб (ТЗ-263 Задача 3):
+// глобально (без фильтра) или по курсу. Разбан — PATCH /expansions/:id
+// {status:'ready'}, удаление — DELETE /expansions/:id (оба существуют).
+router.get('/expansion-reports', h(async (req, res) => {
+  const courseId = typeof req.query.course_id === 'string' && req.query.course_id ? String(req.query.course_id) : null;
+  if (courseId) {
+    const courseR = await query(`SELECT 1 FROM courses WHERE id = $1`, [courseId]);
+    if (courseR.rows.length === 0) return fail(res, 404, 'Курс не найден');
+  }
+  const items = await listExpansionReports(courseId);
+  res.json({ items });
+}));
 
 // GET /courses/:id/expansions — все материалы курса (кроме удалённых)
 router.get('/courses/:id/expansions', h(async (req, res) => {
