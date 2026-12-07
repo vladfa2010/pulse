@@ -26,15 +26,23 @@ fi
 cd "$SRC"
 
 # ─── Проверка отставания ────────────────────────────────────────────────────
+# Сверяем не только git, но и артефакт: pull мог пройти, а сборка умерть
+# (инцидент 2026-12-07 у backend-скрипта) — тогда HEAD уехал, а dist старый.
 echo "[deploy-frontend] fetch origin"
 git fetch origin
 BEHIND=$(git log --oneline HEAD..origin/"$BRANCH" | wc -l | tr -d ' ')
-if [ "$BEHIND" = "0" ]; then
-  echo "[deploy-frontend] frontend уже актуален (0 коммитов позади) — пересборка не нужна"
+HEAD_COMMIT=$(git rev-parse --short HEAD)
+BUILT_COMMIT=$(cat /opt/pulse/frontend/dist/.built-commit 2>/dev/null || echo none)
+if [ "$BEHIND" = "0" ] && [ "$BUILT_COMMIT" = "$HEAD_COMMIT" ]; then
+  echo "[deploy-frontend] frontend уже актуален (HEAD = собранный $HEAD_COMMIT) — пересборка не нужна"
   exit 0
 fi
-echo "[deploy-frontend] $BEHIND новых коммитов:"
-git log --oneline HEAD..origin/"$BRANCH" | head -10
+if [ "$BEHIND" = "0" ]; then
+  echo "[deploy-frontend] ⚠️  HEAD ($HEAD_COMMIT) != собранный ($BUILT_COMMIT) — принудительная пересборка"
+else
+  echo "[deploy-frontend] $BEHIND новых коммитов:"
+  git log --oneline HEAD..origin/"$BRANCH" | head -10
+fi
 
 git checkout "$BRANCH"
 git pull origin "$BRANCH"
@@ -52,6 +60,8 @@ docker run --rm -v "$SRC":/app -w /app node:20 sh -c '
 # --delete убирает старые чанки, но не трогает сам каталог (bind-mount).
 echo "[deploy-frontend] rsync dist -> /opt/pulse/frontend/dist"
 rsync -a --delete "$SRC"/dist/ /opt/pulse/frontend/dist/
+# Маркер собранного коммита для skip-check выше (rsync следующего деплоя его сотрёт)
+echo "$COMMIT" > /opt/pulse/frontend/dist/.built-commit
 
 # ─── Пересоздание backend (ТЗ-164: SEO dist mount) ──────────────────────────
 echo "[deploy-frontend] recreate backend (SEO dist mount)"
@@ -78,8 +88,10 @@ fi
 
 # 4.2. VPS-домен в JS, onrender отсутствует
 if [ "$REMOTE_CHUNK" != "fetch-failed" ]; then
-  VPS_COUNT=$(curl -sf "https://pulse.inside-trade.ru/$REMOTE_CHUNK" 2>/dev/null | grep -c "pulse.inside-trade.ru/api" || echo "0")
-  RENDER_COUNT=$(curl -sf "https://pulse.inside-trade.ru/$REMOTE_CHUNK" 2>/dev/null | grep -c "pulse-api-bsov.onrender.com" || echo "0")
+  # grep -c при нуле совпадений печатает «0» и возвращает exit 1 — «|| echo 0»
+  # дублировал ноль («0\n0») и портил сравнение; «|| true» оставляет один «0»
+  VPS_COUNT=$(curl -sf "https://pulse.inside-trade.ru/$REMOTE_CHUNK" 2>/dev/null | grep -c "pulse.inside-trade.ru/api" || true)
+  RENDER_COUNT=$(curl -sf "https://pulse.inside-trade.ru/$REMOTE_CHUNK" 2>/dev/null | grep -c "pulse-api-bsov.onrender.com" || true)
   if [ "$VPS_COUNT" -gt 0 ] && [ "$RENDER_COUNT" = "0" ]; then
     echo "[deploy-frontend] ✅ API URL: VPS-домен ($VPS_COUNT), onrender отсутствует"
   else

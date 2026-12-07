@@ -941,7 +941,10 @@ docker exec pulse-backend node -e "require('/app/dist/services/education/seoRebu
 > `/opt/pulse/update-frontend.sh` → `scripts/deploy/update-frontend.sh`.
 >
 > **Оба скрипта включают автоматические проверки (§4):**
-> - Pre-build: `git log HEAD..origin/main` — пропуск пересборки при 0 коммитов
+> - Pre-build: пропуск пересборки только при совпадении HEAD с артефактом
+>   (backend — label `git_commit` в образе, frontend — `dist/.built-commit`;
+>   инцидент 2026-12-07: pull прошёл, сборка умерла, «0 коммитов позади»
+>   оставлял прод на старом контейнере)
 > - Pre-build (backend): авто-бэкап БД при изменениях schema.sql/migrations
 > - Post-deploy: `/api/health`, SEO dist mount, DB signature, `/media` static
 > - Post-deploy (frontend): chunk hash, API URL check
