@@ -982,6 +982,12 @@ router.get('/lessons/:lessonId', optionalAuth, h(async (req, res) => {
     })().catch(() => undefined);
   }
 
+  // ТЗ-251: виджет «Дела урока» (уроки 1..N) — только записанному студенту;
+  // гостю/админу-без-записи поле null (взаимодействие требует enrollment).
+  const todo = enrollment
+    ? await buildLessonTodoWidget(userId!, lesson.course_id, Number(lesson.position), neighborsR.rows)
+    : null;
+
   res.json({
     id: lesson.id,
     course_id: lesson.course_id,
@@ -1003,6 +1009,8 @@ router.get('/lessons/:lessonId', optionalAuth, h(async (req, res) => {
     has_full_access: !!enrollment || admin,
     test,
     progress,
+    // ТЗ-251: кумулятивный виджет дел уроков 1..N (записанному) или null
+    todo,
     my_view: myView, // ТЗ-234: {scroll_percent, rm_page} | null
     // ТЗ-237: гейт варианта тулбара выделений — записан ли юзер на курс
     // (гость/не-записанный/админ-без-записи → false; ТЗ-первоисточник клал поле
@@ -1636,6 +1644,194 @@ router.post('/lessons/:lessonId/test', authMiddleware, h(async (req, res) => {
   });
 }));
 
+// ═══════════════════════════════════════════════════════════════════════════
+// ТЗ-251 «Дела урока»: прогресс студента по item-ам TODO-листов.
+// Item живёт внутри JSON items урока (lesson_todo_lists) — резолвим по
+// item_id через блоки курсов, на которые студент записан (JOIN enrollment:
+// незаписанный не найдёт дело → честный 404 без утечки чужих id). Мутации —
+// upsert по PK (user_id, item_id), идемпотентны при повторных кликах (§9 ТЗ).
+// done разрешено и для НЕактивных дел (урок не пройден — правило 8§1 ТЗ).
+// ═══════════════════════════════════════════════════════════════════════════
+
+interface TodoItemRef {
+  item_id: string;
+  course_id: string;
+  course_slug: string;
+  course_title: string;
+  lesson_id: string;
+  lesson_position: number;
+}
+
+/** Найти дело студента: item_id в блоках уроков курсов с его enrollment.
+ *  Скан в JS, без LIKE по JSON: сериализация jsonb в PG (с пробелами) и в
+ *  SQLite различаются — текстовый поиск по ней ненадёжен. Незаписанный не
+ *  найдёт дело → честный 404 без утечки чужих id. */
+async function findStudentTodoItem(userId: string, itemId: string): Promise<TodoItemRef | null> {
+  const r = await query(
+    `SELECT tl.items, l.course_id, c.slug AS course_slug, c.title AS course_title,
+            l.id AS lesson_id, l.position AS lesson_position
+       FROM lesson_todo_lists tl
+       JOIN course_lessons l ON l.id = tl.lesson_id
+       JOIN course_enrollments ce ON ce.course_id = l.course_id AND ce.user_id = $1
+       JOIN courses c ON c.id = l.course_id`,
+    [userId],
+  );
+  for (const row of r.rows) {
+    const items = parseDbJson<any[]>(row.items) || [];
+    const hit = items.find((it) => it?.id === itemId);
+    if (hit) {
+      return {
+        item_id: itemId,
+        course_id: row.course_id,
+        course_slug: row.course_slug,
+        course_title: row.course_title,
+        lesson_id: row.lesson_id,
+        lesson_position: Number(row.lesson_position),
+      };
+    }
+  }
+  return null;
+}
+
+function dbMs(value: any): number {
+  if (!value) return 0;
+  const s = String(value);
+  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(s) ? s.replace(' ', 'T') + 'Z' : s;
+  const t = new Date(normalized).getTime();
+  return Number.isFinite(t) ? t : 0;
+}
+
+/** Апсерт строки прогресса (кросс-диалектный SELECT → UPDATE/INSERT,
+ *  как lesson_progress в /complete: SQLite-шим не поддерживает
+ *  ON CONFLICT DO UPDATE). Возвращает актуальную строку. */
+async function upsertTodoProgress(
+  userId: string,
+  itemId: string,
+  patch: { done?: boolean; snooze?: boolean; toggleMute?: boolean },
+): Promise<{ done_at: string | null; snoozed_until: string | null; muted_at: string | null }> {
+  const now = nowSqlInline();
+  const plus3d = process.env.USE_SQLITE === 'true' ? "datetime('now', '+3 days')" : "NOW() + INTERVAL '3 days'";
+  const existing = await query(
+    `SELECT muted_at FROM user_todo_progress WHERE user_id = $1 AND item_id = $2`,
+    [userId, itemId],
+  );
+  const row = existing.rows[0];
+
+  if (row) {
+    const sets: string[] = [`updated_at = ${now}`];
+    const params: (string | null)[] = [];
+    if (patch.done !== undefined) {
+      // false → NULL, true → now (inline — без доп. параметра)
+      sets.push(patch.done ? `done_at = ${now}` : `done_at = NULL`);
+    }
+    if (patch.snooze) sets.push(`snoozed_until = ${plus3d}`);
+    if (patch.toggleMute) sets.push(`muted_at = ${row.muted_at ? 'NULL' : now}`);
+    await query(
+      `UPDATE user_todo_progress SET ${sets.join(', ')}
+        WHERE user_id = $${params.length + 1} AND item_id = $${params.length + 2}`,
+      [...params, userId, itemId],
+    );
+  } else {
+    await query(
+      `INSERT INTO user_todo_progress (user_id, item_id, done_at, snoozed_until, muted_at)
+       VALUES ($1, $2, ${patch.done ? now : 'NULL'}, ${patch.snooze ? plus3d : 'NULL'}, ${patch.toggleMute ? now : 'NULL'})`,
+      [userId, itemId],
+    );
+  }
+  const fresh = await query(
+    `SELECT done_at, snoozed_until, muted_at FROM user_todo_progress WHERE user_id = $1 AND item_id = $2`,
+    [userId, itemId],
+  );
+  const f = fresh.rows[0] || {};
+  return { done_at: f.done_at ?? null, snoozed_until: f.snoozed_until ?? null, muted_at: f.muted_at ?? null };
+}
+
+// POST /api/education/todo/:itemId/done — отметить дело (идемпотентно)
+router.post('/todo/:itemId/done', authMiddleware, h(async (req, res) => {
+  const userId = req.user!.userId;
+  const itemId = req.params.itemId;
+  const ref = await findStudentTodoItem(userId, itemId);
+  if (!ref) return fail(res, 404, 'Дело не найдено');
+
+  const state = await upsertTodoProgress(userId, itemId, { done: true });
+
+  // ТЗ-251 §7: аналитика fire-and-forget; todo_completed — один раз на
+  // пользователя на курс, когда закрыты ВСЕ дела курса.
+  logUserEvent(userId, 'lesson_todo_done', {
+    slug: ref.course_slug, lesson_id: ref.lesson_id, position: ref.lesson_position,
+  }).catch(() => undefined);
+  void (async () => {
+    try {
+      const listsR = await query(
+        `SELECT tl.items FROM lesson_todo_lists tl
+           JOIN course_lessons l ON l.id = tl.lesson_id
+          WHERE l.course_id = $1`,
+        [ref.course_id],
+      );
+      const allIds: string[] = listsR.rows.flatMap((r: any) =>
+        (parseDbJson<any[]>(r.items) || []).map((it: any) => String(it?.id)));
+      if (allIds.length === 0) return;
+      const ph = allIds.map((_, i) => `$${i + 2}`).join(',');
+      const doneR = await query(
+        `SELECT COUNT(*) AS cnt FROM user_todo_progress
+          WHERE user_id = $1 AND done_at IS NOT NULL AND item_id IN (${ph})`,
+        [userId, ...allIds],
+      );
+      if (Number(doneR.rows[0].cnt) !== allIds.length) return;
+      const dupR = await query(
+        `SELECT 1 FROM user_events
+          WHERE user_id = $1 AND event_type = 'todo_completed'
+            AND event_data->>'slug' = $2`,
+        [userId, ref.course_slug],
+      );
+      if (dupR.rows.length === 0) {
+        logUserEvent(userId, 'todo_completed', { slug: ref.course_slug });
+      }
+    } catch { /* аналитика не ломает ответ */ }
+  })();
+
+  res.json({ ok: true, ...state });
+}));
+
+// DELETE /api/education/todo/:itemId/done — снять отметку (mute/snooze не трогаем)
+router.delete('/todo/:itemId/done', authMiddleware, h(async (req, res) => {
+  const userId = req.user!.userId;
+  const itemId = req.params.itemId;
+  const ref = await findStudentTodoItem(userId, itemId);
+  if (!ref) return fail(res, 404, 'Дело не найдено');
+
+  const state = await upsertTodoProgress(userId, itemId, { done: false });
+  logUserEvent(userId, 'todo_undone', { slug: ref.course_slug, item_id: itemId })
+    .catch(() => undefined);
+  res.json({ ok: true, ...state });
+}));
+
+// POST /api/education/todo/:itemId/snooze — отложить на 3 дня (продлевает)
+router.post('/todo/:itemId/snooze', authMiddleware, h(async (req, res) => {
+  const userId = req.user!.userId;
+  const itemId = req.params.itemId;
+  const ref = await findStudentTodoItem(userId, itemId);
+  if (!ref) return fail(res, 404, 'Дело не найдено');
+
+  const state = await upsertTodoProgress(userId, itemId, { snooze: true });
+  logUserEvent(userId, 'todo_snoozed', { slug: ref.course_slug, item_id: itemId })
+    .catch(() => undefined);
+  res.json({ ok: true, ...state });
+}));
+
+// POST /api/education/todo/:itemId/mute — toggle «не напоминать» (NULL↔now)
+router.post('/todo/:itemId/mute', authMiddleware, h(async (req, res) => {
+  const userId = req.user!.userId;
+  const itemId = req.params.itemId;
+  const ref = await findStudentTodoItem(userId, itemId);
+  if (!ref) return fail(res, 404, 'Дело не найдено');
+
+  const state = await upsertTodoProgress(userId, itemId, { toggleMute: true });
+  logUserEvent(userId, 'todo_muted', { slug: ref.course_slug, item_id: itemId })
+    .catch(() => undefined);
+  res.json({ ok: true, ...state });
+}));
+
 function nowSqlInline(): string {
   return process.env.USE_SQLITE === 'true' ? "datetime('now')" : 'NOW()';
 }
@@ -1704,6 +1900,127 @@ async function loadPathsProgress(
     });
   }
   return map;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// ТЗ-251 «Дела урока»: кумулятивный виджет урока N — дела уроков 1..N
+// (JOIN lessons(course_id) с position <= N). Статус считает сервер: done |
+// overdue | running | idle | snoozed | muted; просрочка в днях —
+// floor(now − deadline) (§4 ТЗ). Виден только записанному студенту.
+// ═══════════════════════════════════════════════════════════════════════════
+
+const TODO_DAY_MS = 24 * 60 * 60 * 1000;
+
+interface LessonTodoItem {
+  item_id: string;
+  text: string;
+  deadline_days: number;
+  position: number;
+  lesson_link_id: string | null;
+  lesson_link: { id: string; position: number; title: string } | null;
+  lesson_id: string;
+  lesson_position: number;
+  lesson_title: string;
+  lesson_completed_at: string | null;
+  status: 'done' | 'overdue' | 'running' | 'idle' | 'snoozed' | 'muted';
+  days_left: number | null;
+  overdue_days: number | null;
+  done_at: string | null;
+  snoozed_until: string | null;
+  muted_at: string | null;
+}
+
+/** Дела уроков 1..position курса + прогресс студента (2 запроса, без N+1). */
+async function buildLessonTodoWidget(
+  userId: string,
+  courseId: string,
+  uptoPosition: number,
+  allLessons: any[],
+): Promise<{ items: LessonTodoItem[]; progress: { done: number; total: number } }> {
+  const listsR = await query(
+    `SELECT l.id AS lesson_id, l.position AS lesson_position, l.title AS lesson_title,
+            tl.items, lp.completed_at
+       FROM course_lessons l
+       JOIN lesson_todo_lists tl ON tl.lesson_id = l.id
+       LEFT JOIN lesson_progress lp ON lp.lesson_id = l.id AND lp.user_id = $2
+      WHERE l.course_id = $1 AND l.position <= $3
+      ORDER BY l.position ASC`,
+    [courseId, userId, uptoPosition],
+  );
+
+  const flat: { row: any; it: any }[] = [];
+  const itemIds: string[] = [];
+  for (const row of listsR.rows) {
+    const items = (parseDbJson<any[]>(row.items) || [])
+      .slice()
+      .sort((a: any, b: any) => Number(a?.position) - Number(b?.position));
+    for (const it of items) {
+      flat.push({ row, it });
+      itemIds.push(String(it.id));
+    }
+  }
+
+  const progMap = new Map<string, any>();
+  if (itemIds.length > 0) {
+    const ph = itemIds.map((_, i) => `$${i + 2}`).join(',');
+    const progR = await query(
+      `SELECT item_id, done_at, snoozed_until, muted_at FROM user_todo_progress
+        WHERE user_id = $1 AND item_id IN (${ph})`,
+      [userId, ...itemIds],
+    );
+    for (const p of progR.rows) progMap.set(String(p.item_id), p);
+  }
+
+  const lessonById = new Map(allLessons.map((l: any) => [String(l.id), l]));
+  const nowMs = Date.now();
+  let doneCount = 0;
+  const items: LessonTodoItem[] = flat.map(({ row, it }) => {
+    const prog = progMap.get(String(it.id));
+    const doneAtMs = prog?.done_at ? dbMs(prog.done_at) : 0;
+    const snoozedUntilMs = prog?.snoozed_until ? dbMs(prog.snoozed_until) : 0;
+    const mutedAtMs = prog?.muted_at ? dbMs(prog.muted_at) : 0;
+    if (doneAtMs) doneCount++;
+
+    const completedAtMs = dbMs(row.completed_at);
+    const deadlineMs = completedAtMs ? completedAtMs + Number(it.deadline_days) * TODO_DAY_MS : 0;
+    const overdueDays = deadlineMs && nowMs > deadlineMs
+      ? Math.floor((nowMs - deadlineMs) / TODO_DAY_MS)
+      : null;
+    const daysLeft = deadlineMs && nowMs <= deadlineMs
+      ? Math.max(1, Math.ceil((deadlineMs - nowMs) / TODO_DAY_MS))
+      : null;
+
+    let status: LessonTodoItem['status'];
+    if (doneAtMs) status = 'done';
+    else if (mutedAtMs) status = 'muted';
+    else if (snoozedUntilMs && snoozedUntilMs > nowMs) status = 'snoozed';
+    else if (!completedAtMs) status = 'idle';
+    else if (overdueDays !== null) status = 'overdue';
+    else status = 'running';
+
+    const link = it.lesson_link_id ? lessonById.get(String(it.lesson_link_id)) : null;
+    return {
+      item_id: String(it.id),
+      text: String(it.text),
+      deadline_days: Number(it.deadline_days),
+      position: Number(it.position),
+      lesson_link_id: it.lesson_link_id ?? null,
+      lesson_link: link ? { id: link.id, position: Number(link.position), title: link.title } : null,
+      lesson_id: row.lesson_id,
+      lesson_position: Number(row.lesson_position),
+      lesson_title: row.lesson_title,
+      lesson_completed_at: row.completed_at ?? null,
+      status,
+      days_left: daysLeft,
+      overdue_days: overdueDays,
+      done_at: prog?.done_at ?? null,
+      snoozed_until: prog?.snoozed_until ?? null,
+      muted_at: prog?.muted_at ?? null,
+    };
+  });
+
+  items.sort((a, b) => a.lesson_position - b.lesson_position || a.position - b.position);
+  return { items, progress: { done: doneCount, total: items.length } };
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -2313,6 +2630,116 @@ router.get('/courses/:slug/graph', optionalAuth, h(async (req, res) => {
 // ═══════════════════════════════════════════════════════════════════════════
 // GET /api/education/my — мои курсы (критерий 6)
 // ═══════════════════════════════════════════════════════════════════════════
+// ═══════════════════════════════════════════════════════════════════════════
+// ТЗ-251: карточка «Следующий шаг» — самое горячее открытое дело курса.
+// Просроченные и ближайшие по сроку в приоритете; muted и snoozed ПРОПУСКАЮТСЯ;
+// открытых нет → null. Прогресс done/total — по всем делам курса.
+// Один запрос на все курсы студента (без N+1), разворачиваем items в JS.
+// ═══════════════════════════════════════════════════════════════════════════
+
+interface TodoNext {
+  item_id: string;
+  text: string;
+  lesson_id: string;
+  lesson_position: number;
+  lesson_title: string;
+  status: 'overdue' | 'running';
+  days_left: number | null;
+  overdue_days: number | null;
+  done: number;
+  total: number;
+}
+
+async function loadTodoNextByCourse(userId: string): Promise<Map<string, TodoNext>> {
+  const map = new Map<string, TodoNext>();
+  const r = await query(
+    `SELECT ce.course_id,
+            l.id AS lesson_id, l.position AS lesson_position, l.title AS lesson_title,
+            tl.items, lp.completed_at
+       FROM course_enrollments ce
+       JOIN course_lessons l ON l.course_id = ce.course_id
+       JOIN lesson_todo_lists tl ON tl.lesson_id = l.id
+       LEFT JOIN lesson_progress lp ON lp.lesson_id = l.id AND lp.user_id = ce.user_id
+      WHERE ce.user_id = $1`,
+    [userId],
+  );
+
+  const allItemIds: string[] = [];
+  const rows: { course_id: string; lesson_id: string; lesson_position: number; lesson_title: string; items: any[]; completed_at: string | null }[] = [];
+  for (const row of r.rows) {
+    const items = (parseDbJson<any[]>(row.items) || [])
+      .slice()
+      .sort((a: any, b: any) => Number(a?.position) - Number(b?.position));
+    for (const it of items) allItemIds.push(String(it.id));
+    rows.push({
+      course_id: row.course_id,
+      lesson_id: row.lesson_id,
+      lesson_position: Number(row.lesson_position),
+      lesson_title: row.lesson_title,
+      items,
+      completed_at: row.completed_at ?? null,
+    });
+  }
+
+  const progMap = new Map<string, any>();
+  if (allItemIds.length > 0) {
+    const ph = allItemIds.map((_, i) => `$${i + 2}`).join(',');
+    const progR = await query(
+      `SELECT item_id, done_at, snoozed_until, muted_at FROM user_todo_progress
+        WHERE user_id = $1 AND item_id IN (${ph})`,
+      [userId, ...allItemIds],
+    );
+    for (const p of progR.rows) progMap.set(String(p.item_id), p);
+  }
+
+  const nowMs = Date.now();
+  // course_id → { done, total, hottest }
+  const acc = new Map<string, { done: number; total: number; hottest: (TodoNext & { deadlineMs: number }) | null }>();
+  for (const row of rows) {
+    if (!acc.has(row.course_id)) acc.set(row.course_id, { done: 0, total: 0, hottest: null });
+    const entry = acc.get(row.course_id)!;
+    const completedAtMs = dbMs(row.completed_at);
+    for (const it of row.items) {
+      entry.total++;
+      const prog = progMap.get(String(it.id));
+      if (prog?.done_at) { entry.done++; continue; }
+      // muted/snoozed пропускаем (в т.ч. в выборе «горячего»)
+      if (prog?.muted_at) continue;
+      if (prog?.snoozed_until && dbMs(prog.snoozed_until) > nowMs) continue;
+      // idle (урок не пройден) — не горячее: карточка только про реальные сроки
+      if (!completedAtMs) continue;
+      const deadlineMs = completedAtMs + Number(it.deadline_days) * TODO_DAY_MS;
+      const overdueDays = nowMs > deadlineMs ? Math.floor((nowMs - deadlineMs) / TODO_DAY_MS) : null;
+      const daysLeft = nowMs <= deadlineMs ? Math.max(1, Math.ceil((deadlineMs - nowMs) / TODO_DAY_MS)) : null;
+      const candidate = {
+        item_id: String(it.id),
+        text: String(it.text),
+        lesson_id: row.lesson_id,
+        lesson_position: row.lesson_position,
+        lesson_title: row.lesson_title,
+        status: (overdueDays !== null ? 'overdue' : 'running') as 'overdue' | 'running',
+        days_left: daysLeft,
+        overdue_days: overdueDays,
+        done: 0,
+        total: 0,
+        deadlineMs,
+      };
+      // «Самое горячее» = ближайший дедлайн (просроченные — самый маленький
+      // дедлайн, т.е. самые залежавшиеся — первые)
+      if (!entry.hottest || candidate.deadlineMs < entry.hottest.deadlineMs) {
+        entry.hottest = candidate;
+      }
+    }
+  }
+
+  for (const [courseId, entry] of acc) {
+    if (!entry.hottest) continue;
+    const { deadlineMs: _omit, ...todoNext } = entry.hottest;
+    map.set(courseId, { ...todoNext, done: entry.done, total: entry.total });
+  }
+  return map;
+}
+
 router.get('/my', authMiddleware, h(async (req, res) => {
   const userId = req.user!.userId;
   const rows = await query(
@@ -2401,6 +2828,10 @@ router.get('/my', authMiddleware, h(async (req, res) => {
     };
   });
 
+  // ТЗ-251: самое горячее открытое дело по каждому курсу (карточка
+  // «Следующий шаг» на главной) — один запрос на все курсы, без N+1.
+  const todoNextByCourse = await loadTodoNextByCourse(userId);
+
   // Формат ответа изменился с массива на {courses, paths} (ТЗ-105 v2) —
   // см. отчёт по этапу (а): фронт «Моих курсов» требует одноимённой правки.
   res.json({
@@ -2431,6 +2862,8 @@ router.get('/my', authMiddleware, h(async (req, res) => {
             ? r.first_gap_id
             : r.resume_viewed_id,
       last_activity: r.last_activity ?? null,
+      // ТЗ-251: карточка «Следующий шаг» (null — нет открытых дел)
+      todo_next: todoNextByCourse.get(r.id) ?? null,
       progress: {
         completed_lessons: completed,
         total_lessons: total,
@@ -2478,6 +2911,10 @@ router.post('/courses/:slug/enroll', authMiddleware, h(async (req, res) => {
 // без утечки информации о чужих записях). purchase → 409 (доступ привязан
 // к оплате). Прогресс (lesson_progress) не трогаем — при повторной записи
 // вернётся. Событие education.unenroll (аналитика, в TG-алерты не добавляем).
+// ТЗ-251: user_todo_progress тоже НЕ удаляем — лестница выхода «покинуть
+// курс» предполагает возврат с сохранением прогресса и таймеров (правило
+// 6§1); виджет/главная/пуш-job перестают видеть дела естественно, т.к.
+// студент не записан (JOIN course_enrollments).
 // ═══════════════════════════════════════════════════════════════════════════
 router.delete('/courses/:slug/enroll', authMiddleware, h(async (req, res) => {
   const userId = req.user!.userId;

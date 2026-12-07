@@ -859,6 +859,27 @@ export async function initSQLiteSchema(): Promise<void> {
       UNIQUE (course_id, position)
     );
     CREATE INDEX IF NOT EXISTS idx_lessons_course ON course_lessons(course_id, position);
+
+    -- ТЗ-251: TODO-лист «дела урока» (PG-зеркало: lms_v15_todo.sql).
+    CREATE TABLE IF NOT EXISTS lesson_todo_lists (
+      id TEXT PRIMARY KEY,
+      lesson_id TEXT NOT NULL UNIQUE REFERENCES course_lessons(id) ON DELETE CASCADE,
+      items TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT DEFAULT (datetime('now')),
+      updated_at TEXT DEFAULT (datetime('now'))
+    );
+    CREATE TABLE IF NOT EXISTS user_todo_progress (
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      item_id TEXT NOT NULL,
+      done_at TEXT DEFAULT NULL,
+      snoozed_until TEXT DEFAULT NULL,
+      muted_at TEXT DEFAULT NULL,
+      created_at TEXT DEFAULT (datetime('now')),
+      updated_at TEXT DEFAULT (datetime('now')),
+      PRIMARY KEY (user_id, item_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_user_todo_progress_user ON user_todo_progress(user_id);
+
     -- ТЗ-157: частичный уникальный индекс — повтор с тем же ключом не создаёт дубль
     CREATE UNIQUE INDEX IF NOT EXISTS course_lessons_idem_key
       ON course_lessons (course_id, idempotency_key)

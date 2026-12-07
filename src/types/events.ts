@@ -85,6 +85,17 @@ export const USER_EVENT_TYPES = [
   'education.file_deleted',
   'education.file_restored',
   'education.file_purged',
+  // ТЗ-251 «Дела урока»: аналитика действий студента с делами (§7 ТЗ) —
+  // lesson_todo_done {slug, lesson_id, position}, todo_completed {slug} —
+  // один раз на пользователя на курс (гард по user_events), todo_push_sent —
+  // дедуп пуш-напоминаний ≤1/день на дело.
+  'lesson_todo_done',
+  'todo_undone',
+  'todo_snoozed',
+  'todo_muted',
+  'todo_completed',
+  'todo_push_sent',
+  'home_todo_click',
   // ТЗ-120: аудит выгрузок базы пользователей (кто, когда, сколько строк)
   'admin_export_users',
   // TZ-197-club: закрытый Telegram-канал «Клуб» — выдача/вступление/кик/ручные действия

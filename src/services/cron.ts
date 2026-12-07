@@ -876,6 +876,175 @@ export function startLessonReviewCron(opts?: { isShuttingDown?: () => boolean })
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+// ТЗ-251 Задача 5 — ежедневные пуш-напоминания о «делах урока» (10:00 МСК).
+// Кандидаты: открытые активные дела (не done/muted/snoozed) уроков, пройденных
+// студентом, с дедлайном «через 2 дня» (день-гранулярность по МСК — та же
+// семантика, что у чипов виджета) или просроченные на ≥1 день (первый
+// просрочный пуш — на +1 день после дедлайна, НЕ в день просрочки). Дедуп:
+// ≤1 пуша в день на дело — метка todo_push_sent {item_id, date} в user_events.
+// Текст — §6.5 ТЗ; тап → урок-владелец (d.url); web-push action-кнопка
+// «Отложить на 3 дня» (Android Chrome; iOS Safari actions не поддерживает —
+// тап по телу ведёт на урок). Существующие push-джобы новостей не трогаем.
+// ═══════════════════════════════════════════════════════════════════════════
+
+const TODO_REMINDER_DAY_MS = 24 * 60 * 60 * 1000;
+const TODO_REMINDER_MSK_MS = 3 * 60 * 60 * 1000;
+
+/** Дата в Europe/Moscow как YYYY-MM-DD из epoch ms (без запроса к БД). */
+function todoReminderMskDate(ms: number): string {
+  return new Date(ms + TODO_REMINDER_MSK_MS).toISOString().slice(0, 10);
+}
+
+function todoReminderMs(value: any): number {
+  if (!value) return 0;
+  const s = String(value);
+  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(s) ? s.replace(' ', 'T') + 'Z' : s;
+  const t = new Date(normalized).getTime();
+  return Number.isFinite(t) ? t : 0;
+}
+
+export function startLessonTodoRemindersCron(opts?: { isShuttingDown?: () => boolean }) {
+  cron.schedule('0 10 * * *', async () => {
+    if (opts?.isShuttingDown?.()) return;
+    const acquired = await acquireCronLock('lesson-todo-reminders');
+    if (!acquired) return;
+    const startedAt = Date.now();
+    try {
+      const { getMskDateString } = await import('./calendar');
+      const { sendPushNotification } = await import('./push');
+      const { sendWebPushToUser } = await import('./webPush');
+      const { logUserEvent } = await import('./activityLog');
+
+      const todayMsk = await getMskDateString();
+      const todayMs = Date.parse(`${todayMsk}T00:00:00Z`);
+
+      // Все пройденные у записанных студентов уроки с блоками дел (одним
+      // запросом; items разворачиваем в JS — JSONB/TEXT-поле, кросс-диалектно).
+      const rowsR = await query(
+        `SELECT ce.user_id,
+                l.id AS lesson_id, l.position AS lesson_position, l.title AS lesson_title,
+                c.slug AS course_slug,
+                tl.items, lp.completed_at
+           FROM course_enrollments ce
+           JOIN course_lessons l ON l.course_id = ce.course_id
+           JOIN lesson_todo_lists tl ON tl.lesson_id = l.id
+           JOIN courses c ON c.id = ce.course_id AND c.deleted_at IS NULL
+           LEFT JOIN lesson_progress lp ON lp.lesson_id = l.id AND lp.user_id = ce.user_id
+          WHERE lp.completed_at IS NOT NULL`,
+      );
+
+      interface Cand {
+        user_id: string; course_slug: string;
+        lesson_id: string; lesson_position: number; lesson_title: string;
+        item_id: string; text: string; days_left: number; // 2 = скоро, <=-1 = просрочка
+      }
+      const userIds = [...new Set(rowsR.rows.map((r: any) => String(r.user_id)))];
+      const progMap = new Map<string, { done: boolean; muted: boolean; snoozed: boolean }>();
+      if (userIds.length > 0) {
+        const ph = userIds.map((_, i) => `$${i + 1}`).join(',');
+        const progR = await query(
+          `SELECT user_id, item_id, done_at, muted_at, snoozed_until
+             FROM user_todo_progress
+            WHERE user_id IN (${ph})`,
+          userIds,
+        );
+        for (const p of progR.rows) {
+          progMap.set(`${p.user_id}:${p.item_id}`, {
+            done: !!p.done_at,
+            muted: !!p.muted_at,
+            snoozed: p.snoozed_until ? todoReminderMs(p.snoozed_until) > Date.now() : false,
+          });
+        }
+      }
+
+      const byUser = new Map<string, Cand[]>();
+      for (const row of rowsR.rows) {
+        const completedMs = todoReminderMs(row.completed_at);
+        if (!completedMs) continue;
+        const items = parseTodoItemsJson(row.items);
+        for (const it of items) {
+          const itemId = String(it.id);
+          const prog = progMap.get(`${row.user_id}:${itemId}`);
+          if (prog?.done || prog?.muted || prog?.snoozed) continue;
+          // день-гранулярность по МСК: «осталось N дней» как в чипах виджета
+          const dueMs = completedMs + Number(it.deadline_days) * TODO_REMINDER_DAY_MS;
+          const daysLeft = Math.round(
+            (Date.parse(`${todoReminderMskDate(dueMs)}T00:00:00Z`) - todayMs) / TODO_REMINDER_DAY_MS,
+          );
+          if (daysLeft !== 2 && daysLeft > -1) continue; // только «через 2 дня» или просрочка ≥1 дня
+          const cand: Cand = {
+            user_id: String(row.user_id),
+            course_slug: row.course_slug,
+            lesson_id: row.lesson_id,
+            lesson_position: Number(row.lesson_position),
+            lesson_title: row.lesson_title,
+            item_id: itemId,
+            text: String(it.text),
+            days_left: daysLeft,
+          };
+          if (!byUser.has(cand.user_id)) byUser.set(cand.user_id, []);
+          byUser.get(cand.user_id)!.push(cand);
+        }
+      }
+
+      let sent = 0;
+      for (const [userId, cands] of byUser) {
+        // Дедуп ≤1 пуша в день на дело: метка todo_push_sent за сегодня
+        const ph = cands.map((_, i) => `$${i + 3}`).join(',');
+        const sentR = await query(
+          `SELECT event_data->>'item_id' AS item_id
+             FROM user_events
+            WHERE user_id = $1 AND event_type = 'todo_push_sent'
+              AND event_data->>'date' = $2
+              AND event_data->>'item_id' IN (${ph})`,
+          [userId, todayMsk, ...cands.map((c) => c.item_id)],
+        );
+        const alreadySent = new Set(sentR.rows.map((r: any) => String(r.item_id)));
+
+        for (const cand of cands) {
+          if (alreadySent.has(cand.item_id)) continue;
+          const body = cand.days_left === 2
+            ? `${cand.text}. Осталось 2 дня — успей до срока.`
+            : `${cand.text}. Срок вышел ${-cand.days_left} дней назад — открой урок ${cand.lesson_position} и закрой его.`;
+          const data = {
+            type: 'lesson_todo',
+            item_id: cand.item_id,
+            url: `/education/lesson/${cand.lesson_id}`,
+          };
+          const actions = [{ action: 'todo_snooze', title: '↷ Отложить на 3 дня' }];
+          const [fcmOk, vapidCount] = await Promise.all([
+            sendPushNotification(userId, 'Дело ждёт', body, data),
+            sendWebPushToUser(userId, 'Дело ждёт', body, data, actions),
+          ]);
+          if (!fcmOk && vapidCount === 0) continue;
+          sent++;
+          // Метка дедупа — только после реальной отправки (§7 ТЗ, fire-and-forget)
+          logUserEvent(userId, 'todo_push_sent', {
+            slug: cand.course_slug, item_id: cand.item_id, date: todayMsk,
+          }).catch(() => undefined);
+        }
+      }
+      console.log(`[Cron] Lesson todo reminders: candidates=${[...byUser.values()].reduce((n, a) => n + a.length, 0)}, sent=${sent}, ${Date.now() - startedAt}ms`);
+    } catch (err: any) {
+      console.error('[Cron] Lesson todo reminders failed:', err.message);
+    } finally {
+      await releaseCronLock('lesson-todo-reminders');
+    }
+  }, { timezone: 'Europe/Moscow' });
+  console.log('[Cron] Lesson todo reminders scheduled daily at 10:00 Europe/Moscow');
+}
+
+/** JSON items блока дел (SQLite отдаёт TEXT, PG — объект). */
+function parseTodoItemsJson(raw: unknown): { id: string; text: string; deadline_days: number }[] {
+  if (raw === null || raw === undefined) return [];
+  let parsed: unknown = raw;
+  if (typeof raw === 'string') {
+    try { parsed = JSON.parse(raw); } catch { return []; }
+  }
+  return Array.isArray(parsed) ? (parsed as any[]) : [];
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // ТЗ-150 задача 7 — ежедневный ANALYZE news
 // ═══════════════════════════════════════════════════════════════════════════
 // ТЗ-150 задача 7: ежедневный ANALYZE news (инцидент 2026-10-08 — устаревшая

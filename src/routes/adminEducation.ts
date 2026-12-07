@@ -2426,6 +2426,164 @@ router.delete('/lessons/:lessonId/test', h(async (req, res) => {
 }));
 
 // ═══════════════════════════════════════════════════════════════════════════
+// ТЗ-251 «Дела урока»: блок TODO-листа урока (0..1 на урок).
+// items — JSONB/TEXT JSON (паттерн lesson_tests): JSON.stringify на запись,
+// JSON.parse на чтение. Прогресс студентов (user_todo_progress) хранится
+// отдельно по item_id — при замене блока (PUT) чистим строки удалённых дел,
+// при DELETE блока — весь прогресс по его items (каскада по FK нет: item_id
+// встроен в JSON items, внешний ключ невозможен).
+// ═══════════════════════════════════════════════════════════════════════════
+
+interface TodoItemInput {
+  id?: string;
+  text: string;
+  deadline_days: number;
+  lesson_link_id: string | null;
+  position: number;
+}
+
+const TODO_MAX_ITEMS = 20;
+const TODO_TEXT_MAX = 120;
+const TODO_DEADLINE_MIN = 1;
+const TODO_DEADLINE_MAX = 365;
+
+/** Распарсить items блока дел из JSONB/TEXT-поля (SQLite отдаёт строку). */
+function parseTodoItems(raw: unknown): TodoItemInput[] {
+  const parsed = parseJsonField<TodoItemInput[]>(raw, []);
+  return Array.isArray(parsed) ? parsed : [];
+}
+
+// GET /lessons/:lessonId/todo — блок дел урока или null (ТЗ-251 Задача 2)
+router.get('/lessons/:lessonId/todo', h(async (req, res) => {
+  const lessonId = req.params.lessonId;
+  const lessonR = await query(`SELECT 1 FROM course_lessons WHERE id = $1`, [lessonId]);
+  if (lessonR.rows.length === 0) return fail(res, 404, 'Урок не найден');
+
+  const r = await query(`SELECT * FROM lesson_todo_lists WHERE lesson_id = $1`, [lessonId]);
+  if (r.rows.length === 0) return res.json(null);
+  const row = r.rows[0];
+  res.json({
+    id: row.id,
+    lesson_id: row.lesson_id,
+    items: parseTodoItems(row.items),
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  });
+}));
+
+// PUT /lessons/:lessonId/todo — создать/заменить блок целиком (ТЗ-251 Задача 2).
+// Валидация: text ≤120 (непустой), deadline_days 1..365, lesson_link_id —
+// урок того же курса или null (≠ текущий урок), ≤20 items. id: клиентский
+// при редактировании (прогресс живёт по id), новый — crypto.randomUUID().
+// Порядок = порядок элементов массива (position перезаписывается индексом).
+router.put('/lessons/:lessonId/todo', h(async (req, res) => {
+  const lessonId = req.params.lessonId;
+  const lessonR = await query(`SELECT id, course_id FROM course_lessons WHERE id = $1`, [lessonId]);
+  if (lessonR.rows.length === 0) return fail(res, 404, 'Урок не найден');
+  const courseId = lessonR.rows[0].course_id;
+  const body = req.body || {};
+
+  const items: unknown = body.items;
+  if (!Array.isArray(items) || items.length > TODO_MAX_ITEMS) {
+    return fail(res, 400, `items — массив от 0 до ${TODO_MAX_ITEMS} дел`);
+  }
+
+  const seenIds = new Set<string>();
+  const normalized: TodoItemInput[] = [];
+  for (const raw of items) {
+    const text = String(raw?.text || '').trim();
+    if (!text) return fail(res, 400, 'у каждого дела должен быть текст');
+    if (text.length > TODO_TEXT_MAX) return fail(res, 400, `текст дела — не длиннее ${TODO_TEXT_MAX} символов`);
+
+    const deadlineDays = Number(raw?.deadline_days);
+    if (!Number.isInteger(deadlineDays)
+        || deadlineDays < TODO_DEADLINE_MIN || deadlineDays > TODO_DEADLINE_MAX) {
+      return fail(res, 400, `deadline_days — целое число ${TODO_DEADLINE_MIN}..${TODO_DEADLINE_MAX}`);
+    }
+
+    let lessonLinkId: string | null = null;
+    if (raw?.lesson_link_id !== undefined && raw?.lesson_link_id !== null) {
+      lessonLinkId = String(raw.lesson_link_id);
+      if (lessonLinkId === lessonId) {
+        return fail(res, 400, 'lesson_link_id — не текущий урок (ссылка на сам себя бессмысленна)');
+      }
+      const linkR = await query(
+        `SELECT 1 FROM course_lessons WHERE id = $1 AND course_id = $2`,
+        [lessonLinkId, courseId],
+      );
+      if (linkR.rows.length === 0) {
+        return fail(res, 400, 'lesson_link_id — урок того же курса или null');
+      }
+    }
+
+    let id = raw?.id !== undefined && raw?.id !== null ? String(raw.id) : crypto.randomUUID();
+    if (!id.trim() || id.length > 64) return fail(res, 400, 'id дела — непустая строка ≤64 символов');
+    if (seenIds.has(id)) return fail(res, 400, 'дубли id дел в items');
+    seenIds.add(id);
+
+    normalized.push({ id, text, deadline_days: deadlineDays, lesson_link_id: lessonLinkId, position: 0 });
+  }
+  normalized.forEach((it, idx) => { it.position = idx; });
+
+  // Судьба прогресса (v2 ТЗ): удалённые из блока item_id → каскадный DELETE
+  // их строк прогресса; изменение текста/срока при сохранённом id прогресс
+  // не трогает.
+  const oldR = await query(`SELECT items FROM lesson_todo_lists WHERE lesson_id = $1`, [lessonId]);
+  if (oldR.rows.length > 0) {
+    const oldIds = new Set(parseTodoItems(oldR.rows[0].items).map((it) => String(it.id)));
+    const removed = [...oldIds].filter((id) => !seenIds.has(id));
+    if (removed.length > 0) {
+      if (USE_SQLITE) {
+        const ph = removed.map((_, i) => `$${i + 1}`).join(',');
+        await query(`DELETE FROM user_todo_progress WHERE item_id IN (${ph})`, removed);
+      } else {
+        await query(`DELETE FROM user_todo_progress WHERE item_id = ANY($1)`, [removed]);
+      }
+    }
+  }
+
+  const itemsJson = JSON.stringify(normalized);
+  if (oldR.rows.length > 0) {
+    await query(
+      `UPDATE lesson_todo_lists SET items = $1, updated_at = ${nowSql()} WHERE lesson_id = $2`,
+      [itemsJson, lessonId],
+    );
+  } else {
+    await query(
+      `INSERT INTO lesson_todo_lists (id, lesson_id, items) VALUES ($1, $2, $3)`,
+      [crypto.randomUUID(), lessonId, itemsJson],
+    );
+  }
+  invalidateEducationCache();
+  logUserEvent(req.user!.userId, 'education.course_updated', { field: 'todo', lesson_id: lessonId });
+  res.json({ ok: true, items: normalized });
+}));
+
+// DELETE /lessons/:lessonId/todo — удалить блок + каскадно прогресс по items
+// (ТЗ-251 Задача 2: прогресс студентов по делам удалённого блока сгорает).
+router.delete('/lessons/:lessonId/todo', h(async (req, res) => {
+  const lessonId = req.params.lessonId;
+  const lessonR = await query(`SELECT 1 FROM course_lessons WHERE id = $1`, [lessonId]);
+  if (lessonR.rows.length === 0) return fail(res, 404, 'Урок не найден');
+
+  const r = await query(`SELECT items FROM lesson_todo_lists WHERE lesson_id = $1`, [lessonId]);
+  if (r.rows.length > 0) {
+    const itemIds = parseTodoItems(r.rows[0].items).map((it) => String(it.id));
+    if (itemIds.length > 0) {
+      if (USE_SQLITE) {
+        const ph = itemIds.map((_, i) => `$${i + 1}`).join(',');
+        await query(`DELETE FROM user_todo_progress WHERE item_id IN (${ph})`, itemIds);
+      } else {
+        await query(`DELETE FROM user_todo_progress WHERE item_id = ANY($1)`, [itemIds]);
+      }
+    }
+    await query(`DELETE FROM lesson_todo_lists WHERE lesson_id = $1`, [lessonId]);
+  }
+  invalidateEducationCache();
+  res.json({ ok: true });
+}));
+
+// ═══════════════════════════════════════════════════════════════════════════
 // Материалы (ТЗ-101 v5; критерии ТЗ-100 10-11, 18)
 // ═══════════════════════════════════════════════════════════════════════════
 

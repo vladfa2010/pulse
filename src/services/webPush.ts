@@ -35,11 +35,20 @@ export function isWebPushConfigured(): boolean {
   return configured;
 }
 
+/** Action-кнопка web-push уведомления (NotificationAction). Доставляется
+ *  в payload как есть — показ и обработку (event.action в SW) рисует
+ *  фронтенд; платформы без поддержки actions (iOS Safari) её игнорируют. */
+export interface WebPushAction {
+  action: string;
+  title: string;
+}
+
 export async function sendWebPushToUser(
   userId: string,
   title: string,
   body: string,
-  data: Record<string, string> = {}
+  data: Record<string, string> = {},
+  actions: WebPushAction[] = []
 ): Promise<number> {
   if (!configured) return 0;
 
@@ -54,7 +63,7 @@ export async function sendWebPushToUser(
     try {
       await webPush.sendNotification(
         { endpoint: row.endpoint, keys: { p256dh: row.p256dh, auth: row.auth } },
-        JSON.stringify({ title, body, data })
+        JSON.stringify({ title, body, data, ...(actions.length > 0 ? { actions } : {}) })
       );
       sent++;
     } catch (err: any) {
