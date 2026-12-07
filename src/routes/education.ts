@@ -1747,9 +1747,22 @@ async function upsertTodoProgress(
 }
 
 // POST /api/education/todo/:itemId/done — отметить дело (идемпотентно)
+/** Scoped-пуш-токен (action-кнопка SW) — пропускает только snooze своего дела;
+ *  сессионные токены (без scope) — как раньше. Гард против злоупотребления
+ *  токеном из пуша на соседних эндпоинтах. */
+function assertNotScopedToken(req: { user?: Record<string, unknown> }, res: any, itemId: string): boolean {
+  const u: { scope?: string; item_id?: string } | undefined = req.user as any;
+  if (u?.scope) {
+    fail(res, 403, 'Scoped token not allowed here');
+    return false;
+  }
+  return true;
+}
+
 router.post('/todo/:itemId/done', authMiddleware, h(async (req, res) => {
   const userId = req.user!.userId;
   const itemId = req.params.itemId;
+  if (!assertNotScopedToken(req, res, itemId)) return;
   const ref = await findStudentTodoItem(userId, itemId);
   if (!ref) return fail(res, 404, 'Дело не найдено');
 
@@ -1797,6 +1810,7 @@ router.post('/todo/:itemId/done', authMiddleware, h(async (req, res) => {
 router.delete('/todo/:itemId/done', authMiddleware, h(async (req, res) => {
   const userId = req.user!.userId;
   const itemId = req.params.itemId;
+  if (!assertNotScopedToken(req, res, itemId)) return;
   const ref = await findStudentTodoItem(userId, itemId);
   if (!ref) return fail(res, 404, 'Дело не найдено');
 
@@ -1810,6 +1824,11 @@ router.delete('/todo/:itemId/done', authMiddleware, h(async (req, res) => {
 router.post('/todo/:itemId/snooze', authMiddleware, h(async (req, res) => {
   const userId = req.user!.userId;
   const itemId = req.params.itemId;
+  // Scoped-пуш-токен: только snooze и только своего дела
+  const scoped = req.user as { scope?: string; item_id?: string };
+  if (scoped.scope && !(scoped.scope === 'todo_snooze' && scoped.item_id === itemId)) {
+    return fail(res, 403, 'Scoped token not allowed here');
+  }
   const ref = await findStudentTodoItem(userId, itemId);
   if (!ref) return fail(res, 404, 'Дело не найдено');
 
@@ -1823,6 +1842,7 @@ router.post('/todo/:itemId/snooze', authMiddleware, h(async (req, res) => {
 router.post('/todo/:itemId/mute', authMiddleware, h(async (req, res) => {
   const userId = req.user!.userId;
   const itemId = req.params.itemId;
+  if (!assertNotScopedToken(req, res, itemId)) return;
   const ref = await findStudentTodoItem(userId, itemId);
   if (!ref) return fail(res, 404, 'Дело не найдено');
 
@@ -2023,7 +2043,7 @@ async function loadPathsProgress(
 const TODO_DAY_MS = 24 * 60 * 60 * 1000;
 
 interface LessonTodoItem {
-  item_id: string;
+  id: string;
   text: string;
   deadline_days: number;
   position: number;
@@ -2114,7 +2134,7 @@ async function buildLessonTodoWidget(
 
     const link = it.lesson_link_id ? lessonById.get(String(it.lesson_link_id)) : null;
     return {
-      item_id: String(it.id),
+      id: String(it.id),
       text: String(it.text),
       deadline_days: Number(it.deadline_days),
       position: Number(it.position),

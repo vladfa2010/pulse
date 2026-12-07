@@ -20,6 +20,7 @@
 
 import cron from 'node-cron';
 import axios from 'axios';
+import jwt from 'jsonwebtoken';
 import { fetchAllRSS } from './rssFetcher';
 import { query } from '../config/db';
 import { normalizeUrl } from '../utils/normalizeUrl';
@@ -1003,13 +1004,29 @@ export function startLessonTodoRemindersCron(opts?: { isShuttingDown?: () => boo
 
         for (const cand of cands) {
           if (alreadySent.has(cand.item_id)) continue;
+          // «2 дня» фиксировано окном триггера (days_left === 2); просрочка —
+          // с плюрализацией (UX-ревью ТЗ-251: «1 дней назад»)
+          const overdueDays = -cand.days_left;
+          const daysWord = overdueDays % 10 === 1 && overdueDays % 100 !== 11
+            ? 'день'
+            : overdueDays % 10 >= 2 && overdueDays % 10 <= 4 && (overdueDays % 100 < 10 || overdueDays % 100 >= 20)
+              ? 'дня'
+              : 'дней';
           const body = cand.days_left === 2
             ? `${cand.text}. Осталось 2 дня — успей до срока.`
-            : `${cand.text}. Срок вышел ${-cand.days_left} дней назад — открой урок ${cand.lesson_position} и закрой его.`;
+            : `${cand.text}. Срок вышел ${overdueDays} ${daysWord} назад — открой урок ${cand.lesson_position} и закрой его.`;
           const data = {
             type: 'lesson_todo',
             item_id: cand.item_id,
             url: `/education/lesson/${cand.lesson_id}`,
+            // ТЗ-251: action-кнопка SW шлёт fetch без Authorization (SW не видит
+            // localStorage) — подписываем scoped-токен: только snooze этого дела,
+            // 2 суток. Гард scope — в роуте /todo/:itemId/snooze.
+            snooze_token: jwt.sign(
+              { userId, email: '', scope: 'todo_snooze', item_id: cand.item_id },
+              process.env.JWT_SECRET!,
+              { expiresIn: '2d' },
+            ),
           };
           const actions = [{ action: 'todo_snooze', title: '↷ Отложить на 3 дня' }];
           const [fcmOk, vapidCount] = await Promise.all([
