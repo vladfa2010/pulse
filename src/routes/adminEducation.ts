@@ -1862,6 +1862,22 @@ router.delete('/lessons/:lessonId', h(async (req, res) => {
   );
   await query(`DELETE FROM course_materials WHERE lesson_id = $1`, [lessonId]);
 
+  // ТЗ-251: прогресс дел урока. Блок (lesson_todo_lists) снесёт CASCADE вместе
+  // с уроком, а user_todo_progress его item'ам не привязан FK — без явной
+  // чистки остались бы сироты (найдено смоуком §8 2026-12-07).
+  const todoBlock = await query(`SELECT items FROM lesson_todo_lists WHERE lesson_id = $1`, [lessonId]);
+  const todoItemIds: string[] = [];
+  for (const row of todoBlock.rows) {
+    for (const it of (parseDbJson<any[]>(row.items) || [])) todoItemIds.push(String(it.id));
+  }
+  if (todoItemIds.length > 0) {
+    const ph = todoItemIds.map((_, i) => `$${i + 1}`).join(',');
+    await query(
+      `DELETE FROM user_todo_progress WHERE item_id IN (${ph})`,
+      todoItemIds,
+    );
+  }
+
   await query(`DELETE FROM course_lessons WHERE id = $1`, [lessonId]);
   for (const m of lessonFileMaterials.rows) {
     if (m.url && String(m.url).startsWith('/media/')) {

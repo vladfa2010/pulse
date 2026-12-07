@@ -1694,3 +1694,45 @@ opacity .32, остаётся в DOM), DELETE откладывается на 50
 - Ревью тимлида (web 8.6.128): guard повторного scheduleDelete того же id
   (двойной DELETE → ложный тост ошибки), таймеры hl-restored per-id,
   снятие тоста при keepalive-flush, hl_deleted до mounted-guard.
+
+## ТЗ-251 — TODO-лист «дела урока» (реализовано 2026-12-07)
+
+Полная поставка задач 1–12 (ТЗ-251 v2, мокап v5): миграция `lms_v15_todo`
+(`/migrate-lms-todo`; таблицы `lesson_todo_lists` 0..1 блок на урок +
+`user_todo_progress`), админ CRUD `GET|PUT|DELETE /api/admin/education/
+lessons/:id/todo` (текст ≤120, срок 1..365 дней от `completed_at` урока,
+≤20 дел, ссылка-инструкция — урок того же курса ≠ сам; каскад прогресса
+по удалённым item_id), прогресс студента `POST|DELETE /api/education/todo/
+:itemId/done`, `…/snooze` (+3 дня, продлевает), `…/mute` (toggle) —
+идемпотентный upsert по PK, доступ через enrollment; `GET /api/education/
+todo/open` — все открытые дела по курсам для профиля; виджет урока
+(кумулятив 1..N, статусы done|overdue|running|idle|snoozed|muted считает
+сервер, `days_left`/`overdue_days`, `lesson_passed_days`, группы по
+урокам-владельцам); `todo_next` в `/api/education/my` (самое горячее
+открытое дело курса) → ОДНА глобальная карточка «Следующий шаг» первой
+в рельсе «Продолжить обучение» (Правка №1 к Задаче 9); виджет «Действия
+из курсов» в профиле; бейдж «N дел» в списке уроков админки; cron
+`startLessonTodoRemindersCron` (10:00 Europe/Moscow, CronLock, кандидаты
+«через 2 дня» + просрочка ≥1 дня, дедуп ≤1 пуша/день/дело через
+`todo_push_sent` в user_events, action-кнопка «↷ Отложить на 3 дня» —
+в пуш data кладётся scoped JWT `todo_snooze` на 2 суток, гард в роуте:
+только snooze своего дела, 403 иначе). Покинувший курс не теряет прогресс
+(лестница выхода §9). Фронт: `LessonTodoWidget.tsx` (чипы §6.8, undo
+восстанавливает прежний статус, конфетти один раз на переходе «не все →
+все», prefers-reduced-motion — только баннер, collapse в localStorage,
+mobile ≤520px), `ProfileTodoActions.tsx`, `TodoEditor.tsx` в LessonForm
+(drag-reorder, inline-edit, live-счётчик 120, лимит 20). Тесты:
+backend `mdTodoImport.tz251` + смоуки; фронт 38 тестов (5 файлов).
+Бэкенд `a319360`…`abea54e`, фронт `2a70e20`/`77ebf7a`.
+
+### :::todo — дела урока в MD-импорте (поставка вне скоупа ТЗ-251, 2026-12-07)
+
+Директива регламента v1.5 (раздел 6.1), парсер `mdCourseImport.ts`
+(1–20 строк `- текст | срок 1..365`, нарушения → 400 «всё или ничего»),
+импорт создаёт `lesson_todo_lists` у новых уроков (id дел генерит сервер,
+`lesson_link_id` — только вручную в админке), превью dry_run честно
+показывает `todo_count`, идемпотентность повтора файла сохраняется;
+экспорт `mdCourseExport.ts` сериализует дела обратно в `:::todo`
+(round-trip ТЗ-191). Офлайн-валидатор `scripts/validate_course_md.py`
+проверяет те же лимиты. Регламент: `docs/Регламент-оформления-курса-в-MD-v1.5.md`
+(пример блока — в полном примере раздела 10). Бэкенд `7ecb936`.
