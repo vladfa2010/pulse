@@ -880,6 +880,43 @@ export async function initSQLiteSchema(): Promise<void> {
     );
     CREATE INDEX IF NOT EXISTS idx_user_todo_progress_user ON user_todo_progress(user_id);
 
+    -- ТЗ-259: «Детальнее» — общий ИИ-слой раскрытия выделений (PG — lms_v16_expansions.sql)
+    CREATE TABLE IF NOT EXISTS lesson_expansions (
+      id TEXT PRIMARY KEY,
+      lesson_id TEXT NOT NULL REFERENCES course_lessons(id) ON DELETE CASCADE,
+      fragment_hash TEXT NOT NULL,
+      exact_text TEXT NOT NULL,
+      prefix TEXT,
+      suffix TEXT,
+      pos_hint INTEGER,
+      title TEXT NOT NULL DEFAULT '',
+      body_md TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'generating',
+      factcheck_refs TEXT NOT NULL DEFAULT '[]',
+      factcheck_status TEXT,
+      requested_by TEXT NOT NULL REFERENCES users(id),
+      requests_count INTEGER NOT NULL DEFAULT 1,
+      opens_count INTEGER NOT NULL DEFAULT 0,
+      edited_by TEXT,
+      edited_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      completed_at TEXT,
+      failed_at TEXT,
+      deleted_at TEXT,
+      UNIQUE (lesson_id, fragment_hash)
+    );
+    CREATE INDEX IF NOT EXISTS idx_expansions_lesson_status ON lesson_expansions(lesson_id, status);
+
+    CREATE TABLE IF NOT EXISTS expansion_reports (
+      id TEXT PRIMARY KEY,
+      expansion_id TEXT NOT NULL REFERENCES lesson_expansions(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      reason TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE (expansion_id, user_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_expansion_reports_expansion ON expansion_reports(expansion_id);
+
     -- ТЗ-157: частичный уникальный индекс — повтор с тем же ключом не создаёт дубль
     CREATE UNIQUE INDEX IF NOT EXISTS course_lessons_idem_key
       ON course_lessons (course_id, idempotency_key)

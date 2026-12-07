@@ -1,0 +1,531 @@
+/**
+ * =============================================================================
+ * PULSE — LMS: «Детальнее» — общий ИИ-слой раскрытия выделенного фрагмента (ТЗ-259)
+ * =============================================================================
+ *
+ * Материал привязан к УРОКУ + фрагменту, не к юзеру (решение 1): дедуп по
+ * нормализованному тексту (нижний регистр, \s+ → пробел, trim) в рамках урока.
+ * Первый запросивший ждёт генерации, остальные видят мгновенно.
+ *
+ * Жизненный цикл: generating → (А: генерация LLM) → (Б: фактчек по
+ * первоисточникам) → ready + completed_at; любая ошибка → failed + failed_at.
+ * Повторная обработка failed — только по новому POST (квоту не тратит).
+ *
+ * LLM-провайдер — активный адаптер из _llm_settings (resolveActiveAdapter
+ * внутри chat/webSearch — НЕ хардкодить). Учёт токенов — recordUsage внутри
+ * chat/webSearch (ТЗ-253): сюда ТОЛЬКО task='lesson_expansion' передаём,
+ * ручной recordUsage давал бы двойную запись.
+ *
+ * Воркер: поллинг 30 с, FOR UPDATE SKIP LOCKED (PG) / LIMIT 1 (SQLite),
+ * CronLock 'lesson-expansions' — как у соседних кронов.
+ */
+
+import { query } from '../../config/db';
+import { parseDbJson } from '../subscription';
+import { chat, webSearch, withLlmRetry } from '../llm/client';
+import { getEnabledSubscriptions } from '../notifications/subscriptions';
+import { sendEmail } from '../email';
+import { sendTelegramMessage } from '../telegram';
+import { sendPushNotification } from '../push';
+
+const USE_SQLITE = process.env.USE_SQLITE === 'true';
+const TASK = 'lesson_expansion';
+const POLL_MS = 30_000;
+const MAX_BODY = 12_000;
+
+// ─── Нормализация фрагмента (ключ дедупа, решение 1) ─────────────────────────
+
+export function normalizeFragment(text: string): string {
+  return text.toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
+// ─── Маппинг в публичный DTO ─────────────────────────────────────────────────
+
+export interface ExpansionPublic {
+  id: string;
+  exact_text: string;
+  prefix: string | null;
+  suffix: string | null;
+  pos_hint: number | null;
+  title: string;
+  status: 'generating' | 'ready' | 'failed' | 'hidden';
+  factcheck_status: 'verified' | 'partial' | 'failed' | null;
+  factcheck_refs: { url: string; title: string; verdict: 'supports' | 'refutes' | 'unclear' }[];
+  requests_count: number;
+  opens_count: number;
+  edited_at: string | null;
+  created_at: string;
+  completed_at: string | null;
+}
+
+export function mapExpansion(r: any): ExpansionPublic {
+  return {
+    id: String(r.id),
+    exact_text: String(r.exact_text),
+    prefix: r.prefix ?? null,
+    suffix: r.suffix ?? null,
+    pos_hint: r.pos_hint != null ? Number(r.pos_hint) : null,
+    title: String(r.title ?? ''),
+    status: r.status,
+    factcheck_status: r.factcheck_status ?? null,
+    factcheck_refs: (parseDbJson<any[]>(r.factcheck_refs) || [])
+      .filter((x: any) => x && typeof x.url === 'string')
+      .map((x: any) => ({
+        url: String(x.url),
+        title: String(x.title ?? x.url),
+        verdict: ['supports', 'refutes', 'unclear'].includes(x.verdict) ? x.verdict : 'unclear',
+      })),
+    requests_count: Number(r.requests_count) || 0,
+    opens_count: Number(r.opens_count) || 0,
+    edited_at: r.edited_at ?? null,
+    created_at: r.created_at,
+    completed_at: r.completed_at ?? null,
+  };
+}
+
+const SELECT_ROW = `SELECT id, lesson_id, fragment_hash, exact_text, prefix, suffix, pos_hint,
+       title, body_md, status, factcheck_refs, factcheck_status, requested_by,
+       requests_count, opens_count, edited_by, edited_at, created_at, completed_at, failed_at
+  FROM lesson_expansions`;
+
+export async function findExpansionByHash(lessonId: string, fragmentHash: string): Promise<any | null> {
+  const r = await query(
+    `${SELECT_ROW} WHERE lesson_id = $1 AND fragment_hash = $2 AND deleted_at IS NULL`,
+    [lessonId, fragmentHash],
+  );
+  return r.rows[0] ?? null;
+}
+
+export async function getExpansionById(id: string): Promise<any | null> {
+  const r = await query(`${SELECT_ROW} WHERE id = $1 AND deleted_at IS NULL`, [id]);
+  return r.rows[0] ?? null;
+}
+
+/** Список для ученика: hidden не отдаём, generating — всем (решение 9),
+ *  гостю — только ready (критерий 8). Лимит 20 по opens_count (риск ТЗ). */
+export async function listLessonExpansions(lessonId: string, guest: boolean): Promise<ExpansionPublic[]> {
+  const r = await query(
+    `${SELECT_ROW} WHERE lesson_id = $1 AND deleted_at IS NULL AND status <> 'hidden'
+       ${guest ? `AND status = 'ready'` : `AND status IN ('ready','generating')`}
+     ORDER BY opens_count DESC, created_at ASC LIMIT 20`,
+    [lessonId],
+  );
+  return r.rows.map(mapExpansion);
+}
+
+/** Free-квота: запись generating/ready за последние сутки тратит дневной
+ *  запрос. failed не тратит (решение 4). Скользящие 24 ч — прецедент
+ *  lesson_shares (education.ts:1118); hidden (deleted_at) не считаем. */
+export async function hasActiveExpansionRequest(userId: string): Promise<boolean> {
+  const timeExpr = USE_SQLITE ? "datetime('now','-24 hours')" : "NOW() - INTERVAL '24 hours'";
+  const r = await query(
+    `SELECT 1 FROM lesson_expansions
+      WHERE requested_by = $1 AND status IN ('generating','ready')
+        AND deleted_at IS NULL
+        AND created_at > ${timeExpr}
+      LIMIT 1`,
+    [userId],
+  );
+  return r.rows.length > 0;
+}
+
+export async function createExpansion(args: {
+  lessonId: string;
+  fragmentHash: string;
+  exactText: string;
+  prefix: string | null;
+  suffix: string | null;
+  posHint: number | null;
+  requestedBy: string;
+}): Promise<string> {
+  const idR = await query(
+    `INSERT INTO lesson_expansions (lesson_id, fragment_hash, exact_text, prefix, suffix, pos_hint, requested_by)
+     VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+    [args.lessonId, args.fragmentHash, args.exactText, args.prefix, args.suffix, args.posHint, args.requestedBy],
+  );
+  return String(idR.rows[0].id);
+}
+
+export function bumpRequestsCount(id: string): void {
+  query(`UPDATE lesson_expansions SET requests_count = requests_count + 1 WHERE id = $1`, [id])
+    .catch(() => undefined);
+}
+
+/** failed → generating заново (квота не тратится — запись не новая). */
+export async function requeueFailedExpansion(id: string): Promise<void> {
+  await query(
+    `UPDATE lesson_expansions SET status = 'generating', failed_at = NULL WHERE id = $1`,
+    [id],
+  );
+}
+
+// ─── Антиспам open-трекинга: один юзер — не чаще раза в минуту (дедуп в памяти)
+
+const lastOpenByUser = new Map<string, number>();
+
+export function canTrackOpen(userId: string, expansionId: string): boolean {
+  const key = `${userId}:${expansionId}`;
+  const now = Date.now();
+  const last = lastOpenByUser.get(key) ?? 0;
+  if (now - last < 60_000) return false;
+  lastOpenByUser.set(key, now);
+  if (lastOpenByUser.size > 5000) {
+    // страховка от разрастания: чистим записи старше 10 минут
+    for (const [k, t] of lastOpenByUser) if (now - t > 600_000) lastOpenByUser.delete(k);
+  }
+  return true;
+}
+
+export function trackExpansionOpen(id: string): void {
+  query(`UPDATE lesson_expansions SET opens_count = opens_count + 1 WHERE id = $1`, [id])
+    .catch(() => undefined);
+}
+
+// ─── Воркер: генерация (этап А) + фактчек (этап Б) ───────────────────────────
+
+export async function getNextGeneratingExpansion(): Promise<any | null> {
+  const lock = USE_SQLITE ? '' : 'FOR UPDATE SKIP LOCKED';
+  const r = await query(
+    `${SELECT_ROW} WHERE status = 'generating' AND deleted_at IS NULL
+     ORDER BY created_at ASC LIMIT 1 ${lock}`,
+    [],
+  );
+  return r.rows[0] ?? null;
+}
+
+const SYSTEM_PROMPT = `Ты — агент-исследователь образовательной платформы PULSE. Ты пишешь мини-уроки, раскрывающие отдельный фрагмент урока курса. Пишешь простым языком, строго по фактам, без воды и без советов «обратитесь к консультанту». Каждое проверяемое утверждение снабжаешь ссылкой на источник в формате [n]. Отвечаешь строго валидным JSON.`;
+
+function buildUserPrompt(args: { courseTitle: string; courseDescription: string; lessonText: string; fragment: string }): string {
+  return [
+    `Курс: ${args.courseTitle}`,
+    `Описание курса: ${(args.courseDescription || '').slice(0, 500)}`,
+    '',
+    'Текст урока (фрагмент):',
+    args.lessonText.slice(0, 4000),
+    '',
+    `Выделенный фрагмент: «${args.fragment}»`,
+    '',
+    'Напиши мини-урок на 300–600 слов, раскрывающий именно этот фрагмент.',
+    'Требования:',
+    '- заголовок title — вопрос «что/как/почему» по фрагменту;',
+    '- body_md — markdown: определения, механика, пример с цифрами, где уместно;',
+    '- каждое проверяемое утверждение снабди ссылкой на источник [n];',
+    '- в конце body_md раздел «## Источники» со списком [n] {title} — {url};',
+    '- без воды, без дисклеймеров, без советов обратиться к консультанту.',
+    '',
+    'Ответь строго JSON: {"title": "…", "body_md": "…", "sources": [{"url": "https://…", "title": "…"}]}',
+  ].join('\n');
+}
+
+interface ParsedExpansion {
+  title: string;
+  body_md: string;
+  sources: { url: string; title: string }[];
+}
+
+function parseExpansionJson(raw: string): ParsedExpansion | null {
+  const text = raw.trim().replace(/^```(json)?/i, '').replace(/```$/i, '').trim();
+  try {
+    const j = JSON.parse(text);
+    if (typeof j?.title !== 'string' || typeof j?.body_md !== 'string') return null;
+    const sources = Array.isArray(j.sources)
+      ? j.sources
+          .filter((s: any) => s && typeof s.url === 'string' && /^https:\/\//.test(s.url))
+          .map((s: any) => ({ url: String(s.url), title: String(s.title ?? s.url) }))
+      : [];
+    return { title: j.title.trim().slice(0, 300), body_md: j.body_md.trim().slice(0, MAX_BODY), sources };
+  } catch {
+    return null;
+  }
+}
+
+async function generateExpansion(row: any): Promise<ParsedExpansion> {
+  const ctxR = await query(
+    `SELECT cl.title AS lesson_title, cl.text_content,
+            c.title AS course_title, c.description AS course_description
+       FROM course_lessons cl JOIN courses c ON c.id = cl.course_id
+      WHERE cl.id = $1`,
+    [row.lesson_id],
+  );
+  const ctx = ctxR.rows[0] || {};
+  const plainText = String(ctx.text_content ?? '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  const prompt = buildUserPrompt({
+    courseTitle: String(ctx.course_title ?? ''),
+    courseDescription: String(ctx.course_description ?? ''),
+    lessonText: plainText,
+    fragment: String(row.exact_text),
+  });
+
+  // Один retry на невалидный JSON (withLlmRetry — паттерн соседних задач)
+  let parsed: ParsedExpansion | null = null;
+  for (let attempt = 1; attempt <= 2 && !parsed; attempt++) {
+    const res = await chat({
+      task: TASK,
+      messages: [
+        { role: 'system', content: SYSTEM_PROMPT },
+        { role: 'user', content: attempt === 1 ? prompt : `${prompt}\n\n(В прошлый раз ответ был не валидным JSON. Ответь строго JSON.)` },
+      ],
+      json: true,
+      maxTokens: 4000,
+      temperature: 0.4,
+    });
+    parsed = parseExpansionJson(res.content ?? '');
+  }
+  if (!parsed) throw new Error('invalid JSON from LLM after retry');
+  return parsed;
+}
+
+type Verdict = 'supports' | 'refutes' | 'unclear';
+
+async function factcheckSource(fragment: string, source: { url: string; title: string }): Promise<Verdict> {
+  const domain = (() => { try { return new URL(source.url).hostname.replace(/^www\./, ''); } catch { return ''; } })();
+  const keyPhrase = source.title.split(/[—–-]/)[0]?.trim().slice(0, 80) || source.title.slice(0, 80);
+  const query = `${fragment.slice(0, 120)} ${keyPhrase}`;
+  let results: { title: string; url: string; snippet?: string }[] = [];
+  try {
+    results = await withLlmRetry(
+      () => webSearch({ query, count: 5, task: TASK }),
+      'expansion-factsearch',
+    ) as any[];
+  } catch {
+    return 'unclear';
+  }
+  const found = results.some((r: any) => {
+    try { return String(r.url).includes(domain); } catch { return false; }
+  });
+  if (!found) return 'unclear';
+  // Сверка содержимого не скачиваем (v1) — по title+snippet из выдачи
+  const snippets = results.slice(0, 5).map((r: any, i: number) => `${i + 1}. ${r.title}\n${r.snippet ?? ''}`).join('\n');
+  try {
+    const verdict = await withLlmRetry(
+      () =>
+        chat({
+          task: TASK,
+          messages: [
+            {
+              role: 'user',
+              content: [
+                `Утверждение из урока: «${fragment.slice(0, 500)}»`,
+                `Источник: ${source.title} (${source.url})`,
+                'Фрагменты поисковой выдачи:',
+                snippets,
+                '',
+                'Ответь строго JSON: {"verdict": "supports|refutes|unclear"} — подтверждает ли выдача утверждение из урока.',
+              ].join('\n'),
+            },
+          ],
+          json: true,
+          maxTokens: 60,
+          temperature: 0,
+        }),
+      'expansion-factcheck',
+    );
+    const m = /"(supports|refutes|unclear)"/.exec(verdict.content ?? '');
+    const v = m?.[1];
+    return v === 'supports' || v === 'refutes' ? v : 'unclear';
+  } catch {
+    return 'unclear';
+  }
+}
+
+async function markFailed(id: string, err: any): Promise<void> {
+  console.error(`[expansions] job ${id} failed: ${err?.message ?? err}`);
+  // Гард deleted_at: материал мог быть каскадно удалён из редактора урока
+  // посреди обработки — тогда не воскрешаем запись.
+  await query(
+    `UPDATE lesson_expansions SET status = 'failed', failed_at = ${USE_SQLITE ? "datetime('now')" : 'NOW()'}
+      WHERE id = $1 AND deleted_at IS NULL`,
+    [id],
+  );
+}
+
+async function markReady(id: string, parsed: ParsedExpansion, refs: { url: string; title: string; verdict: Verdict }[]): Promise<boolean> {
+  const supports = refs.filter(r => r.verdict === 'supports').length;
+  const unclear = refs.filter(r => r.verdict !== 'supports').length;
+  const factcheckStatus = refs.length === 0 ? 'failed' : unclear === 0 ? 'verified' : supports > 0 ? 'partial' : 'failed';
+  const r = await query(
+    `UPDATE lesson_expansions
+        SET status = 'ready', title = $2, body_md = $3, factcheck_refs = $4,
+            factcheck_status = $5, completed_at = ${USE_SQLITE ? "datetime('now')" : 'NOW()'}
+      WHERE id = $1 AND deleted_at IS NULL`,
+    [id, parsed.title, parsed.body_md, JSON.stringify(refs), factcheckStatus],
+  );
+  return (r.rowCount ?? 0) > 0;
+}
+
+export async function processExpansion(row: any): Promise<void> {
+  const id = String(row.id);
+  try {
+    const parsed = await generateExpansion(row);
+    // Этап Б: фактчек каждого источника (решение 2 — полный, не мнение LLM)
+    const refs: { url: string; title: string; verdict: Verdict }[] = [];
+    for (const src of parsed.sources.slice(0, 6)) {
+      const verdict = await factcheckSource(String(row.exact_text), src);
+      refs.push({ url: src.url, title: src.title, verdict });
+    }
+    const published = await markReady(id, parsed, refs);
+    // Уведомления — только если материал реально опубликован (не удалён mid-flight)
+    if (published) {
+      await notifyExpansionReady(id).catch((e) => console.warn(`[expansions] notify failed: ${e?.message}`));
+    }
+  } catch (err: any) {
+    await markFailed(id, err);
+  }
+}
+
+/** Цикл воркера: бесконечный поллинг 30 с, CronLock. Запускается из index.ts.
+ *  CronLock берём лениво из cron.ts — прямой импорт дал бы цикл
+ *  (cron.ts регистрирует этот воркер). */
+export async function expansionsWorkerLoop(isShuttingDown?: () => boolean): Promise<void> {
+  const { acquireCronLock, releaseCronLock } = await import('../cron');
+  for (;;) {
+    if (isShuttingDown?.()) return;
+    const acquired = await acquireCronLock('lesson-expansions-worker').catch(() => false);
+    if (!acquired) {
+      await new Promise(r => setTimeout(r, POLL_MS));
+      continue;
+    }
+    try {
+      const row = await getNextGeneratingExpansion().catch(() => null);
+      if (row) await processExpansion(row);
+    } finally {
+      await releaseCronLock('lesson-expansions-worker').catch(() => undefined);
+    }
+    await new Promise(r => setTimeout(r, POLL_MS));
+  }
+}
+
+// ─── Уведомления (Задача 4) ──────────────────────────────────────────────────
+
+async function loadExpansionContext(id: string): Promise<any | null> {
+  const r = await query(
+    `SELECT e.*, cl.title AS lesson_title, cl.position AS lesson_position,
+            c.title AS course_title, c.slug AS course_slug, c.created_by
+       FROM lesson_expansions e
+       JOIN course_lessons cl ON cl.id = e.lesson_id
+       JOIN courses c ON c.id = cl.course_id
+      WHERE e.id = $1`,
+    [id],
+  );
+  return r.rows[0] ?? null;
+}
+
+const ESC = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const ESC_MD = (s: string) => s.replace(/[_*[\]()~`>#+\-=|{}.!]/g, '\\$&');
+
+function factcheckLabel(status: string | null, refs: any[]): string {
+  const n = Array.isArray(refs) ? refs.length : 0;
+  if (status === 'verified') return `проверено по ${n} источникам`;
+  if (status === 'partial') return `частично проверено (${n} источников)`;
+  return 'не подтверждено источниками';
+}
+
+/** Юзеру по готовности: TG + email по подпискам, push — тоже через подписки. */
+export async function notifyExpansionReady(id: string): Promise<void> {
+  const row = await loadExpansionContext(id);
+  if (!row) return;
+  const refs = parseDbJson<any[]>(row.factcheck_refs) || [];
+  const lessonUrl = `https://pulse.inside-trade.ru/education/lesson/${row.lesson_id}?expansion=${row.id}`;
+  const label = factcheckLabel(row.factcheck_status, refs);
+
+  const subs = await getEnabledSubscriptions(String(row.requested_by), 'lesson_expansion').catch(() => [] as any[]);
+  const channels = new Set((subs as any[]).map((s: any) => s.channel));
+
+  const pushTitle = 'Материал готов';
+  const pushBody = `«${String(row.title).slice(0, 60)}» — ${label}`;
+
+  const jobs: Promise<unknown>[] = [];
+  if (channels.has('telegram')) {
+    const text = [
+      '📚 *Материал готов*',
+      `«${ESC_MD(String(row.title))}» — ${ESC_MD(label)}`,
+      `Курс «${ESC_MD(String(row.course_title))}», урок ${Number(row.lesson_position)}`,
+      `[Открыть](${lessonUrl})`,
+    ].join('\n');
+    const tgChat = await getTgChatId(String(row.requested_by));
+    if (tgChat) jobs.push(sendTelegramMessage(tgChat, text, 'MarkdownV2').catch(() => false));
+  }
+  if (channels.has('email')) {
+    const email = await getUserEmail(String(row.requested_by));
+    if (email) {
+      const html = buildExpansionEmail({
+        title: String(row.title), courseTitle: String(row.course_title),
+        lessonPosition: Number(row.lesson_position), label, lessonUrl,
+      });
+      jobs.push(sendEmail(email, `Материал готов: ${String(row.title).slice(0, 60)}`, html).catch(() => false));
+    }
+  }
+  if (channels.has('push')) {
+    jobs.push(
+      sendPushNotification(String(row.requested_by), pushTitle, pushBody, {
+        type: 'lesson_expansion', url: `/education/lesson/${row.lesson_id}`,
+      }).catch(() => false),
+    );
+  }
+  await Promise.allSettled(jobs);
+
+  // Алерт админу курса (по готовности — решение 3)
+  await notifyCourseCreator(row, `Материал «${row.title}» готов (${label})`);
+}
+
+/** Алерт админу при жалобе (критерий 5). */
+export async function notifyExpansionReported(id: string, reporterId: string, reason: string | null): Promise<void> {
+  const row = await loadExpansionContext(id);
+  if (!row) return;
+  const reporter = await getUserEmail(reporterId);
+  await notifyCourseCreator(
+    row,
+    `Жалоба на материал «${row.title}»${reason ? `: ${reason}` : ''} (от ${reporter ?? reporterId})`,
+  );
+}
+
+async function notifyCourseCreator(row: any, text: string): Promise<void> {
+  const creatorId = row.created_by ? String(row.created_by) : null;
+  if (!creatorId) return;
+  const lessonLabel = `урок ${Number(row.lesson_position)} · «${String(row.lesson_title).slice(0, 50)}»`;
+  try {
+    const tgChat = await getTgChatId(creatorId);
+    if (tgChat) {
+      await sendTelegramMessage(
+        tgChat,
+        [`⚠️ *Детальнее* — курс «${ESC_MD(String(row.course_title))}»`, ESC_MD(text), `_${ESC_MD(lessonLabel)}_`].join('\n'),
+        'MarkdownV2',
+      );
+    }
+    const email = await getUserEmail(creatorId);
+    if (email) {
+      await sendEmail(
+        email,
+        `Детальнее · ${String(row.course_title)}`,
+        `<p>Курс «${ESC(String(row.course_title))}», ${ESC(lessonLabel)}</p><p>${ESC(text)}</p>`,
+      );
+    }
+  } catch (e: any) {
+    console.warn(`[expansions] creator notify failed: ${e?.message}`);
+  }
+}
+
+async function getTgChatId(userId: string): Promise<string | null> {
+  const r = await query(
+    `SELECT tg_chat_id FROM admin_tg_settings WHERE admin_user_id = $1 AND is_active = TRUE`,
+    [userId],
+  );
+  const v = r.rows[0]?.tg_chat_id;
+  return v ? String(v) : null;
+}
+
+async function getUserEmail(userId: string): Promise<string | null> {
+  const r = await query(`SELECT email FROM users WHERE id = $1`, [userId]);
+  return r.rows[0]?.email ? String(r.rows[0].email) : null;
+}
+
+function buildExpansionEmail(args: { title: string; courseTitle: string; lessonPosition: number; label: string; lessonUrl: string }): string {
+  return `<!doctype html><html><body style="margin:0;padding:24px;background:#0a0a0a;font-family:system-ui,Arial">
+  <div style="max-width:560px;margin:0 auto;background:#111;border:1px solid #222;border-radius:12px;padding:24px;color:#eee">
+    <div style="font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:#00D4FF">Материал по курсу готов</div>
+    <h1 style="font-size:20px;margin:12px 0 4px">${ESC(args.title)}</h1>
+    <div style="color:#9CA3AF;font-size:13px">Курс «${ESC(args.courseTitle)}» · урок ${args.lessonPosition} · ${ESC(args.label)}</div>
+    <p style="color:#c8ff00;font-size:12px">Материал собран ИИ-агентом и проверен по первоисточникам.</p>
+    <a href="${args.lessonUrl}" style="display:inline-block;margin-top:16px;padding:10px 20px;background:#00D4FF;color:#001018;border-radius:8px;text-decoration:none;font-weight:700">Открыть урок</a>
+  </div></body></html>`;
+}

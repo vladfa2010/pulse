@@ -138,6 +138,10 @@ export async function ensureDefaultSubscriptions(userId: string): Promise<void> 
     { product: 'billing', channel: 'email', enabled: true },
     { product: 'billing', channel: 'push', enabled: true },
     { product: 'engagement', channel: 'push', enabled: false },
+    // ТЗ-259: «Детальнее» — по умолчанию все три канала
+    { product: 'lesson_expansion', channel: 'telegram', enabled: true },
+    { product: 'lesson_expansion', channel: 'email', enabled: true },
+    { product: 'lesson_expansion', channel: 'push', enabled: true },
   ];
 
   for (const d of defaults) {

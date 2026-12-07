@@ -13,7 +13,7 @@
  *  - engagement    — механики удержания: sentiment-напоминания «проголосуй», стрики
  *                    (event-driven, свой воркер; диспетчер решает только «кому»)
  */
-export type Product = 'digest' | 'buckets' | 'weekly_report' | 'fact_check' | 'news_alert' | 'billing' | 'engagement' | 'lesson_review'; // ТЗ-237: дэйли-ревью выделений
+export type Product = 'digest' | 'buckets' | 'weekly_report' | 'fact_check' | 'news_alert' | 'billing' | 'engagement' | 'lesson_review' | 'lesson_expansion'; // ТЗ-237: дэйли-ревью выделений; ТЗ-259: «Детальнее»
 export type Channel = 'telegram' | 'email' | 'push';
 
 // Защита от тяжёлых запросов в дайджесте/weekly report
@@ -64,6 +64,7 @@ export const PRODUCT_LABELS: Record<Product, string> = {
   billing: 'Подписка и оплата',
   engagement: 'Механики и напоминания',
   lesson_review: 'Повторение выделений',
+  lesson_expansion: 'Детальнее',
 };
 
 export const PRODUCT_NOTES: Record<Product, string> = {
@@ -74,6 +75,7 @@ export const PRODUCT_NOTES: Record<Product, string> = {
   news_alert: 'Пуш сразу при выходе новости',
   billing: 'Истечение, продление, чеки',
   engagement: 'Sentiment Index, стрики',
+  lesson_expansion: 'Материал по курсу готов',
   lesson_review: 'Ежедневный повтор ваших выделений и заметок',
 };
 
@@ -86,6 +88,7 @@ export const PRODUCT_CHANNELS: Record<Product, Channel[]> = {
   billing: ['email', 'push'],
   engagement: ['push'],
   lesson_review: ['push', 'email'],
+  lesson_expansion: ['telegram', 'email', 'push'],
 };
 
 export const CHANNEL_LABELS: Record<Channel, string> = {

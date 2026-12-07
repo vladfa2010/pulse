@@ -114,6 +114,8 @@ export const USER_EVENT_TYPES = [
   'weekly_report_viewed',
   'cascades_viewed',
   'page_view_feed',
+  'lesson_expansion_requested',
+  'lesson_expansion_reported',
 ] as const;
 
 export type UserEventType = typeof USER_EVENT_TYPES[number];

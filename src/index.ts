@@ -1700,6 +1700,58 @@ app.post('/migrate-lms-todo', async (req, res) => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
+// POST /migrate-lms-expansions?secret=KEY — «Детальнее» (ТЗ-259, Задача 1)
+// Применяет src/migrations/lms_v16_expansions.sql (PostgreSQL-диалект).
+// Идемпотентна. В SQLite-режиме таблицы создаёт initSQLiteSchema() → пропускаем.
+// ═══════════════════════════════════════════════════════════════════════════
+app.post('/migrate-lms-expansions', async (req, res) => {
+  const secret = req.headers['x-trigger-secret'] || req.query.secret;
+  if (secret !== CRON_SECRET_KEY) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+
+  if (USE_SQLITE) {
+    return res.json({ skipped: true, message: 'SQLite mode: lesson_expansions tables are created by initSQLiteSchema()' });
+  }
+
+  try {
+    const fs = await import('fs');
+    const path = await import('path');
+    const sqlPath = path.join(__dirname, 'migrations', 'lms_v16_expansions.sql');
+    if (!fs.existsSync(sqlPath)) {
+      return res.status(500).json({ error: `lms_v16_expansions.sql not found at ${sqlPath}` });
+    }
+
+    const sql = fs.readFileSync(sqlPath, 'utf-8');
+    // Вырезаем SQL-комментарии ДО split(';') — см. аналогичный блок /migrate-lms
+    const cleaned = sql
+      .split('\n')
+      .map((l: string) => {
+        const i = l.indexOf('--');
+        return i >= 0 ? l.slice(0, i) : l;
+      })
+      .join('\n');
+    const statements = cleaned.split(';').filter((s: string) => s.trim());
+    const results: string[] = [];
+
+    for (const stmt of statements) {
+      try {
+        await query(stmt + ';');
+        results.push(`OK: ${stmt.trim().substring(0, 60)}`);
+      } catch (e: any) {
+        if (!e.message?.includes('already exists')) {
+          results.push(`WARN: ${e.message?.substring(0, 100)}`);
+        }
+      }
+    }
+
+    res.json({ success: true, applied: results.length, details: results });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
 // POST /migrate-lms-lesson-buttons?secret=KEY — CTA-кнопки урока (ТЗ-124, Задача 1)
 // Применяет src/migrations/lms_v5_lesson_buttons.sql (PostgreSQL-диалект).
 // Идемпотентна. В SQLite-режиме колонку добавляет initSQLiteSchema() → пропускаем.
@@ -5361,6 +5413,10 @@ END $$`,
       logRadioPodcastConfig(); // ТЗ-57: boot-лог конфигурации Minimax chat (модель в env)
       startPortfolioSyncWorker(); // Broker portfolio sync (every 15 min MSK)
       startFactCheckCron(); // Fact-check worker (every 10s)
+      // ТЗ-259: «Детальнее» — генерация мини-уроков + фактчек источников (poll 30s)
+      import('./services/education/expansions').then(m =>
+        m.expansionsWorkerLoop(() => shuttingDown).catch((e) =>
+          console.error('[Expansions] worker loop crashed:', e?.message)));
       startFactCheckRequestCron(); // Ad-hoc fact-check worker (TZ_FACTCHECK_PAGE v1.3, every 5s)
       startHeatmapFreezeCron({ isShuttingDown: () => shuttingDown }); // News heatmap freeze — ежедневно 00:05 MSK (TZ-49)
       startClusteringCron({ isShuttingDown: () => shuttingDown }); // ТЗ-92: catch-up кластеризации (*/15) + сюжеты (ежечасно), флаг CLUSTERING_ENABLED

@@ -41,6 +41,13 @@ import {
   getReviewToday,
   markReviewSeen,
 } from '../services/education/highlights'; // ТЗ-237
+// ТЗ-259 «Детальнее»: общий ИИ-слой раскрытия выделенных фрагментов
+import {
+  normalizeFragment, findExpansionByHash, createExpansion, getExpansionById,
+  bumpRequestsCount, requeueFailedExpansion, hasActiveExpansionRequest,
+  listLessonExpansions, mapExpansion, canTrackOpen, trackExpansionOpen,
+  notifyExpansionReported,
+} from '../services/education/expansions';
 import { loadCoursesMatrix, rankCourses, parseVectorText } from '../services/education/newsMaterials'; // ТЗ-230
 import {
   courseTagIds,
@@ -1361,6 +1368,130 @@ router.post('/review/seen', authMiddleware, h(async (req, res) => {
   if (!isUuid(id)) return fail(res, 400, 'highlight_id — uuid');
   const ok = await markReviewSeen(req.user!.userId, id);
   if (!ok) return fail(res, 404, 'Не найдено');
+  res.json({ ok: true });
+}));
+
+// ═══════════════════════════════════════════════════════════════════════════
+// ТЗ-259 «Детальнее»: общий ИИ-слой раскрытия выделенного фрагмента.
+// Материал привязан к уроку + фрагменту, не к юзеру; дедуп по
+// нормализованному тексту в рамках урока (UNIQUE lesson_id+fragment_hash).
+// ═══════════════════════════════════════════════════════════════════════════
+
+function parsePosHint(v: unknown): number | null {
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
+}
+
+// POST /api/education/lessons/:id/expansions — создать запрос на материал
+router.post('/lessons/:id/expansions', authMiddleware, h(async (req, res) => {
+  const lessonId = String(req.params.id);
+  if (!isUuid(lessonId)) return fail(res, 404, 'Урок не найден');
+  const userId = req.user!.userId;
+
+  const lessonR = await query(
+    `SELECT cl.*, c.status AS course_status, c.visibility AS course_visibility
+       FROM course_lessons cl JOIN courses c ON c.id = cl.course_id
+      WHERE cl.id = $1`, [lessonId]);
+  if (lessonR.rows.length === 0 || lessonR.rows[0].deleted_at) return fail(res, 404, 'Урок не найден');
+  const access = await checkLessonAccess(userId, lessonR.rows[0]);
+  if (access.blocked) return res.status(access.blocked.status).json(access.blocked.body);
+
+  const body = req.body || {};
+  const exactText = typeof body.exact_text === 'string' ? body.exact_text.trim() : '';
+  // Решение 4: не более пары предложений, минимум 20 символов
+  if (exactText.length < 20) return fail(res, 422, 'Выделите фрагмент длиннее — минимум 20 символов');
+  if (exactText.length > 300) return fail(res, 422, 'Не более пары предложений — максимум 300 символов');
+
+  const prefix = typeof body.prefix === 'string' ? body.prefix.slice(-64) : null;
+  const suffix = typeof body.suffix === 'string' ? body.suffix.slice(0, 64) : null;
+  const posHint = parsePosHint(body.pos_hint);
+
+  // Тариф: free — 1 запрос/сутки (скользящие 24 ч); failed квоту не тратит
+  const subscription = await getUserSubscription(userId);
+  if (subscription?.plan === 'free' && await hasActiveExpansionRequest(userId)) {
+    return res.status(429).json({ error: 'limit_reached', retry_after_hours: 24 });
+  }
+
+  const fragmentHash = normalizeFragment(exactText);
+  const existing = await findExpansionByHash(lessonId, fragmentHash);
+  if (existing) {
+    // Дедуп (решение 1): повторный запрос той же темы не тратит квоту
+    bumpRequestsCount(String(existing.id));
+    if (existing.status === 'failed') {
+      await requeueFailedExpansion(String(existing.id));
+      existing.status = 'generating';
+      existing.failed_at = null;
+    }
+    return res.json({ expansion: mapExpansion(existing), deduplicated: true });
+  }
+
+  // Гонка двух одновременных POST одного фрагмента: ловим unique-violation и
+  // перечитываем (ревью ТЗ-259, high) — юзеру всегда корректная запись.
+  let created: any = null;
+  try {
+    const newId = await createExpansion({
+      lessonId, fragmentHash, exactText, prefix, suffix, posHint, requestedBy: userId,
+    });
+    const fresh = await getExpansionById(newId);
+    created = fresh;
+  } catch (e: any) {
+    const msg = String(e?.message ?? '');
+    if (!/unique|duplicate|constraint/i.test(msg)) throw e;
+    created = await findExpansionByHash(lessonId, fragmentHash);
+    if (created) bumpRequestsCount(String(created.id));
+  }
+  if (!created) return fail(res, 500, 'Не удалось создать запрос');
+  logUserEvent(userId, 'lesson_expansion_requested', { lesson_id: lessonId }).catch(() => undefined);
+  res.status(201).json({ expansion: mapExpansion(created), deduplicated: false });
+}));
+
+// GET /api/education/lessons/:id/expansions — материалы урока для ученика.
+// Гость — только ready (критерий 8); generating виден всем (решение 9).
+router.get('/lessons/:id/expansions', optionalAuth, h(async (req, res) => {
+  const lessonId = String(req.params.id);
+  if (!isUuid(lessonId)) return fail(res, 404, 'Урок не найден');
+  const lessonR = await query(
+    `SELECT cl.*, c.status AS course_status, c.visibility AS course_visibility
+       FROM course_lessons cl JOIN courses c ON c.id = cl.course_id
+      WHERE cl.id = $1`, [lessonId]);
+  if (lessonR.rows.length === 0 || lessonR.rows[0].deleted_at) return fail(res, 404, 'Урок не найден');
+  const userId = req.user?.userId;
+  const access = await checkLessonAccess(userId, lessonR.rows[0]);
+  if (access.blocked) return res.status(access.blocked.status).json(access.blocked.body);
+  const items = await listLessonExpansions(lessonId, !userId);
+  res.json({ items });
+}));
+
+// POST /api/education/expansions/:id/open — open-трекинг (антиспам: раз/мин на юзера)
+router.post('/expansions/:id/open', authMiddleware, h(async (req, res) => {
+  const id = String(req.params.id);
+  if (!isUuid(id)) return fail(res, 404, 'Не найдено');
+  if (canTrackOpen(req.user!.userId, id)) trackExpansionOpen(id);
+  res.json({ ok: true });
+}));
+
+// POST /api/education/expansions/:id/report — жалоба (один раз на материал на юзера,
+// гардирует UNIQUE (expansion_id, user_id))
+router.post('/expansions/:id/report', authMiddleware, h(async (req, res) => {
+  const id = String(req.params.id);
+  if (!isUuid(id)) return fail(res, 404, 'Не найдено');
+  const userId = req.user!.userId;
+  const row = await getExpansionById(id);
+  if (!row) return fail(res, 404, 'Материал не найден');
+  const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 500) : null;
+  try {
+    await query(
+      `INSERT INTO expansion_reports (expansion_id, user_id, reason) VALUES ($1, $2, $3)`,
+      [id, userId, reason],
+    );
+  } catch (e: any) {
+    const msg = String(e?.message ?? '');
+    if (/unique|duplicate|constraint/i.test(msg)) return fail(res, 409, 'Вы уже жаловались на этот материал');
+    throw e;
+  }
+  logUserEvent(userId, 'lesson_expansion_reported', { expansion_id: id }).catch(() => undefined);
+  notifyExpansionReported(id, userId, reason).catch((e) =>
+    console.warn(`[expansions] report notify failed: ${e?.message}`));
   res.json({ ok: true });
 }));
 

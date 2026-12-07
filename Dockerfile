@@ -47,6 +47,8 @@ RUN cp src/migrations/lms_v13_lesson_highlights.sql dist/migrations/lms_v13_less
 # ТЗ-243: источник duration_min у уроков для POST /migrate-lms-duration-manual
 RUN cp src/migrations/lms_v14_lesson_duration_manual.sql dist/migrations/lms_v14_lesson_duration_manual.sql
 RUN cp src/migrations/lms_v15_todo.sql dist/migrations/lms_v15_todo.sql
+# ТЗ-259: «Детальнее» — общий ИИ-слой раскрытия выделений для POST /migrate-lms-expansions
+RUN cp src/migrations/lms_v16_expansions.sql dist/migrations/lms_v16_expansions.sql
 # Метка коммита для deploy-скрипта: update-backend.sh сверяет её с HEAD и
 # принудительно пересобирает, если образ отстал (инцидент: pull прошёл,
 # сборка умерла — следующий запрос скрипта видел BEHIND=0 и пропускал сборку)

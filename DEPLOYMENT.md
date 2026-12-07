@@ -1056,7 +1056,7 @@ docker exec pulse-backend node -e "require('/app/dist/services/education/seoRebu
 > его Caddyfile-блок руками: md5 → cp с бэкапом → `docker restart pulse-caddy`).
 
 > После выкатки с миграциями (новые таблицы) проверить, что они применены:
-> миграции LMS — вручную `POST /migrate-lms{,-ugc,-matching,-lesson-idempotency,-todo}?secret=CRON_SECRET_KEY`
+> миграции LMS — вручную `POST /migrate-lms{,-ugc,-matching,-lesson-idempotency,-todo,-expansions}?secret=CRON_SECRET_KEY`
 > из контейнера (`docker exec pulse-backend node -e "fetch(...)“`),
 > см. `docs/education.md`; остальные накатываются при boot из schema.sql.
 >

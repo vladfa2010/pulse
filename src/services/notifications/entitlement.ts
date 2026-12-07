@@ -33,7 +33,9 @@ const PRODUCT_ACCESS: Record<Product, 'all' | 'paid'> = {
   fact_check: 'all',
   engagement: 'all',      // механики удержания — всем
   billing: 'all',         // transactional — всегда
-  weekly_report: 'paid',  // как раньше: только subscription_active
+  weekly_report: 'paid',
+  // ТЗ-259: «Детальнее» — всем; дневная квота free проверяется в роуте
+  lesson_expansion: 'all',
   lesson_review: 'all', // ТЗ-237: повторение выделений — всем (механика возврата)
 };
 
