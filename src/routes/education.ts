@@ -1832,6 +1832,117 @@ router.post('/todo/:itemId/mute', authMiddleware, h(async (req, res) => {
   res.json({ ok: true, ...state });
 }));
 
+// ═══════════════════════════════════════════════════════════════════════════
+// ТЗ-251 Задача 10: GET /api/education/todo/open — все открытые дела студента
+// по всем курсам (виджет «Действия из курсов» в профиле). done/muted/snoozed
+// исключаем; idle (урок не пройден) — в конец. Сортировка «самое горячее
+// первым»: просроченные по убыванию просрочки, затем running по ближайшему
+// сроку. Один запрос на список + один на прогресс (без N+1).
+// ═══════════════════════════════════════════════════════════════════════════
+
+interface OpenTodoItem {
+  id: string;
+  text: string;
+  status: 'overdue' | 'running' | 'idle';
+  overdue_days: number | null;
+  days_left: number | null;
+  deadline_days: number;
+  lesson_id: string;
+  lesson_position: number;
+  lesson_title: string;
+  course_slug: string;
+  course_title: string;
+}
+
+router.get('/todo/open', authMiddleware, h(async (req, res) => {
+  const userId = req.user!.userId;
+  const r = await query(
+    `SELECT c.slug AS course_slug, c.title AS course_title,
+            l.id AS lesson_id, l.position AS lesson_position, l.title AS lesson_title,
+            tl.items, lp.completed_at
+       FROM course_enrollments ce
+       JOIN courses c ON c.id = ce.course_id
+       JOIN course_lessons l ON l.course_id = ce.course_id
+       JOIN lesson_todo_lists tl ON tl.lesson_id = l.id
+       LEFT JOIN lesson_progress lp ON lp.lesson_id = l.id AND lp.user_id = ce.user_id
+      WHERE ce.user_id = $1
+      ORDER BY l.position ASC`,
+    [userId],
+  );
+
+  const flat: { row: any; it: any }[] = [];
+  const itemIds: string[] = [];
+  for (const row of r.rows) {
+    const items = (parseDbJson<any[]>(row.items) || [])
+      .slice()
+      .sort((a: any, b: any) => Number(a?.position) - Number(b?.position));
+    for (const it of items) {
+      flat.push({ row, it });
+      itemIds.push(String(it.id));
+    }
+  }
+
+  const progMap = new Map<string, any>();
+  if (itemIds.length > 0) {
+    const ph = itemIds.map((_, i) => `$${i + 2}`).join(',');
+    const progR = await query(
+      `SELECT item_id, done_at, snoozed_until, muted_at FROM user_todo_progress
+        WHERE user_id = $1 AND item_id IN (${ph})`,
+      [userId, ...itemIds],
+    );
+    for (const p of progR.rows) progMap.set(String(p.item_id), p);
+  }
+
+  const nowMs = Date.now();
+  const items: OpenTodoItem[] = [];
+  for (const { row, it } of flat) {
+    const prog = progMap.get(String(it.id));
+    if (prog?.done_at) continue;
+    if (prog?.muted_at) continue;
+    if (prog?.snoozed_until && dbMs(prog.snoozed_until) > nowMs) continue;
+
+    const completedAtMs = dbMs(row.completed_at);
+    const deadlineDays = Number(it.deadline_days);
+    let status: OpenTodoItem['status'];
+    let overdueDays: number | null = null;
+    let daysLeft: number | null = null;
+    if (!completedAtMs) {
+      status = 'idle';
+    } else {
+      const deadlineMs = completedAtMs + deadlineDays * TODO_DAY_MS;
+      if (nowMs > deadlineMs) {
+        status = 'overdue';
+        overdueDays = Math.floor((nowMs - deadlineMs) / TODO_DAY_MS);
+      } else {
+        status = 'running';
+        daysLeft = Math.max(1, Math.ceil((deadlineMs - nowMs) / TODO_DAY_MS));
+      }
+    }
+    items.push({
+      id: String(it.id),
+      text: String(it.text),
+      status,
+      overdue_days: overdueDays,
+      days_left: daysLeft,
+      deadline_days: deadlineDays,
+      lesson_id: row.lesson_id,
+      lesson_position: Number(row.lesson_position),
+      lesson_title: row.lesson_title,
+      course_slug: row.course_slug,
+      course_title: row.course_title,
+    });
+  }
+
+  const rank = (x: OpenTodoItem) => (x.status === 'overdue' ? 0 : x.status === 'running' ? 1 : 2);
+  items.sort((a, b) => {
+    if (rank(a) !== rank(b)) return rank(a) - rank(b);
+    if (a.status === 'overdue') return (b.overdue_days ?? 0) - (a.overdue_days ?? 0);
+    if (a.status === 'running') return (a.days_left ?? 999) - (b.days_left ?? 999);
+    return a.course_slug.localeCompare(b.course_slug) || a.lesson_position - b.lesson_position;
+  });
+  res.json({ items });
+}));
+
 function nowSqlInline(): string {
   return process.env.USE_SQLITE === 'true' ? "datetime('now')" : 'NOW()';
 }
@@ -1922,6 +2033,9 @@ interface LessonTodoItem {
   lesson_position: number;
   lesson_title: string;
   lesson_completed_at: string | null;
+  /** Дней с момента прохождения урока-владельца (суффиксы групп виджета);
+   *  null — урок ещё не пройден. */
+  lesson_passed_days: number | null;
   status: 'done' | 'overdue' | 'running' | 'idle' | 'snoozed' | 'muted';
   days_left: number | null;
   overdue_days: number | null;
@@ -2010,6 +2124,9 @@ async function buildLessonTodoWidget(
       lesson_position: Number(row.lesson_position),
       lesson_title: row.lesson_title,
       lesson_completed_at: row.completed_at ?? null,
+      lesson_passed_days: completedAtMs
+        ? Math.max(0, Math.floor((nowMs - completedAtMs) / TODO_DAY_MS))
+        : null,
       status,
       days_left: daysLeft,
       overdue_days: overdueDays,
@@ -2637,12 +2754,14 @@ router.get('/courses/:slug/graph', optionalAuth, h(async (req, res) => {
 // Один запрос на все курсы студента (без N+1), разворачиваем items в JS.
 // ═══════════════════════════════════════════════════════════════════════════
 
+// Контракт карточки — фронт (CourseTodoNext в educationApi.ts). lesson_slug —
+// id урока-владельца (роут /education/lesson/:id, slug у уроков нет).
 interface TodoNext {
-  item_id: string;
+  id: string;
   text: string;
-  lesson_id: string;
-  lesson_position: number;
-  lesson_title: string;
+  course_slug: string;
+  course_title: string;
+  lesson_slug: string;
   status: 'overdue' | 'running';
   days_left: number | null;
   overdue_days: number | null;
@@ -2653,10 +2772,11 @@ interface TodoNext {
 async function loadTodoNextByCourse(userId: string): Promise<Map<string, TodoNext>> {
   const map = new Map<string, TodoNext>();
   const r = await query(
-    `SELECT ce.course_id,
+    `SELECT ce.course_id, c.slug AS course_slug, c.title AS course_title,
             l.id AS lesson_id, l.position AS lesson_position, l.title AS lesson_title,
             tl.items, lp.completed_at
        FROM course_enrollments ce
+       JOIN courses c ON c.id = ce.course_id
        JOIN course_lessons l ON l.course_id = ce.course_id
        JOIN lesson_todo_lists tl ON tl.lesson_id = l.id
        LEFT JOIN lesson_progress lp ON lp.lesson_id = l.id AND lp.user_id = ce.user_id
@@ -2665,7 +2785,7 @@ async function loadTodoNextByCourse(userId: string): Promise<Map<string, TodoNex
   );
 
   const allItemIds: string[] = [];
-  const rows: { course_id: string; lesson_id: string; lesson_position: number; lesson_title: string; items: any[]; completed_at: string | null }[] = [];
+  const rows: { course_id: string; course_slug: string; course_title: string; lesson_id: string; lesson_position: number; lesson_title: string; items: any[]; completed_at: string | null }[] = [];
   for (const row of r.rows) {
     const items = (parseDbJson<any[]>(row.items) || [])
       .slice()
@@ -2673,6 +2793,8 @@ async function loadTodoNextByCourse(userId: string): Promise<Map<string, TodoNex
     for (const it of items) allItemIds.push(String(it.id));
     rows.push({
       course_id: row.course_id,
+      course_slug: row.course_slug,
+      course_title: row.course_title,
       lesson_id: row.lesson_id,
       lesson_position: Number(row.lesson_position),
       lesson_title: row.lesson_title,
@@ -2712,11 +2834,11 @@ async function loadTodoNextByCourse(userId: string): Promise<Map<string, TodoNex
       const overdueDays = nowMs > deadlineMs ? Math.floor((nowMs - deadlineMs) / TODO_DAY_MS) : null;
       const daysLeft = nowMs <= deadlineMs ? Math.max(1, Math.ceil((deadlineMs - nowMs) / TODO_DAY_MS)) : null;
       const candidate = {
-        item_id: String(it.id),
+        id: String(it.id),
         text: String(it.text),
-        lesson_id: row.lesson_id,
-        lesson_position: row.lesson_position,
-        lesson_title: row.lesson_title,
+        course_slug: row.course_slug,
+        course_title: row.course_title,
+        lesson_slug: row.lesson_id,
         status: (overdueDays !== null ? 'overdue' : 'running') as 'overdue' | 'running',
         days_left: daysLeft,
         overdue_days: overdueDays,

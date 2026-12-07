@@ -1275,7 +1275,9 @@ router.get('/courses/:id/lessons', h(async (req, res) => {
        EXISTS (SELECT 1 FROM lesson_tests lt WHERE lt.lesson_id = cl.id) AS has_test,
        (SELECT lt.is_blocking FROM lesson_tests lt WHERE lt.lesson_id = cl.id) AS test_is_blocking,
        (SELECT COUNT(*) FROM course_materials cm
-         WHERE cm.lesson_id = cl.id AND cm.status = 'approved') AS materials_count
+         WHERE cm.lesson_id = cl.id AND cm.status = 'approved') AS materials_count,
+       (SELECT ${USE_SQLITE ? 'json_array_length(tl.items)' : 'jsonb_array_length(tl.items)'}
+          FROM lesson_todo_lists tl WHERE tl.lesson_id = cl.id) AS todo_count
      FROM course_lessons cl
      WHERE cl.course_id = $1
      ORDER BY cl.position ASC`,
@@ -1298,6 +1300,8 @@ router.get('/courses/:id/lessons', h(async (req, res) => {
     has_test: boolDb(l.has_test),
     test_is_blocking: l.has_test ? boolDb(l.test_is_blocking) : false,
     materials_count: Number(l.materials_count) || 0,
+    // ТЗ-251 Задача 12: бейдж дел урока; null — блока дел нет (бейдж не рисуем)
+    todo_count: l.todo_count == null ? null : Number(l.todo_count),
   })));
 }));
 
