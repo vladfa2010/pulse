@@ -86,10 +86,13 @@ echo ""
 echo "[deploy-backend] === Проверки после деплоя ==="
 
 # Ждём старт backend: миграции и прогревы занимают до 2–3 минут,
-# health-чек крутим до 180 секунд, прежде чем признавать FAIL
+# health-чек крутим до 180 секунд, прежде чем признавать FAIL.
+# URL — публичный: порт 3001 в хост не опубликован (localhost:3001 всегда
+# refused → под set -e незащищённый curl убивал скрипт до проверок), а
+# публичный URL проверяет реальный путь отдачи через caddy.
 HEALTH=""
 for i in $(seq 1 36); do
-  HEALTH=$(curl -sf -m 5 http://localhost:3001/api/health 2>/dev/null)
+  HEALTH=$(curl -sf -m 5 https://pulse.inside-trade.ru/api/health 2>/dev/null || true)
   if echo "$HEALTH" | grep -q '"ok":true'; then break; fi
   [ "$i" = "36" ] && HEALTH='{"ok":false,"error":"timeout 180s"}'
   sleep 5
