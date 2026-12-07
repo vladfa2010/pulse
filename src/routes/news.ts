@@ -592,6 +592,65 @@ router.get('/tags/:tagId', async (req, res) => {
   }
 });
 
+// ТЗ-260 Задача 2: непрочитанная лента по тегу (строго авторизованная —
+// без токена 401). Тот же SELECT и shape, что у публичного /tags/:tagId,
+// плюс anti-join по user_news_reads. Отметка прочитанных здесь не
+// происходит — только при открытии карточки (существующая механика).
+router.get('/tags/:tagId/unread', authMiddleware, async (req: AuthRequest, res) => {
+  try {
+    const { tagId } = req.params;
+    const userId = req.user!.userId;
+    const timeFilter = timeFilterSql();
+    const unreadFilter = USE_SQLITE
+      ? `AND NOT EXISTS (SELECT 1 FROM user_news_reads r WHERE r.user_id = $2 AND r.news_id = id)`
+      : `AND NOT EXISTS (SELECT 1 FROM user_news_reads r WHERE r.user_id = $2 AND r.news_id = n.id)`;
+
+    let result;
+    if (USE_SQLITE) {
+      result = await query(
+        `SELECT id, title_ru, title_original, summary_ru, summary_original, source, url, published_at, sentiment, sentiment_score, sentiment_reasoning, sentiment_source, is_political, article_type, matched_tags,
+                tag_impact, source_count, all_sources, fact_check_status, fact_check_result, slug,
+                NULL AS cluster_id, NULL AS cluster_size, NULL AS cluster_position, NULL AS cluster_last_seen_at, 0 AS cluster_growing, 0 AS cluster_pending
+         FROM news
+         WHERE matched_tags LIKE $1 AND ${timeFilter} ${unreadFilter}
+         ORDER BY published_at DESC
+         LIMIT 50`,
+        [`%"${tagId}"%`, userId]
+      );
+    } else {
+      // PG-ветка: тот же запрос, что у публичного /tags/:tagId (ТЗ-7.5.2,
+      // ТЗ-99 — каскадные поля), + anti-join непрочитанного.
+      result = await query(
+        `WITH ranked AS (
+           SELECT id, ROW_NUMBER() OVER (PARTITION BY cluster_id ORDER BY published_at)::int AS cluster_position
+           FROM news
+           WHERE cluster_id IS NOT NULL
+         )
+         SELECT n.id, n.title_ru, n.title_original, n.summary_ru, n.summary_original, n.source, n.url, n.published_at, n.sentiment, n.sentiment_score, n.sentiment_reasoning, n.sentiment_source, n.is_political, n.article_type, n.matched_tags,
+                n.tag_impact, n.source_count, n.all_sources, n.fact_check_status, n.fact_check_result, n.slug,
+                n.cluster_id,
+                c.size AS cluster_size,
+                c.last_seen_at AS cluster_last_seen_at,
+                c.last_seen_at > now() - interval '2 hours' AS cluster_growing,
+                r.cluster_position,
+                CASE WHEN n.cluster_id IS NULL AND n.embedding IS NULL THEN TRUE ELSE FALSE END AS cluster_pending
+         FROM news n
+         LEFT JOIN clusters c ON c.id = n.cluster_id
+         LEFT JOIN ranked r ON r.id = n.id
+         WHERE n.matched_tags @> ARRAY[$1]::text[]
+         AND ${timeFilter} ${unreadFilter}
+         ORDER BY (n.published_at + INTERVAL '0 seconds') DESC
+         LIMIT 50`,
+        [tagId, userId]
+      );
+    }
+
+    res.json({ articles: result.rows });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to fetch unread tag news' });
+  }
+});
+
 // ═══════════════════════════════════════════════════════════════════════════
 // GET /api/news/search — поиск по словам в title/summary
 // Параметры:

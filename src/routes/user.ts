@@ -149,6 +149,40 @@ router.get('/tags', authMiddleware, async (req: AuthRequest, res) => {
   }
 });
 
+// ТЗ-260 Задача 1: счётчики непрочитанных по тегам юзера (облако на главной).
+// Семантика «непрочитанное» — та же, что в ленте: отсутствие в
+// user_news_reads, окно 90 дней (как timeFilterSql). Один запрос на все
+// теги (N+1 запрещён); пустой портфель → { counts: {} }.
+router.get('/tags/unread-counts', authMiddleware, async (req: AuthRequest, res) => {
+  try {
+    const userId = req.user!.userId;
+    const timeFilter = USE_SQLITE
+      ? "n.published_at > datetime('now', '-90 days')"
+      : "n.published_at > NOW() - INTERVAL '90 days'";
+    const rows = await query(
+      `SELECT p.tag_id, COUNT(DISTINCT ntl.news_id) AS unread_count
+       FROM portfolios p
+       JOIN news_tag_links ntl ON ntl.tag_id = p.tag_id
+       JOIN news n ON n.id = ntl.news_id
+       WHERE p.user_id = $1
+         AND NOT p.is_frozen
+         AND ${timeFilter}
+         AND NOT EXISTS (
+           SELECT 1 FROM user_news_reads r
+           WHERE r.user_id = $1 AND r.news_id = ntl.news_id
+         )
+       GROUP BY p.tag_id`,
+      [userId]
+    );
+    const counts: Record<string, number> = {};
+    for (const r of rows.rows) counts[String(r.tag_id)] = Number(r.unread_count);
+    res.json({ counts });
+  } catch (err) {
+    console.error('[Tags] Unread counts error:', err);
+    res.status(500).json({ error: 'unread_counts_unavailable' });
+  }
+});
+
 // POST /api/user/tags — add a tag (auto-detects type via LLM)
 router.post('/tags', authMiddleware, validate(AddTagSchema), async (req: AuthRequest, res) => {
   try {
