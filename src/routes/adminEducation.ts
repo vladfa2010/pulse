@@ -1283,6 +1283,27 @@ router.get('/courses/:id/lessons', h(async (req, res) => {
      ORDER BY cl.position ASC`,
     [req.params.id],
   );
+  // ТЗ-257 Задача 1: фронт (LessonForm) читает lesson.test — без объекта
+  // импортированный/чужой тест невидим в редакторе (has_test горел, вопросов
+  // нет). Один запрос на список (паттерн materials_count), N+1 запрещён.
+  const lessonIds = rows.rows.map((l: any) => String(l.id));
+  const testsByLesson = new Map<string, { id: string; pass_score: number; is_blocking: boolean; questions: unknown[] }>();
+  if (lessonIds.length > 0) {
+    const ph = lessonIds.map((_, i) => `$${i + 1}`).join(',');
+    const testsR = await query(
+      `SELECT id, lesson_id, pass_score, is_blocking, questions
+         FROM lesson_tests WHERE lesson_id IN (${ph})`,
+      lessonIds,
+    );
+    for (const t of testsR.rows) {
+      testsByLesson.set(String(t.lesson_id), {
+        id: String(t.id),
+        pass_score: Number(t.pass_score),
+        is_blocking: boolDb(t.is_blocking),
+        questions: parseJsonField<any[]>(t.questions, []),
+      });
+    }
+  }
   res.json(rows.rows.map((l: any) => ({
     id: l.id,
     position: l.position,
@@ -1299,6 +1320,7 @@ router.get('/courses/:id/lessons', h(async (req, res) => {
     // ТЗ-141: маркеры содержимого на плашке урока (легкий эндпоинт без questions)
     has_test: boolDb(l.has_test),
     test_is_blocking: l.has_test ? boolDb(l.test_is_blocking) : false,
+    test: testsByLesson.get(String(l.id)) ?? null, // ТЗ-257
     materials_count: Number(l.materials_count) || 0,
     // ТЗ-251 Задача 12: бейдж дел урока; null — блока дел нет (бейдж не рисуем)
     todo_count: l.todo_count == null ? null : Number(l.todo_count),

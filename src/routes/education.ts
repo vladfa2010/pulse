@@ -558,6 +558,21 @@ router.get('/courses/:slug', optionalAuth, h(async (req, res) => {
     };
   }
 
+  // ТЗ-257 Задача 2: наличие блока дел у урока (публичный факт курса —
+  // гость/не-записанный видит чип «дело»). Один запрос на курс, кросс-диалектно.
+  const lessonIds = lessonsR.rows.map((l: any) => String(l.id));
+  const todoCountByLesson = new Map<string, number>();
+  if (lessonIds.length > 0) {
+    const ph = lessonIds.map((_, i) => `$${i + 1}`).join(',');
+    const todoR = await query(
+      `SELECT lesson_id,
+              ${process.env.USE_SQLITE === 'true' ? 'json_array_length(items)' : 'jsonb_array_length(items)'} AS cnt
+         FROM lesson_todo_lists WHERE lesson_id IN (${ph})`,
+      lessonIds,
+    );
+    for (const r of todoR.rows) todoCountByLesson.set(String(r.lesson_id), Number(r.cnt));
+  }
+
   const program = lessonsR.rows.map((l: any) => {
     let lockedByDrip = false;
     let unlockInDays: number | null = null;
@@ -580,6 +595,8 @@ router.get('/courses/:slug', optionalAuth, h(async (req, res) => {
       unlock_after_days: l.unlock_after_days,
       locked_by_drip: lockedByDrip,
       unlock_in_days: unlockInDays,
+      // ТЗ-257 Задача 2: null/0 — блока дел нет (чип не рисуем)
+      todo_count: todoCountByLesson.get(String(l.id)) ?? null,
       // ТЗ-242: флаг пройденности урока (только для записанных; гостям/админам без записи — false).
       completed: userId && enrollment ? completedLessonIds.has(String(l.id)) : false,
     };
