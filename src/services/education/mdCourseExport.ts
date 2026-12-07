@@ -142,8 +142,14 @@ export function sanitizeMdTitle(title: string): string {
   return title.replace(/#/g, '＃');
 }
 
-/** Один урок → MD: H1 + значимый фронтматтер + тело + кнопки + тест. */
-export function lessonToMd(lesson: ExportLesson, test: ExportTest | null): string {
+/** Дела урока (ТЗ-251) — обратно к директиве :::todo парсера. */
+export interface ExportTodoItem {
+  text: string;
+  deadline_days: number;
+}
+
+/** Один урок → MD: H1 + значимый фронтматтер + тело + кнопки + дела + тест. */
+export function lessonToMd(lesson: ExportLesson, test: ExportTest | null, todo: ExportTodoItem[] | null = null): string {
   const fm: string[] = [];
   if (lesson.is_free_preview) fm.push('is_free: true');
   if (lesson.video_embed_url) fm.push(`video_url: "${lesson.video_embed_url}"`);
@@ -159,6 +165,13 @@ export function lessonToMd(lesson: ExportLesson, test: ExportTest | null): strin
   const buttons = buttonsToMd(lesson.buttons);
   if (buttons) parts.push(buttons);
 
+  if (todo && todo.length > 0) {
+    const lines = [':::todo'];
+    for (const t of todo) lines.push(`- ${t.text} | ${t.deadline_days}`);
+    lines.push(':::');
+    parts.push(lines.join('\n'));
+  }
+
   if (test) parts.push(testToMd(test));
 
   return parts.join('\n\n') + '\n';
@@ -172,12 +185,12 @@ export interface ExportCourse {
 /** Весь курс: преамбула-описание (если непустое) + уроки по порядку. */
 export function courseToMd(
   course: ExportCourse,
-  lessons: { lesson: ExportLesson; test: ExportTest | null }[],
+  lessons: { lesson: ExportLesson; test: ExportTest | null; todo?: ExportTodoItem[] | null }[],
 ): string {
   const parts: string[] = [];
   const description = htmlToMd(course.description || '');
   if (description) parts.push(description);
-  for (const { lesson, test } of lessons) parts.push(lessonToMd(lesson, test));
+  for (const { lesson, test, todo } of lessons) parts.push(lessonToMd(lesson, test, todo ?? null));
   return parts.join('\n\n') + '\n';
 }
 

@@ -1494,6 +1494,7 @@ router.post('/courses/:id/import-md', uploadMw(mdImportUpload, 'file'), h(async 
         duration_min: l.duration_min,
         duration_manual: boolDb(l.duration_manual),
         buttons_count: l.buttons.length,
+        todo_count: l.todo ? l.todo.length : null, // ТЗ-251: null = блока нет
         test: l.test
           ? { questions: l.test.questions.length, pass_score: l.test.pass_score, is_blocking: l.test.is_blocking }
           : null,
@@ -1538,6 +1539,7 @@ router.post('/courses/:id/import-md', uploadMw(mdImportUpload, 'file'), h(async 
   let created = 0;
   let skippedExisting = 0;
   let testsCreated = 0;
+  let todoListsCreated = 0;
   try {
     for (let i = 0; i < parsed.lessons.length; i++) {
       const l = parsed.lessons[i];
@@ -1554,7 +1556,7 @@ router.post('/courses/:id/import-md', uploadMw(mdImportUpload, 'file'), h(async 
         buttons: l.buttons,
       }, `md-import:${fileHash}:${i}`, base + i + 1);
       if (inserted.alreadyCreated) {
-        // Повтор файла: урок пропускаем целиком — тест и кнопки уже созданы
+        // Повтор файла: урок пропускаем целиком — тест, кнопки и дела уже созданы
         skippedExisting++;
       } else {
         created++;
@@ -1565,6 +1567,23 @@ router.post('/courses/:id/import-md', uploadMw(mdImportUpload, 'file'), h(async 
             [crypto.randomUUID(), inserted.id, l.test.pass_score, l.test.is_blocking, JSON.stringify(l.test.questions)],
           );
           testsCreated++;
+        }
+        // ТЗ-251: блок дел из :::todo — тот же контракт items, что у admin PUT
+        // /lessons/:id/todo (id генерит сервер, lesson_link_id в md не задаётся)
+        if (l.todo) {
+          const items = l.todo.map((t, idx) => ({
+            id: crypto.randomUUID(),
+            text: t.text,
+            deadline_days: t.deadline_days,
+            position: idx,
+            lesson_link_id: null,
+          }));
+          await query(
+            `INSERT INTO lesson_todo_lists (id, lesson_id, items)
+             VALUES ($1, $2, $3)`,
+            [crypto.randomUUID(), inserted.id, JSON.stringify(items)],
+          );
+          todoListsCreated++;
         }
       }
       results.push({ id: inserted.id, position: inserted.position, title: l.title, already_created: inserted.alreadyCreated });
@@ -1583,7 +1602,7 @@ router.post('/courses/:id/import-md', uploadMw(mdImportUpload, 'file'), h(async 
     descriptionUpdated = true;
   }
 
-  const body = { created, skipped_existing: skippedExisting, tests_created: testsCreated, description_updated: descriptionUpdated, lessons: results, images: imagesReport, warnings: parsed.warnings };
+  const body = { created, skipped_existing: skippedExisting, tests_created: testsCreated, todo_lists_created: todoListsCreated, description_updated: descriptionUpdated, lessons: results, images: imagesReport, warnings: parsed.warnings };
   if (created > 0 || descriptionUpdated) {
     invalidateEducationCache();
     scheduleEducationSeoRebuild(); // ТЗ-164
@@ -1630,6 +1649,12 @@ router.get('/courses/:id/export-md', h(async (req, res) => {
     lessonIds,
   );
   const testByLesson = new Map(testsR.rows.map((t: any) => [String(t.lesson_id), t]));
+  // ТЗ-251: блоки дел для round-trip :::todo
+  const todoR = await query(
+    `SELECT lesson_id, items FROM lesson_todo_lists WHERE lesson_id IN (${ph})`,
+    lessonIds,
+  );
+  const todoByLesson = new Map(todoR.rows.map((t: any) => [String(t.lesson_id), t]));
 
   const lessons = lessonsR.rows.map((l: any) => {
     const t = testByLesson.get(String(l.id));
@@ -1651,11 +1676,20 @@ router.get('/courses/:id/export-md', h(async (req, res) => {
             questions: parseDbJson(t.questions) as { q: string; options: string[]; correct: number }[],
           }
         : null,
+      todo: (() => {
+        const row = todoByLesson.get(String(l.id));
+        if (!row) return null;
+        const items = (parseDbJson(row.items) as { text?: string; deadline_days?: number; position?: number }[]) || [];
+        return items
+          .slice()
+          .sort((a, b) => Number(a?.position) - Number(b?.position))
+          .map((it) => ({ text: String(it.text ?? ''), deadline_days: Number(it.deadline_days) || 1 }));
+      })(),
     };
   });
 
   const md = lessonId
-    ? lessonToMd(lessons[0].lesson, lessons[0].test)
+    ? lessonToMd(lessons[0].lesson, lessons[0].test, lessons[0].todo)
     : courseToMd(
         { title: String(course.title), description: course.description ? String(course.description) : null },
         lessons,

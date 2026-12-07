@@ -44,6 +44,11 @@ export interface MdImageDraft {
   placeholder: string; // /media/content/__mdimg_<lesson>_<n>__ — стоит в text_content
 }
 
+export interface MdTodoItemDraft {
+  text: string;          // ≤120 символов
+  deadline_days: number; // 1..365, от момента прохождения урока студентом
+}
+
 export interface MdLessonDraft {
   title: string;                 // из H1, trim, 1..255
   text_content: string;          // HTML, УЖЕ прогнанный через sanitizeLessonHtml
@@ -54,6 +59,7 @@ export interface MdLessonDraft {
   unlock_after_days: number;
   buttons: LessonButton[];       // 0–3, после validateLessonButtons
   test: MdTestDraft | null;
+  todo: MdTodoItemDraft[] | null; // ТЗ-251: блок дел из :::todo; null = нет блока
   images: MdImageDraft[];        // ТЗ-219: извлечённые base64-картинки (проход 1)
 }
 
@@ -185,16 +191,71 @@ function replaceChartDirectives(body: string, warn: (msg: string) => void): stri
 // `:::test … :::` (блок до строки `:::`). Строки директив удаляются из текста;
 // неизвестные `:::` — warning, строка остаётся. Ошибки копятся в errors —
 // «всё или ничего» решает эндпоинт по итоговому массиву.
+// ТЗ-251: блок дел `:::todo … :::` — до 20 строк `- текст | срок_в_днях`.
+const TODO_MAX_ITEMS = 20;
+const TODO_TEXT_MAX = 120;
+
+function parseTodoBlock(
+  blockLines: string[],
+  label: string,
+  errors: string[],
+): MdTodoItemDraft[] | null {
+  const pushErr = (msg: string) => errors.push(`Урок "${label}": ${msg}`);
+  const items: MdTodoItemDraft[] = [];
+  let bad = false;
+  for (const bl of blockLines) {
+    const t = bl.trim();
+    if (!t) continue; // пустые строки игнорируются
+    const sep = t.lastIndexOf('|');
+    if (!t.startsWith('- ') || sep === -1) {
+      pushErr(`непонятная строка в блоке :::todo: "${t.slice(0, 60)}" (ожидается "- текст | срок в днях")`);
+      bad = true;
+      continue;
+    }
+    const text = t.slice(2, sep).trim();
+    const daysRaw = t.slice(sep + 1).trim();
+    if (!text) {
+      pushErr('в блоке :::todo пустой текст дела');
+      bad = true;
+      continue;
+    }
+    if (text.length > TODO_TEXT_MAX) {
+      pushErr(`текст дела — не длиннее ${TODO_TEXT_MAX} символов`);
+      bad = true;
+    }
+    if (!/^\d+$/.test(daysRaw)) {
+      pushErr(`срок дела "${daysRaw}" — целое число дней 1..365`);
+      bad = true;
+      continue;
+    }
+    const days = parseInt(daysRaw, 10);
+    if (days < 1 || days > 365) {
+      pushErr('срок дела — целое число дней 1..365');
+      bad = true;
+      continue;
+    }
+    items.push({ text, deadline_days: days });
+  }
+  if (items.length === 0 && !bad) pushErr('в блоке :::todo нет дел');
+  if (items.length > TODO_MAX_ITEMS) {
+    pushErr(`в блоке :::todo дел больше ${TODO_MAX_ITEMS}`);
+    bad = true;
+  }
+  return bad ? null : items;
+}
+
 function extractBodyDirectives(
   bodyLines: string[],
   label: string,
   errors: string[],
   warnings: string[],
-): { restLines: string[]; buttons: LessonButton[]; test: MdTestDraft | null } {
+): { restLines: string[]; buttons: LessonButton[]; test: MdTestDraft | null; todo: MdTodoItemDraft[] | null } {
   const restLines: string[] = [];
   const rawButtons: Record<string, string>[] = [];
   let test: MdTestDraft | null = null;
   let testSeen = false;
+  let todo: MdTodoItemDraft[] | null = null;
+  let todoSeen = false;
 
   const pushErr = (msg: string) => errors.push(`Урок "${label}": ${msg}`);
 
@@ -289,6 +350,30 @@ function extractBodyDirectives(
       continue;
     }
 
+    if (trimmed.startsWith(':::todo')) {
+      // Второй блок в уроке — ошибка, но блок всё равно съедаем до закрывающего
+      // ::: (иначе он уйдёт в текст как «неизвестная директива»).
+      if (todoSeen) pushErr('второй блок :::todo в уроке');
+      todoSeen = true;
+
+      const blockLines: string[] = [];
+      let closed = false;
+      let j = i + 1;
+      for (; j < bodyLines.length; j++) {
+        if (bodyLines[j].trim() === ':::') { closed = true; break; }
+        blockLines.push(bodyLines[j]);
+      }
+      if (!closed) pushErr('незакрытый блок :::todo');
+      i = closed ? j + 1 : bodyLines.length;
+
+      if (closed && todo === null) {
+        const errsBefore = errors.length;
+        const items = parseTodoBlock(blockLines, label, errors);
+        if (items && errors.length === errsBefore) todo = items;
+      }
+      continue;
+    }
+
     if (trimmed.startsWith(':::') && !trimmed.startsWith(':::chart')) {
       const name = trimmed.slice(3).split(/\s/)[0];
       warnings.push(`Урок "${label}": неизвестная директива ":::${name}" — оставлена текстом`);
@@ -303,7 +388,7 @@ function extractBodyDirectives(
     if ('error' in validated) pushErr(validated.error);
     else buttons = validated;
   }
-  return { restLines, buttons, test };
+  return { restLines, buttons, test, todo };
 }
 
 // Парсинг frontmatter ТОЛЬКО как плоских строк (schema 'failsafe': никаких
@@ -485,6 +570,7 @@ export function parseCourseMd(source: string): MdParseResult {
       unlock_after_days: fm.unlockDays,
       buttons: directives.buttons,
       test: directives.test,
+      todo: directives.todo,
       images: extracted.images,
     });
   });

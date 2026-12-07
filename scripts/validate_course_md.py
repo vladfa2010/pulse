@@ -157,12 +157,41 @@ def main(path):
                 if not re.match(r'^\d+$', v) or not (1 <= int(v) <= 100):
                     err(f'{where}: pass — целое число 1..100')
 
+        # :::todo блоки (ТЗ-251: дела урока)
+        todos = len(re.findall(r'(?m)^\s*:::todo\b', body))
+        if todos > 1:
+            err(f'{where}: второй блок :::todo')
+        if todos == 1:
+            tm = re.search(r'(?ms)^\s*:::todo\b[^\n]*\n(.*?)^\s*:::\s*$', body)
+            if not tm:
+                err(f'{where}: незакрытый блок :::todo')
+            else:
+                items = [l for l in tm.group(1).split('\n') if l.strip()]
+                if not items:
+                    err(f'{where}: в блоке :::todo нет дел')
+                if len(items) > 20:
+                    err(f'{where}: в блоке :::todo дел больше 20')
+                for it in items:
+                    if not re.match(r'^\s*-\s*.+\|\s*\d+\s*$', it):
+                        err(f'{where}: строка :::todo не вида "- текст | срок в днях": "{it.strip()[:60]}"')
+                        continue
+                    text, days = it.rsplit('|', 1)
+                    text = text.strip().lstrip('-').strip()
+                    d = days.strip()
+                    if not text:
+                        err(f'{where}: в блоке :::todo пустой текст дела')
+                    if len(text) > 120:
+                        err(f'{where}: текст дела — не длиннее 120 символов')
+                    if not re.match(r'^\d+$', d) or not (1 <= int(d) <= 365):
+                        err(f'{where}: срок дела "{d}" — целое число дней 1..365')
+
         # Пустой урок: тело без frontmatter и директив пусто, видео нет
         body_wo = body
         fm2 = re.match(r'^\s*---\n[\s\S]*?\n---\n', body_wo)
         if fm2:
             body_wo = body_wo[fm2.end():]
         body_wo = re.sub(r'(?ms)^\s*:::test\b.*?^\s*:::\s*$', '', body_wo)
+        body_wo = re.sub(r'(?ms)^\s*:::todo\b.*?^\s*:::\s*$', '', body_wo)
         body_wo = re.sub(r'(?m)^\s*:::(button|chart)\b.*$', '', body_wo)
         if not body_wo.strip() and not re.search(r'(?m)^\s*video_url\s*:', body):
             err(f'{where}: пустой (нет ни текста, ни видео)')
