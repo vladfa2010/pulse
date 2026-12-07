@@ -48,6 +48,7 @@ export interface ExpansionPublic {
   suffix: string | null;
   pos_hint: number | null;
   title: string;
+  body_md: string;
   status: 'generating' | 'ready' | 'failed' | 'hidden';
   factcheck_status: 'verified' | 'partial' | 'failed' | null;
   factcheck_refs: { url: string; title: string; verdict: 'supports' | 'refutes' | 'unclear' }[];
@@ -66,6 +67,9 @@ export function mapExpansion(r: any): ExpansionPublic {
     suffix: r.suffix ?? null,
     pos_hint: r.pos_hint != null ? Number(r.pos_hint) : null,
     title: String(r.title ?? ''),
+    // body_md не перечислен в ТЗ среди полей GET, но без него модал материала
+    // невозможен — отдаём (только для готовых; у generating пустой)
+    body_md: r.status === 'ready' || r.status === 'hidden' ? String(r.body_md ?? '') : '',
     status: r.status,
     factcheck_status: r.factcheck_status ?? null,
     factcheck_refs: (parseDbJson<any[]>(r.factcheck_refs) || [])
