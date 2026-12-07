@@ -46,6 +46,8 @@ fi
 
 git checkout "$BRANCH"
 git pull origin "$BRANCH"
+# COMMIT нужен уже на шаге rsync (маркер .built-commit) — вычисляем сразу после pull
+COMMIT=$(git -C "$SRC" rev-parse --short HEAD)
 
 # ─── Сборка в контейнере node:20 ────────────────────────────────────────────
 # .env.production из репо уже содержит VITE_FRONTEND_URL и VITE_TOPICS_ENABLED.
@@ -67,8 +69,6 @@ echo "$COMMIT" > /opt/pulse/frontend/dist/.built-commit
 echo "[deploy-frontend] recreate backend (SEO dist mount)"
 cd /opt/pulse
 docker compose up -d --force-recreate --no-deps backend
-
-COMMIT=$(git -C "$SRC" rev-parse --short HEAD)
 
 # ─── Проверки после деплоя (§4 DEPLOYMENT.md) ───────────────────────────────
 echo ""
