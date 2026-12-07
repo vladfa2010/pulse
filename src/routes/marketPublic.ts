@@ -381,8 +381,17 @@ router.get('/cascades', async (req, res) => {
       []
     );
 
+    const totalR = await query(
+      `SELECT COUNT(*)::int AS total FROM clusters c WHERE c.last_seen_at > NOW() - INTERVAL '${interval}'`,
+      []
+    );
+
     const payload = {
       window: windowKey,
+      // ТЗ-262 Задача 1: реальное число каскадов в окне (без LIMIT) —
+      // stat-карточка показывает его, а не длину обрезанной выдачи.
+      // Лежит в том же кэш-объекте — рассинхрон по свежести исключён.
+      total: Number(totalR.rows[0]?.total ?? 0),
       cascades: result.rows.map((r: any) => ({
         cluster_id: r.id,
         size: r.size,
