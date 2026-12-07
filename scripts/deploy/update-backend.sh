@@ -22,12 +22,20 @@ cd "$REPO"
 echo "[deploy-backend] fetch origin"
 git fetch origin
 BEHIND=$(git log --oneline HEAD..origin/"$BRANCH" | wc -l | tr -d ' ')
-if [ "$BEHIND" = "0" ]; then
-  echo "[deploy-backend] backend уже актуален (0 коммитов позади) — пересборка не нужна"
+HEAD_COMMIT=$(git rev-parse --short HEAD)
+# Сверяем не только git, но и образ: pull мог пройти, а сборка умерть
+# (инцидент 2026-12-07 — скрипт видел BEHIND=0 и оставлял старый контейнер)
+IMAGE_COMMIT=$(docker inspect pulse-backend --format '{{index .Config.Labels "git_commit"}}' 2>/dev/null || echo none)
+if [ "$BEHIND" = "0" ] && [ "$IMAGE_COMMIT" = "$HEAD_COMMIT" ]; then
+  echo "[deploy-backend] backend уже актуален (HEAD = образ $HEAD_COMMIT) — пересборка не нужна"
   exit 0
 fi
-echo "[deploy-backend] $BEHIND новых коммитов:"
-git log --oneline HEAD..origin/"$BRANCH" | head -10
+if [ "$BEHIND" = "0" ]; then
+  echo "[deploy-backend] ⚠️  HEAD ($HEAD_COMMIT) != образ ($IMAGE_COMMIT) — принудительная пересборка"
+else
+  echo "[deploy-backend] $BEHIND новых коммитов:"
+  git log --oneline HEAD..origin/"$BRANCH" | head -10
+fi
 
 # ─── Бэкап БД перед schema changes (§1 DEPLOYMENT.md) ───────────────────────
 # Проверяем, есть ли в новых коммитах изменения схемы/миграций
@@ -64,7 +72,8 @@ fi
 
 # ─── Сборка и перезапуск ────────────────────────────────────────────────────
 cd /opt/pulse
-docker compose up -d --build backend
+docker compose build --build-arg GIT_COMMIT="$HEAD_COMMIT" backend
+docker compose up -d backend
 docker image prune -f >/dev/null
 
 COMMIT=$(git -C "$REPO" rev-parse --short HEAD)
