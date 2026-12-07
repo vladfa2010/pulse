@@ -395,6 +395,75 @@ export async function expansionsWorkerLoop(isShuttingDown?: () => boolean): Prom
   }
 }
 
+// ─── Админ-контур (Задача 6) ─────────────────────────────────────────────────
+
+/** Плейн-текст из HTML text_content — как collectText фронта: снятие тегов,
+ *  декодирование базовых сущностей, схлопывание пробелов. */
+function stripHtmlToPlain(html: string): string {
+  return String(html ?? '')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** Решение 7: удалённый из текста урока фрагмент = hard delete материала
+ *  (с жалобами, FK cascade). Возвращает число удалённых. */
+export async function cascadeDeleteMissingExpansions(lessonId: string, newTextContent: string): Promise<number> {
+  const plain = stripHtmlToPlain(newTextContent);
+  const r = await query(
+    `SELECT id, exact_text FROM lesson_expansions WHERE lesson_id = $1 AND deleted_at IS NULL`,
+    [lessonId],
+  );
+  let removed = 0;
+  for (const row of r.rows) {
+    if (!plain.includes(String(row.exact_text))) {
+      await query(`DELETE FROM lesson_expansions WHERE id = $1`, [row.id]);
+      removed++;
+      console.log(`[expansions] cascade delete ${row.id} (fragment not found in lesson text)`);
+    }
+  }
+  return removed;
+}
+
+/** Маркеры для редактора урока: какие фрагменты имеют материалы. */
+export async function listExpansionAnchors(lessonId: string): Promise<{ expansion_id: string; exact_text: string; status: string; opens_count: number; title: string }[]> {
+  const r = await query(
+    `SELECT id, exact_text, status, opens_count, title
+       FROM lesson_expansions WHERE lesson_id = $1 AND deleted_at IS NULL`,
+    [lessonId],
+  );
+  return r.rows.map((x: any) => ({
+    expansion_id: String(x.id),
+    exact_text: String(x.exact_text),
+    status: String(x.status),
+    opens_count: Number(x.opens_count) || 0,
+    title: String(x.title ?? ''),
+  }));
+}
+
+/** Полный список курса для админ-вкладки (все статусы, кроме удалённых). */
+export async function listCourseExpansions(courseId: string): Promise<any[]> {
+  const r = await query(
+    `SELECT e.id, e.exact_text, e.title, e.status, e.factcheck_status,
+            e.requests_count, e.opens_count, e.created_at, e.edited_at, e.edited_by,
+            cl.id AS lesson_id, cl.position AS lesson_position, cl.title AS lesson_title,
+            u.email AS requested_by_email
+       FROM lesson_expansions e
+       JOIN course_lessons cl ON cl.id = e.lesson_id
+       LEFT JOIN users u ON u.id = e.requested_by
+      WHERE cl.course_id = $1 AND e.deleted_at IS NULL
+      ORDER BY e.created_at DESC
+      LIMIT 200`,
+    [courseId],
+  );
+  return r.rows;
+}
+
 // ─── Уведомления (Задача 4) ──────────────────────────────────────────────────
 
 async function loadExpansionContext(id: string): Promise<any | null> {

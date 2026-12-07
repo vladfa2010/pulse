@@ -28,6 +28,10 @@ import { decodeUploadName } from '../utils/filename';
 import { compressCoverImage, CoverImageError, type CoverDerivatives } from '../utils/coverImage';
 import { AuthRequest } from '../middleware/auth';
 import { adminMiddleware } from '../middleware/admin';
+// ТЗ-259 «Детальнее»: общий ИИ-слой раскрытия выделений — админ-контур
+import {
+  listCourseExpansions, listExpansionAnchors, cascadeDeleteMissingExpansions,
+} from '../services/education/expansions';
 import { checkRateLimit, lmsUploadLimiter } from '../middleware/rateLimit';
 import { logUserEvent } from '../services/activityLog';
 import { getEnrollNotifyChannels, notifyEnrolledUser, ENROLL_NOTIFY_CHANNELS } from '../services/education/enrollNotify'; // ТЗ-186: уведомление записанного пользователя
@@ -1837,6 +1841,17 @@ router.put('/lessons/:lessonId', h(async (req, res) => {
       [...params, lessonId],
     );
   }
+
+  // ТЗ-259 (решение 7): каскад «Детальнее» — если отредактированный текст
+  // урока не содержит фрагмент материала, материал hard delete. Поиск — по
+  // плейн-тексту: text_content хранится HTML, exact_text — из рендера
+  // (по образцу collectText фронта: снимаем теги, декодируем сущности,
+  // схлопываем пробелы) — иначе фрагменты через инлайн-теги ложно не
+  // находились бы (ревью тимлида ТЗ-259, high).
+  if (payload.text_content !== undefined) {
+    await cascadeDeleteMissingExpansions(lessonId, payload.text_content ?? '');
+  }
+
   invalidateEducationCache();
   scheduleEducationSeoRebuild(); // ТЗ-164
   logUserEvent(req.user!.userId, 'education.course_updated', {
@@ -3434,6 +3449,75 @@ router.delete('/moderation/:kind/:id', h(async (req, res) => {
 // (attach), повторный мэтчинг не воскрешает решения (ON CONFLICT DO NOTHING).
 // Все эндпоинты — 404 при выключенном EDUCATION_MATCH_ENABLED (Задача 6).
 // ═══════════════════════════════════════════════════════════════════════════
+
+// ═══════════════════════════════════════════════════════════════════════════
+// ТЗ-259 «Детальнее»: админ-контур курса («Заказанные материалы»)
+// ═══════════════════════════════════════════════════════════════════════════
+
+// GET /courses/:id/expansions — все материалы курса (кроме удалённых)
+router.get('/courses/:id/expansions', h(async (req, res) => {
+  const courseId = req.params.id;
+  const courseR = await query(`SELECT 1 FROM courses WHERE id = $1`, [courseId]);
+  if (courseR.rows.length === 0) return fail(res, 404, 'Курс не найден');
+  const items = await listCourseExpansions(String(courseId));
+  res.json({ items });
+}));
+
+// GET /lessons/:id/expansion-anchors — маркеры для редактора урока
+router.get('/lessons/:id/expansion-anchors', h(async (req, res) => {
+  const lessonId = req.params.id;
+  const lessonR = await query(`SELECT 1 FROM course_lessons WHERE id = $1`, [lessonId]);
+  if (lessonR.rows.length === 0) return fail(res, 404, 'Урок не найден');
+  const anchors = await listExpansionAnchors(String(lessonId));
+  res.json({ anchors });
+}));
+
+// PATCH /expansions/:id — правка title/body_md (edited_by/edited_at) или
+// скрытие/возврат (status hidden/ready)
+router.patch('/expansions/:id', h(async (req, res) => {
+  const id = req.params.id;
+  const row = await query(`SELECT id FROM lesson_expansions WHERE id = $1 AND deleted_at IS NULL`, [id]);
+  if (row.rows.length === 0) return fail(res, 404, 'Материал не найден');
+  const body = req.body || {};
+  const sets: string[] = [];
+  const params: any[] = [];
+  const setField = (clause: string, value: any) => {
+    params.push(value);
+    sets.push(clause.replace('?', `$${params.length}`));
+  };
+  if (body.title !== undefined) setField('title = ?', String(body.title).slice(0, 300));
+  if (body.body_md !== undefined) setField('body_md = ?', String(body.body_md).slice(0, 12000));
+  if (body.status !== undefined) {
+    if (!['hidden', 'ready'].includes(body.status)) return fail(res, 400, 'status — только hidden | ready');
+    setField('status = ?', body.status);
+  }
+  if (sets.length === 0) return fail(res, 400, 'Нечего обновлять');
+  if (body.title !== undefined || body.body_md !== undefined) {
+    params.push(req.user!.userId);
+    sets.push(`edited_by = $${params.length}`);
+    sets.push(`edited_at = ${process.env.USE_SQLITE === 'true' ? "datetime('now')" : 'NOW()'}`);
+  }
+  await query(
+    `UPDATE lesson_expansions SET ${sets.join(', ')} WHERE id = $${params.length + 1}`,
+    [...params, id],
+  );
+  const fresh = await query(`${SELECT_EXPANSION_ADMIN} WHERE e.id = $1`, [id]);
+  res.json({ item: fresh.rows[0] ?? null });
+}));
+
+// DELETE /expansions/:id — hard delete (материал + жалобы, FK cascade)
+router.delete('/expansions/:id', h(async (req, res) => {
+  const id = req.params.id;
+  const r = await query(`DELETE FROM lesson_expansions WHERE id = $1`, [id]);
+  if ((r.rowCount ?? 0) === 0) return fail(res, 404, 'Материал не найден');
+  res.json({ ok: true });
+}));
+
+const SELECT_EXPANSION_ADMIN = `
+  SELECT e.id, e.exact_text, e.title, e.status, e.factcheck_status, e.body_md,
+         e.requests_count, e.opens_count, e.created_at, e.edited_at,
+         cl.id AS lesson_id, cl.position AS lesson_position, cl.title AS lesson_title
+    FROM lesson_expansions e JOIN course_lessons cl ON cl.id = e.lesson_id`;
 
 // GET /courses/:id/suggestions?status=pending — рекомендации курса
 router.get('/courses/:id/suggestions', h(async (req, res) => {
