@@ -152,7 +152,7 @@ export interface LlmSummaryResult {
 /**
  * Единый LLM-вызов для саммари: тот же клиент/модель, что ядро
  * (api.moonshot.ai/v1/chat/completions, KIMI_MODEL || 'kimi-k2.6',
- * temperature 0.6 для kimi-k*, max_tokens 600, timeout 30 с).
+ * temperature 0.6 для kimi-k*, max_tokens 600, timeout 75 с).
  * Бросает ошибку при недоступности ключа/сети — вызывающий решает фолбэк.
  */
 export async function callSummaryLLM(prompt: string): Promise<LlmSummaryResult> {
@@ -167,7 +167,7 @@ export async function callSummaryLLM(prompt: string): Promise<LlmSummaryResult> 
       messages: [{ role: 'user', content: prompt }],
       temperature: 0.6,
       maxTokens: 600,
-      timeoutMs: 30000,
+      timeoutMs: 75000,
     });
     const text = result.content.trim()
       || 'Не удалось сгенерировать саммари. Попробуйте обновить позже.';

@@ -152,7 +152,7 @@ const METHODS: LlmMethodInfo[] = [
   {
     id: 'A16', task: 'SummaryLLM', title: 'Сводки advisor-контура',
     contour: 'content', file: 'services/userSummary.ts',
-    params: { temperature: 0.6, maxTokens: '600', timeoutMs: 30000, retry: 'нет' },
+    params: { temperature: 0.6, maxTokens: '600', timeoutMs: 75000, retry: 'нет' },
     promptKind: 'dynamic',
     getPrompt: () => dynamicPrompt('Промпт приходит аргументом от потребителей (advisor/summaries.ts, advisor/weekly.ts, routes/user.ts). Строители: buildSummaryPrompt(tagNames, articles, hours).'),
   },
