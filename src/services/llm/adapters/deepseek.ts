@@ -57,6 +57,7 @@ export const deepseekAdapter: LlmAdapter = {
       try {
         const completion = await c.chat.completions.create(params, {
           timeout: opts.timeoutMs ?? 60000,
+          maxRetries: opts.maxRetries ?? 2, // ТЗ-265 FA-1: саммари передаёт 0
           signal: opts.signal,
         });
         const choice = completion.choices[0];

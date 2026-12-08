@@ -55,6 +55,7 @@ export const kimiAdapter: LlmAdapter = {
 
     const completion = await c.chat.completions.create(params, {
       timeout: opts.timeoutMs ?? 60000,
+      maxRetries: opts.maxRetries ?? 2, // ТЗ-265 FA-1: parity поведения «0 ретраев» на любом провайдере
       signal: opts.signal,
     });
     const choice = completion.choices[0];

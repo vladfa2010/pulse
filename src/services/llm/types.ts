@@ -21,6 +21,10 @@ export interface LlmChatOptions {
   temperature?: number;
   /** Default 60000 — мигрируемые вызовы передают 10–180 с (реестр 2.1) */
   timeoutMs?: number;
+  /** Default 2 (SDK-дефолт openai). Контур саммари передаёт 0 — retry-политика
+   *  «нет» становится истинной (ТЗ-265 FA-1): истинный таймаут 75 с должен
+   *  приходить как 500 в фронтовый бюджет, а не молча ретраиться SDK ~226 с. */
+  maxRetries?: number;
   /** Default true — parity с текущим поведением kimi-k (thinking: disabled) */
   thinkingDisabled?: boolean;
   /** Напр. FACT_CHECK_MODEL */

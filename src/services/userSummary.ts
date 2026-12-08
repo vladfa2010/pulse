@@ -151,8 +151,8 @@ export interface LlmSummaryResult {
 
 /**
  * Единый LLM-вызов для саммари: тот же клиент/модель, что ядро
- * (api.moonshot.ai/v1/chat/completions, KIMI_MODEL || 'kimi-k2.6',
- * temperature 0.6 для kimi-k*, max_tokens 600, timeout 75 с).
+ * Активный адаптер из _llm_settings (сейчас deepseek; ТЗ-265), temperature 0.6,
+ * max_tokens 600, timeout 75 с, retry: нет (maxRetries 0 — FA-1).
  * Бросает ошибку при недоступности ключа/сети — вызывающий решает фолбэк.
  */
 export async function callSummaryLLM(prompt: string): Promise<LlmSummaryResult> {
@@ -168,6 +168,7 @@ export async function callSummaryLLM(prompt: string): Promise<LlmSummaryResult> 
       temperature: 0.6,
       maxTokens: 600,
       timeoutMs: 75000,
+      maxRetries: 0, // ТЗ-265 FA-1: D2/критерий 5 — истинный таймаут 75 с приходит 500-кой в бюджет фронта
     });
     const text = result.content.trim()
       || 'Не удалось сгенерировать саммари. Попробуйте обновить позже.';
