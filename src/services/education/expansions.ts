@@ -51,6 +51,8 @@ export interface ExpansionPublic {
   body_md: string;
   parent_expansion_id: string | null;
   depth: number;
+  /** Корневой урок (у детей — через родителя; нужен фронту для шеринга). */
+  lesson_id: string | null;
   status: 'generating' | 'ready' | 'failed' | 'hidden';
   factcheck_status: 'verified' | 'partial' | 'failed' | null;
   factcheck_refs: { url: string; title: string; verdict: 'supports' | 'refutes' | 'unclear' }[];
@@ -74,6 +76,7 @@ export function mapExpansion(r: any): ExpansionPublic {
     body_md: r.status === 'ready' || r.status === 'hidden' ? String(r.body_md ?? '') : '',
     parent_expansion_id: r.parent_expansion_id ? String(r.parent_expansion_id) : null,
     depth: Number(r.depth) || 1,
+    lesson_id: r.lesson_id ? String(r.lesson_id) : (r.root_lesson_id ? String(r.root_lesson_id) : null),
     status: r.status,
     factcheck_status: r.factcheck_status ?? null,
     factcheck_refs: (parseDbJson<any[]>(r.factcheck_refs) || [])
@@ -92,6 +95,7 @@ export function mapExpansion(r: any): ExpansionPublic {
 }
 
 const SELECT_ROW = `SELECT id, lesson_id, parent_expansion_id, depth, dedup_key, fragment_hash, exact_text, prefix, suffix, pos_hint,
+       (SELECT root.lesson_id FROM lesson_expansions root WHERE root.id = lesson_expansions.parent_expansion_id) AS root_lesson_id,
        title, body_md, status, factcheck_refs, factcheck_status, requested_by,
        requests_count, opens_count, edited_by, edited_at, created_at, completed_at, failed_at
   FROM lesson_expansions`;
