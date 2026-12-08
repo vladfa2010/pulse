@@ -261,12 +261,19 @@ function parseExpansionJson(raw: string): ParsedExpansion | null {
 }
 
 async function generateExpansion(row: any): Promise<ParsedExpansion> {
+  // ТЗ-264 фикс ревью (Д-3): у детей lesson_id NULL — корневой урок через родителя
+  const lessonR = await query(
+    `SELECT COALESCE(lesson_id, (SELECT root.lesson_id FROM lesson_expansions root
+                                   WHERE root.id = lesson_expansions.parent_expansion_id)) AS lesson_id
+       FROM lesson_expansions WHERE id = $1`,
+    [row.id],
+  );
   const ctxR = await query(
     `SELECT cl.title AS lesson_title, cl.text_content,
             c.title AS course_title, c.description AS course_description
        FROM course_lessons cl JOIN courses c ON c.id = cl.course_id
       WHERE cl.id = $1`,
-    [row.lesson_id],
+    [lessonR.rows[0]?.lesson_id ?? row.lesson_id],
   );
   const ctx = ctxR.rows[0] || {};
   const plainText = String(ctx.text_content ?? '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
@@ -471,13 +478,17 @@ export async function cascadeDeleteMissingChildExpansions(parentId: string, newB
   return removed;
 }
 
-/** ТЗ-264 (решение 5): скрытие/удаление материала → дети hard delete. */
+/** ТЗ-264 (решение 5): скрытие/удаление материала → дети hard delete.
+ *  Лог — per-child, формат как у каскада урока (ревью М-3). */
 export async function deleteChildExpansions(parentId: string): Promise<number> {
   const r = await query(
     `WITH del AS (DELETE FROM lesson_expansions WHERE parent_expansion_id = $1 RETURNING id)
      SELECT id FROM del`,
     [parentId],
   );
+  for (const row of r.rows) {
+    console.log(`[expansions] cascade delete ${row.id} (children of hidden/deleted parent ${parentId})`);
+  }
   return r.rows.length;
 }
 
@@ -544,16 +555,21 @@ export async function listExpansionReports(courseId: string | null): Promise<any
 // ─── Уведомления (Задача 4) ──────────────────────────────────────────────────
 
 async function loadExpansionContext(id: string): Promise<any | null> {
+  // ТЗ-264 фикс ревью (Д-3): дети без lesson_id — контекст через корневой урок,
+  // иначе под-материал генерируется вслепую и уведомления молча не уходят
   const r = await query(
-    `SELECT e.*, cl.title AS lesson_title, cl.position AS lesson_position,
+    `SELECT e.*, cl.id AS root_lesson_id, cl.title AS lesson_title, cl.position AS lesson_position,
             c.title AS course_title, c.slug AS course_slug, c.created_by
        FROM lesson_expansions e
-       JOIN course_lessons cl ON cl.id = e.lesson_id
+       JOIN course_lessons cl ON cl.id = COALESCE(e.lesson_id,
+         (SELECT root.lesson_id FROM lesson_expansions root WHERE root.id = e.parent_expansion_id))
        JOIN courses c ON c.id = cl.course_id
       WHERE e.id = $1`,
     [id],
   );
-  return r.rows[0] ?? null;
+  const row = r.rows[0] ?? null;
+  if (row && !row.lesson_id) row.lesson_id = row.root_lesson_id; // lessonUrl в нотификациях
+  return row;
 }
 
 const ESC = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');

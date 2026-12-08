@@ -1225,6 +1225,8 @@ router.get('/shared-lessons/:token', h(async (req, res) => {
 router.get('/expansions/:id/highlights', authMiddleware, h(async (req, res) => {
   const id = String(req.params.id);
   if (!isUuid(id)) return fail(res, 404, 'Материал не найден');
+  const expR = await query(`SELECT 1 FROM lesson_expansions WHERE id = $1 AND deleted_at IS NULL`, [id]);
+  if (expR.rows.length === 0) return fail(res, 404, 'Материал не найден'); // ревью М-9
   const items = await listExpansionHighlights(req.user!.userId, id);
   res.json({ items });
 }));
@@ -1257,8 +1259,11 @@ router.post('/highlights', authMiddleware, h(async (req, res) => {
   let expansionLessonId: string | null = null;
   if (expansionIdRaw) {
     if (!isUuid(expansionIdRaw)) return fail(res, 400, 'expansion_id — uuid');
+    // ТЗ-264 фикс ревью (Д-1): у детей lesson_id NULL — резолвим корневой урок
     const expR = await query(
-      `SELECT lesson_id FROM lesson_expansions WHERE id = $1 AND deleted_at IS NULL`,
+      `SELECT COALESCE(lesson_id, (SELECT root.lesson_id FROM lesson_expansions root
+                                     WHERE root.id = lesson_expansions.parent_expansion_id)) AS lesson_id
+         FROM lesson_expansions WHERE id = $1 AND deleted_at IS NULL`,
       [expansionIdRaw],
     );
     if (expR.rows.length === 0) return fail(res, 404, 'Материал не найден');
