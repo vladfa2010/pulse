@@ -881,9 +881,13 @@ export async function initSQLiteSchema(): Promise<void> {
     CREATE INDEX IF NOT EXISTS idx_user_todo_progress_user ON user_todo_progress(user_id);
 
     -- ТЗ-259: «Детальнее» — общий ИИ-слой раскрытия выделений (PG — lms_v16_expansions.sql)
+    -- ТЗ-264: lesson_id nullable (дети дерева живут без него)
     CREATE TABLE IF NOT EXISTS lesson_expansions (
       id TEXT PRIMARY KEY,
-      lesson_id TEXT NOT NULL REFERENCES course_lessons(id) ON DELETE CASCADE,
+      lesson_id TEXT REFERENCES course_lessons(id) ON DELETE CASCADE,
+      parent_expansion_id TEXT REFERENCES lesson_expansions(id) ON DELETE CASCADE,
+      depth INTEGER NOT NULL DEFAULT 1,
+      dedup_key TEXT,
       fragment_hash TEXT NOT NULL,
       exact_text TEXT NOT NULL,
       prefix TEXT,
@@ -903,9 +907,10 @@ export async function initSQLiteSchema(): Promise<void> {
       completed_at TEXT,
       failed_at TEXT,
       deleted_at TEXT,
-      UNIQUE (lesson_id, fragment_hash)
+      UNIQUE (dedup_key, fragment_hash)
     );
     CREATE INDEX IF NOT EXISTS idx_expansions_lesson_status ON lesson_expansions(lesson_id, status);
+    CREATE INDEX IF NOT EXISTS idx_expansions_parent ON lesson_expansions(parent_expansion_id);
 
     CREATE TABLE IF NOT EXISTS expansion_reports (
       id TEXT PRIMARY KEY,
@@ -1020,7 +1025,8 @@ export async function initSQLiteSchema(): Promise<void> {
     CREATE TABLE IF NOT EXISTS lesson_highlights (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      lesson_id TEXT NOT NULL REFERENCES course_lessons(id) ON DELETE CASCADE,
+      lesson_id TEXT REFERENCES course_lessons(id) ON DELETE CASCADE,
+      expansion_id TEXT REFERENCES lesson_expansions(id) ON DELETE CASCADE,
       exact_text TEXT NOT NULL,
       prefix TEXT,
       suffix TEXT,
@@ -1032,6 +1038,7 @@ export async function initSQLiteSchema(): Promise<void> {
       created_at TEXT DEFAULT (datetime('now'))
     );
     CREATE INDEX IF NOT EXISTS idx_highlights_user_lesson ON lesson_highlights(user_id, lesson_id);
+    CREATE INDEX IF NOT EXISTS idx_highlights_expansion ON lesson_highlights(expansion_id);
 
     CREATE TABLE IF NOT EXISTS news_course_links (
       news_id TEXT NOT NULL REFERENCES news(id) ON DELETE CASCADE,

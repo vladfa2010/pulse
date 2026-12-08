@@ -1717,35 +1717,40 @@ app.post('/migrate-lms-expansions', async (req, res) => {
   try {
     const fs = await import('fs');
     const path = await import('path');
-    const sqlPath = path.join(__dirname, 'migrations', 'lms_v16_expansions.sql');
-    if (!fs.existsSync(sqlPath)) {
-      return res.status(500).json({ error: `lms_v16_expansions.sql not found at ${sqlPath}` });
-    }
-
-    const sql = fs.readFileSync(sqlPath, 'utf-8');
-    // Вырезаем SQL-комментарии ДО split(';') — см. аналогичный блок /migrate-lms
-    const cleaned = sql
-      .split('\n')
-      .map((l: string) => {
-        const i = l.indexOf('--');
-        return i >= 0 ? l.slice(0, i) : l;
-      })
-      .join('\n');
-    const statements = cleaned.split(';').filter((s: string) => s.trim());
-    const results: string[] = [];
-
-    for (const stmt of statements) {
-      try {
-        await query(stmt + ';');
-        results.push(`OK: ${stmt.trim().substring(0, 60)}`);
-      } catch (e: any) {
-        if (!e.message?.includes('already exists')) {
-          results.push(`WARN: ${e.message?.substring(0, 100)}`);
+    // ТЗ-264: применяем ОБА файла линейки (v16 — базовый контур, v17 — рекурсия)
+    const files = ['lms_v16_expansions.sql', 'lms_v17_expansion_recursion.sql'];
+    const allResults: string[] = [];
+    for (const file of files) {
+      const sqlPath = path.join(__dirname, 'migrations', file);
+      if (!fs.existsSync(sqlPath)) {
+        return res.status(500).json({ error: `${file} not found at ${sqlPath}` });
+      }
+      const sql = fs.readFileSync(sqlPath, 'utf-8');
+      // Вырезаем SQL-комментарии ДО split(';') — см. аналогичный блок /migrate-lms
+      const cleaned = sql
+        .split('\n')
+        .map((l: string) => {
+          const i = l.indexOf('--');
+          return i >= 0 ? l.slice(0, i) : l;
+        })
+        .join('\n');
+      const statements = cleaned.split(';').filter((s: string) => s.trim());
+      allResults.push(`--- ${file} ---`);
+      for (const stmt of statements) {
+        try {
+          await query(stmt + ';');
+          allResults.push(`OK: ${stmt.trim().substring(0, 60)}`);
+        } catch (e: any) {
+          // PG не поддерживает ADD CONSTRAINT IF NOT EXISTS — повторный
+          // прогон падает на 'already exists', глотаем (идемпотентность)
+          if (!e.message?.includes('already exists')) {
+            allResults.push(`WARN: ${e.message?.substring(0, 100)}`);
+          }
         }
       }
     }
 
-    res.json({ success: true, applied: results.length, details: results });
+    res.json({ success: true, applied: allResults.length, details: allResults });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }

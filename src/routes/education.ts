@@ -40,13 +40,14 @@ import {
   resolveShareToken,
   getReviewToday,
   markReviewSeen,
-} from '../services/education/highlights'; // ТЗ-237
+  listExpansionHighlights,
+} from '../services/education/highlights'; // ТЗ-237, ТЗ-264
 // ТЗ-259 «Детальнее»: общий ИИ-слой раскрытия выделенных фрагментов
 import {
   normalizeFragment, findExpansionByHash, createExpansion, getExpansionById,
   bumpRequestsCount, requeueFailedExpansion, hasActiveExpansionRequest,
   listLessonExpansions, mapExpansion, canTrackOpen, trackExpansionOpen,
-  notifyExpansionReported,
+  notifyExpansionReported, deleteChildExpansions,
 } from '../services/education/expansions';
 import { loadCoursesMatrix, rankCourses, parseVectorText } from '../services/education/newsMaterials'; // ТЗ-230
 import {
@@ -1220,6 +1221,14 @@ router.get('/shared-lessons/:token', h(async (req, res) => {
 // ТЗ-237 — выделения и заметки в уроках (CRUD; шеринг/ревью — этапы 2-3)
 // ═══════════════════════════════════════════════════════════════════════════
 
+// GET /api/education/expansions/:id/highlights — выделения внутри материала (ТЗ-264)
+router.get('/expansions/:id/highlights', authMiddleware, h(async (req, res) => {
+  const id = String(req.params.id);
+  if (!isUuid(id)) return fail(res, 404, 'Материал не найден');
+  const items = await listExpansionHighlights(req.user!.userId, id);
+  res.json({ items });
+}));
+
 // GET /api/education/highlights?lesson_id=&course_id=&limit=&offset= — свои заметки
 router.get('/highlights', authMiddleware, h(async (req, res) => {
   const userId = req.user!.userId;
@@ -1241,8 +1250,22 @@ router.post('/highlights', authMiddleware, h(async (req, res) => {
   if (!(await checkRateLimit(req, res, hlLimiter))) return; // 429 отправлен
   const userId = req.user!.userId;
   const body = req.body || {};
-  const lessonId = String(body.lesson_id || '');
-  if (!isUuid(lessonId)) return fail(res, 400, 'lesson_id — uuid');
+  // ТЗ-264: выделение либо урока, либо материала — ровно одно из двух
+  const lessonIdRaw = String(body.lesson_id || '');
+  const expansionIdRaw = String(body.expansion_id || '');
+  if (!!lessonIdRaw === !!expansionIdRaw) return fail(res, 400, 'ровно одно из: lesson_id | expansion_id');
+  let expansionLessonId: string | null = null;
+  if (expansionIdRaw) {
+    if (!isUuid(expansionIdRaw)) return fail(res, 400, 'expansion_id — uuid');
+    const expR = await query(
+      `SELECT lesson_id FROM lesson_expansions WHERE id = $1 AND deleted_at IS NULL`,
+      [expansionIdRaw],
+    );
+    if (expR.rows.length === 0) return fail(res, 404, 'Материал не найден');
+    expansionLessonId = expR.rows[0].lesson_id ? String(expR.rows[0].lesson_id) : null;
+  }
+  const lessonId = lessonIdRaw || expansionLessonId || '';
+  if (!isUuid(lessonId)) return fail(res, 404, 'Урок не найден');
   const exactText = typeof body.exact_text === 'string' ? body.exact_text.trim() : '';
   if (!exactText || exactText.length > 2000) return fail(res, 400, 'exact_text — строка 1..2000');
   const prefix = typeof body.prefix === 'string' ? body.prefix.slice(-64) : null;
@@ -1268,7 +1291,8 @@ router.post('/highlights', authMiddleware, h(async (req, res) => {
   }
 
   const highlight = await createHighlight(userId, {
-    lesson_id: lessonId, exact_text: exactText, prefix, suffix, pos_hint: posHint, note,
+    lesson_id: lessonIdRaw || null,
+    expansion_id: expansionIdRaw || null, exact_text: exactText, prefix, suffix, pos_hint: posHint, note,
   });
   res.status(201).json(highlight);
 }));
@@ -1413,7 +1437,8 @@ router.post('/lessons/:id/expansions', authMiddleware, h(async (req, res) => {
   }
 
   const fragmentHash = normalizeFragment(exactText);
-  const existing = await findExpansionByHash(lessonId, fragmentHash);
+  const rootDedupKey = `L:${lessonId}`;
+  const existing = await findExpansionByHash(rootDedupKey, fragmentHash);
   if (existing) {
     // Дедуп (решение 1): повторный запрос той же темы не тратит квоту
     bumpRequestsCount(String(existing.id));
@@ -1430,18 +1455,92 @@ router.post('/lessons/:id/expansions', authMiddleware, h(async (req, res) => {
   let created: any = null;
   try {
     const newId = await createExpansion({
-      lessonId, fragmentHash, exactText, prefix, suffix, posHint, requestedBy: userId,
+      lessonId, dedupKey: rootDedupKey, fragmentHash, exactText, prefix, suffix, posHint, requestedBy: userId,
     });
     const fresh = await getExpansionById(newId);
     created = fresh;
   } catch (e: any) {
     const msg = String(e?.message ?? '');
     if (!/unique|duplicate|constraint/i.test(msg)) throw e;
-    created = await findExpansionByHash(lessonId, fragmentHash);
+    created = await findExpansionByHash(rootDedupKey, fragmentHash);
     if (created) bumpRequestsCount(String(created.id));
   }
   if (!created) return fail(res, 500, 'Не удалось создать запрос');
   logUserEvent(userId, 'lesson_expansion_requested', { lesson_id: lessonId }).catch(() => undefined);
+  res.status(201).json({ expansion: mapExpansion(created), deduplicated: false });
+}));
+
+// POST /api/education/expansions/:id/expansions — под-материал (ТЗ-264,
+// глубина 2): фрагмент ВНУТРИ готового материала. Дедуп в рамках родителя
+// ('E:'+parent), квота общая с корнями.
+router.post('/expansions/:id/expansions', authMiddleware, h(async (req, res) => {
+  const parentId = String(req.params.id);
+  if (!isUuid(parentId)) return fail(res, 404, 'Материал не найден');
+  const userId = req.user!.userId;
+
+  const parent = await getExpansionById(parentId);
+  if (!parent) return fail(res, 404, 'Материал не найден');
+  if (parent.status !== 'ready') return fail(res, 409, 'Материал ещё не готов');
+  if (Number(parent.depth) >= 2) {
+    return res.status(403).json({ error: 'depth_limit', message: 'Дальше не копаем' });
+  }
+
+  const body = req.body || {};
+  const exactText = typeof body.exact_text === 'string' ? body.exact_text.trim() : '';
+  if (exactText.length < 20) return fail(res, 422, 'Выделите фрагмент длиннее — минимум 20 символов');
+  if (exactText.length > 300) return fail(res, 422, 'Не более пары предложений — максимум 300 символов');
+
+  // Фрагмент должен встречаться в теле родителя (plain-текст)
+  const parentPlain = String(parent.body_md ?? '').replace(/\s+/g, ' ').trim();
+  if (!parentPlain.includes(exactText)) return fail(res, 400, 'fragment_not_found');
+
+  // Доступ: через корневой урок материала
+  const rootR = await query(
+    `SELECT cl.*, c.status AS course_status, c.visibility AS course_visibility
+       FROM course_lessons cl JOIN courses c ON c.id = cl.course_id
+      WHERE cl.id = COALESCE($1::uuid, (SELECT root.lesson_id FROM lesson_expansions root WHERE root.id = $2))`,
+    [parent.lesson_id, parentId],
+  );
+  if (rootR.rows.length === 0) return fail(res, 404, 'Урок не найден');
+  const access = await checkLessonAccess(userId, rootR.rows[0]);
+  if (access.blocked) return res.status(access.blocked.status).json(access.blocked.body);
+
+  const subscription = await getUserSubscription(userId);
+  if (subscription?.plan === 'free' && await hasActiveExpansionRequest(userId)) {
+    return res.status(429).json({ error: 'limit_reached', retry_after_hours: 24 });
+  }
+
+  const prefix = typeof body.prefix === 'string' ? body.prefix.slice(-64) : null;
+  const suffix = typeof body.suffix === 'string' ? body.suffix.slice(0, 64) : null;
+  const posHint = parsePosHint(body.pos_hint);
+  const fragmentHash = normalizeFragment(exactText);
+  const childDedupKey = `E:${parentId}`;
+  const existing = await findExpansionByHash(childDedupKey, fragmentHash);
+  if (existing) {
+    bumpRequestsCount(String(existing.id));
+    if (existing.status === 'failed') {
+      await requeueFailedExpansion(String(existing.id));
+      existing.status = 'generating';
+      existing.failed_at = null;
+    }
+    return res.json({ expansion: mapExpansion(existing), deduplicated: true });
+  }
+
+  let created: any = null;
+  try {
+    const newId = await createExpansion({
+      lessonId: null, parentExpansionId: parentId, depth: Number(parent.depth) + 1,
+      dedupKey: childDedupKey, fragmentHash, exactText, prefix, suffix, posHint, requestedBy: userId,
+    });
+    created = await getExpansionById(newId);
+  } catch (e: any) {
+    const msg = String(e?.message ?? '');
+    if (!/unique|duplicate|constraint/i.test(msg)) throw e;
+    created = await findExpansionByHash(childDedupKey, fragmentHash);
+    if (created) bumpRequestsCount(String(created.id));
+  }
+  if (!created) return fail(res, 500, 'Не удалось создать запрос');
+  logUserEvent(userId, 'lesson_expansion_requested', { parent_expansion_id: parentId }).catch(() => undefined);
   res.status(201).json({ expansion: mapExpansion(created), deduplicated: false });
 }));
 
@@ -1498,6 +1597,11 @@ router.post('/expansions/:id/report', authMiddleware, h(async (req, res) => {
     `UPDATE lesson_expansions SET status = 'hidden' WHERE id = $1 AND deleted_at IS NULL`,
     [id],
   );
+  // ТЗ-264 (решение 5): скрытие материала → дети hard delete
+  const removedChildren = await deleteChildExpansions(id);
+  if (removedChildren > 0) {
+    console.log(`[expansions] report hide ${id}: ${removedChildren} child material(s) cascade-deleted`);
+  }
   logUserEvent(userId, 'lesson_expansion_reported', { expansion_id: id }).catch(() => undefined);
   notifyExpansionReported(id, userId, reason).catch((e) =>
     console.warn(`[expansions] report notify failed: ${e?.message}`));

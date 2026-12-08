@@ -31,7 +31,7 @@ import { adminMiddleware } from '../middleware/admin';
 // ТЗ-259 «Детальнее»: общий ИИ-слой раскрытия выделений — админ-контур
 import {
   listCourseExpansions, listExpansionAnchors, cascadeDeleteMissingExpansions,
-  listExpansionReports,
+  listExpansionReports, cascadeDeleteMissingChildExpansions,
 } from '../services/education/expansions';
 import { checkRateLimit, lmsUploadLimiter } from '../middleware/rateLimit';
 import { logUserEvent } from '../services/activityLog';
@@ -3515,6 +3515,11 @@ router.patch('/expansions/:id', h(async (req, res) => {
     `UPDATE lesson_expansions SET ${sets.join(', ')} WHERE id = $${params.length + 1}`,
     [...params, id],
   );
+  // ТЗ-264 (решение 5): правка тела материала → дети с пропавшим фрагментом
+  // hard delete (plain-текст нового тела)
+  if (body.body_md !== undefined) {
+    await cascadeDeleteMissingChildExpansions(String(id), String(body.body_md ?? ''));
+  }
   const fresh = await query(`${SELECT_EXPANSION_ADMIN} WHERE e.id = $1`, [id]);
   res.json({ item: fresh.rows[0] ?? null });
 }));
@@ -3530,8 +3535,13 @@ router.delete('/expansions/:id', h(async (req, res) => {
 const SELECT_EXPANSION_ADMIN = `
   SELECT e.id, e.exact_text, e.title, e.status, e.factcheck_status, e.body_md,
          e.requests_count, e.opens_count, e.created_at, e.edited_at,
-         cl.id AS lesson_id, cl.position AS lesson_position, cl.title AS lesson_title
-    FROM lesson_expansions e JOIN course_lessons cl ON cl.id = e.lesson_id`;
+         e.parent_expansion_id,
+         cl.id AS lesson_id, cl.position AS lesson_position, cl.title AS lesson_title,
+         p.title AS parent_title, p.exact_text AS parent_exact_text
+    FROM lesson_expansions e
+    JOIN course_lessons cl ON cl.id = COALESCE(e.lesson_id,
+      (SELECT root.lesson_id FROM lesson_expansions root WHERE root.id = e.parent_expansion_id))
+    LEFT JOIN lesson_expansions p ON p.id = e.parent_expansion_id`;
 
 // GET /courses/:id/suggestions?status=pending — рекомендации курса
 router.get('/courses/:id/suggestions', h(async (req, res) => {

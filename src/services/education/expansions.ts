@@ -49,6 +49,8 @@ export interface ExpansionPublic {
   pos_hint: number | null;
   title: string;
   body_md: string;
+  parent_expansion_id: string | null;
+  depth: number;
   status: 'generating' | 'ready' | 'failed' | 'hidden';
   factcheck_status: 'verified' | 'partial' | 'failed' | null;
   factcheck_refs: { url: string; title: string; verdict: 'supports' | 'refutes' | 'unclear' }[];
@@ -70,6 +72,8 @@ export function mapExpansion(r: any): ExpansionPublic {
     // body_md не перечислен в ТЗ среди полей GET, но без него модал материала
     // невозможен — отдаём (только для готовых; у generating пустой)
     body_md: r.status === 'ready' || r.status === 'hidden' ? String(r.body_md ?? '') : '',
+    parent_expansion_id: r.parent_expansion_id ? String(r.parent_expansion_id) : null,
+    depth: Number(r.depth) || 1,
     status: r.status,
     factcheck_status: r.factcheck_status ?? null,
     factcheck_refs: (parseDbJson<any[]>(r.factcheck_refs) || [])
@@ -87,15 +91,15 @@ export function mapExpansion(r: any): ExpansionPublic {
   };
 }
 
-const SELECT_ROW = `SELECT id, lesson_id, fragment_hash, exact_text, prefix, suffix, pos_hint,
+const SELECT_ROW = `SELECT id, lesson_id, parent_expansion_id, depth, dedup_key, fragment_hash, exact_text, prefix, suffix, pos_hint,
        title, body_md, status, factcheck_refs, factcheck_status, requested_by,
        requests_count, opens_count, edited_by, edited_at, created_at, completed_at, failed_at
   FROM lesson_expansions`;
 
-export async function findExpansionByHash(lessonId: string, fragmentHash: string): Promise<any | null> {
+export async function findExpansionByHash(dedupKey: string, fragmentHash: string): Promise<any | null> {
   const r = await query(
-    `${SELECT_ROW} WHERE lesson_id = $1 AND fragment_hash = $2 AND deleted_at IS NULL`,
-    [lessonId, fragmentHash],
+    `${SELECT_ROW} WHERE dedup_key = $1 AND fragment_hash = $2 AND deleted_at IS NULL`,
+    [dedupKey, fragmentHash],
   );
   return r.rows[0] ?? null;
 }
@@ -105,16 +109,25 @@ export async function getExpansionById(id: string): Promise<any | null> {
   return r.rows[0] ?? null;
 }
 
-/** Список для ученика: hidden не отдаём, generating — всем (решение 9),
- *  гостю — только ready (критерий 8). Лимит 20 по opens_count (риск ТЗ). */
+/** Список для ученика: плоско — корни (лимит 20 по opens_count) + ВСЕ дети
+ *  этих корней (в лимит не входят, ТЗ-264). hidden не отдаём, generating —
+ *  всем (решение 9), гостю — только ready (критерий 8). */
 export async function listLessonExpansions(lessonId: string, guest: boolean): Promise<ExpansionPublic[]> {
-  const r = await query(
-    `${SELECT_ROW} WHERE lesson_id = $1 AND deleted_at IS NULL AND status <> 'hidden'
-       ${guest ? `AND status = 'ready'` : `AND status IN ('ready','generating')`}
+  const vis = guest ? `status = 'ready'` : `status IN ('ready','generating')`;
+  const roots = await query(
+    `${SELECT_ROW} WHERE lesson_id = $1 AND deleted_at IS NULL AND status <> 'hidden' AND ${vis}
      ORDER BY opens_count DESC, created_at ASC LIMIT 20`,
     [lessonId],
   );
-  return r.rows.map(mapExpansion);
+  if (roots.rows.length === 0) return [];
+  const ids = roots.rows.map((x: any) => String(x.id));
+  const ph = ids.map((_, i) => `$${i + 1}`).join(',');
+  const children = await query(
+    `${SELECT_ROW} WHERE parent_expansion_id IN (${ph}) AND deleted_at IS NULL AND status <> 'hidden' AND ${vis}
+     ORDER BY created_at ASC`,
+    ids,
+  );
+  return [...roots.rows, ...children.rows].map(mapExpansion);
 }
 
 /** Free-квота: запись generating/ready за последние сутки тратит дневной
@@ -134,7 +147,10 @@ export async function hasActiveExpansionRequest(userId: string): Promise<boolean
 }
 
 export async function createExpansion(args: {
-  lessonId: string;
+  lessonId: string | null;
+  parentExpansionId?: string | null;
+  depth?: number;
+  dedupKey: string;
   fragmentHash: string;
   exactText: string;
   prefix: string | null;
@@ -143,9 +159,10 @@ export async function createExpansion(args: {
   requestedBy: string;
 }): Promise<string> {
   const idR = await query(
-    `INSERT INTO lesson_expansions (lesson_id, fragment_hash, exact_text, prefix, suffix, pos_hint, requested_by)
-     VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
-    [args.lessonId, args.fragmentHash, args.exactText, args.prefix, args.suffix, args.posHint, args.requestedBy],
+    `INSERT INTO lesson_expansions (lesson_id, parent_expansion_id, depth, dedup_key, fragment_hash, exact_text, prefix, suffix, pos_hint, requested_by)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
+    [args.lessonId, args.parentExpansionId ?? null, args.depth ?? 1, args.dedupKey,
+     args.fragmentHash, args.exactText, args.prefix, args.suffix, args.posHint, args.requestedBy],
   );
   return String(idR.rows[0].id);
 }
@@ -434,6 +451,36 @@ export async function cascadeDeleteMissingExpansions(lessonId: string, newTextCo
   return removed;
 }
 
+/** ТЗ-264 (решение 5): правка body_md родителя — дети, чей exact_text не
+ *  встречается в plain-тексте нового тела, hard delete. Лог по образцу
+ *  каскада урока. */
+export async function cascadeDeleteMissingChildExpansions(parentId: string, newBodyMd: string): Promise<number> {
+  const plain = String(newBodyMd ?? '').replace(/\s+/g, ' ').trim();
+  const r = await query(
+    `SELECT id, exact_text FROM lesson_expansions WHERE parent_expansion_id = $1 AND deleted_at IS NULL`,
+    [parentId],
+  );
+  let removed = 0;
+  for (const row of r.rows) {
+    if (!plain.includes(String(row.exact_text))) {
+      await query(`DELETE FROM lesson_expansions WHERE id = $1`, [row.id]);
+      removed++;
+      console.log(`[expansions] cascade delete ${row.id} (fragment not found in parent material text)`);
+    }
+  }
+  return removed;
+}
+
+/** ТЗ-264 (решение 5): скрытие/удаление материала → дети hard delete. */
+export async function deleteChildExpansions(parentId: string): Promise<number> {
+  const r = await query(
+    `WITH del AS (DELETE FROM lesson_expansions WHERE parent_expansion_id = $1 RETURNING id)
+     SELECT id FROM del`,
+    [parentId],
+  );
+  return r.rows.length;
+}
+
 /** Маркеры для редактора урока: какие фрагменты имеют материалы. */
 export async function listExpansionAnchors(lessonId: string): Promise<{ expansion_id: string; exact_text: string; status: string; opens_count: number; title: string }[]> {
   const r = await query(
@@ -455,11 +502,15 @@ export async function listCourseExpansions(courseId: string): Promise<any[]> {
   const r = await query(
     `SELECT e.id, e.exact_text, e.title, e.status, e.factcheck_status,
             e.requests_count, e.opens_count, e.created_at, e.edited_at, e.edited_by,
+            e.parent_expansion_id,
             cl.id AS lesson_id, cl.position AS lesson_position, cl.title AS lesson_title,
-            u.email AS requested_by_email
+            u.email AS requested_by_email,
+            p.title AS parent_title, p.exact_text AS parent_exact_text
        FROM lesson_expansions e
-       JOIN course_lessons cl ON cl.id = e.lesson_id
+       JOIN course_lessons cl ON cl.id = COALESCE(e.lesson_id,
+         (SELECT root.lesson_id FROM lesson_expansions root WHERE root.id = e.parent_expansion_id))
        LEFT JOIN users u ON u.id = e.requested_by
+       LEFT JOIN lesson_expansions p ON p.id = e.parent_expansion_id
       WHERE cl.course_id = $1 AND e.deleted_at IS NULL
       ORDER BY e.created_at DESC
       LIMIT 200`,

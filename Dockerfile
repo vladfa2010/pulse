@@ -49,6 +49,8 @@ RUN cp src/migrations/lms_v14_lesson_duration_manual.sql dist/migrations/lms_v14
 RUN cp src/migrations/lms_v15_todo.sql dist/migrations/lms_v15_todo.sql
 # ТЗ-259: «Детальнее» — общий ИИ-слой раскрытия выделений для POST /migrate-lms-expansions
 RUN cp src/migrations/lms_v16_expansions.sql dist/migrations/lms_v16_expansions.sql
+# ТЗ-264: рекурсия «Детальнее» (под-материалы, выделения в материалах)
+RUN cp src/migrations/lms_v17_expansion_recursion.sql dist/migrations/lms_v17_expansion_recursion.sql
 # Метка коммита для deploy-скрипта: update-backend.sh сверяет её с HEAD и
 # принудительно пересобирает, если образ отстал (инцидент: pull прошёл,
 # сборка умерла — следующий запрос скрипта видел BEHIND=0 и пропускал сборку)
