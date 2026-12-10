@@ -313,6 +313,11 @@ fact_check_status TEXT NOT NULL DEFAULT 'not_checked'
 fact_check_result JSONB DEFAULT NULL
 ```
 
+Инвариант (ТЗ-269): `'checked'` всегда означает наличие результата. При финальном
+провале job воркер ставит `CASE WHEN fact_check_result IS NOT NULL THEN 'checked' ELSE 'not_checked' END`
+(прежний кэш перепроверки сохраняется, первая провалившаяся проверка уходит в `'not_checked'`).
+Boot-миграция `news_failed_checks_not_checked` переводит накопленные строки `'checked'` с `fact_check_result IS NULL` в `'not_checked'`.
+
 ### Таблица `fact_check_jobs`
 
 ```sql
