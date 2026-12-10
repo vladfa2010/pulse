@@ -530,7 +530,7 @@ export async function listExpansionAnchors(lessonId: string): Promise<{ expansio
 /** Полный список курса для админ-вкладки (все статусы, кроме удалённых). */
 export async function listCourseExpansions(courseId: string): Promise<any[]> {
   const r = await query(
-    `SELECT e.id, e.exact_text, e.title, e.status, e.factcheck_status,
+    `SELECT e.id, e.exact_text, e.title, e.status, e.factcheck_status, e.body_md,
             e.requests_count, e.opens_count, e.created_at, e.edited_at, e.edited_by,
             e.parent_expansion_id,
             cl.id AS lesson_id, cl.position AS lesson_position, cl.title AS lesson_title,
