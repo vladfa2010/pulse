@@ -36,6 +36,7 @@ import {
   createRequest,
   getRequestById,
   getCheckedNewsById,
+  getLatestNewsJobError,
   listPublicFeed,
   listMyChecks,
   parseResultJson,
@@ -265,6 +266,21 @@ router.get('/:id', authMiddleware, async (req: AuthRequest, res) => {
           url: news.url || null,
           status: 'checked',
           result: parseResultJson(news.fact_check_result),
+          created_at: news.created_at,
+        });
+      }
+      // ТЗ-269: новость существует, но результата нет (провал первой проверки
+      // или выполняется) — отдаём 200 с диагнозом вместо 404 «ссылка устарела».
+      if (news) {
+        const errorMessage = await getLatestNewsJobError(news.id);
+        return res.json({
+          id: news.id,
+          kind: 'news',
+          title: news.title_ru || news.title_original || 'Без названия',
+          url: news.url || null,
+          status: news.fact_check_status === 'in_progress' ? 'in_progress' : 'failed',
+          result: null,
+          error_message: errorMessage,
           created_at: news.created_at,
         });
       }

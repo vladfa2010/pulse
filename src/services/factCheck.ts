@@ -1085,11 +1085,16 @@ export async function processFactCheckJob(jobId: string): Promise<void> {
       // Финальная попытка — error один раз, stream закрывается на фронте.
       await updateJobFailed(jobId, message, attempts);
       emitter?.emit('error', message);
-      // ТЗ-205: кэшированный результат при перепроверке не затираем — мёртвый
-      // errorResult удалён. Возвращаем статус 'checked' с прежним результатом
-      // (он сохранён, т.к. createFactCheckJob больше не NULL-ит кэш);
-      // если кэша не было — result останется NULL.
-      await query(`UPDATE news SET fact_check_status = 'checked' WHERE id = $1`, [job.news_id]);
+      // ТЗ-205/ТЗ-269: кэшированный результат при перепроверке не затираем
+      // (createFactCheckJob больше не NULL-ит кэш). Если результат есть —
+      // возвращаем 'checked'; если первой проверки результата нет — 'not_checked',
+      // чтобы статус 'checked' всегда означал наличие результата.
+      await query(
+        `UPDATE news
+         SET fact_check_status = CASE WHEN fact_check_result IS NOT NULL THEN 'checked' ELSE 'not_checked' END
+         WHERE id = $1`,
+        [job.news_id]
+      );
     }
   }
 }

@@ -403,6 +403,15 @@ export async function getCheckedNewsById(id: string): Promise<any | null> {
   return result.rows[0] || null;
 }
 
+// ТЗ-269: причина последней проверки новости для диагноза в GET /api/fact-check/:id
+export async function getLatestNewsJobError(newsId: string): Promise<string | null> {
+  const result = await query(
+    `SELECT error_message FROM fact_check_jobs WHERE news_id = $1 ORDER BY created_at DESC LIMIT 1`,
+    [newsId]
+  );
+  return result.rows[0]?.error_message ?? null;
+}
+
 // Оставлено для v2 (публикация проверок). В v1 не вызывается — PATCH /:id/visibility
 // отвечает заглушкой 403 visibility_locked (§7.6).
 export async function setRequestVisibility(_id: string, _isPublic: boolean): Promise<void> {
