@@ -1718,7 +1718,8 @@ app.post('/migrate-lms-expansions', async (req, res) => {
     const fs = await import('fs');
     const path = await import('path');
     // ТЗ-264: применяем ОБА файла линейки (v16 — базовый контур, v17 — рекурсия)
-    const files = ['lms_v16_expansions.sql', 'lms_v17_expansion_recursion.sql'];
+    // ТЗ-269: v18 — per-admin метки просмотра материалов
+    const files = ['lms_v16_expansions.sql', 'lms_v17_expansion_recursion.sql', 'lms_v18_expansion_admin_seen.sql'];
     const allResults: string[] = [];
     for (const file of files) {
       const sqlPath = path.join(__dirname, 'migrations', file);

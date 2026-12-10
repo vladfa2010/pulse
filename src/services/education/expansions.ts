@@ -527,26 +527,64 @@ export async function listExpansionAnchors(lessonId: string): Promise<{ expansio
   }));
 }
 
-/** Полный список курса для админ-вкладки (все статусы, кроме удалённых). */
-export async function listCourseExpansions(courseId: string): Promise<any[]> {
+/** Полный список материалов для админ-витрины (все статусы, кроме удалённых).
+ *  courseId = null — глобальная витрина «Материалы» (ТЗ-269) с колонками курса.
+ *  seen_at — per-admin метка просмотра текущего администратора. */
+export async function listExpansions(courseId: string | null, adminId: string): Promise<any[]> {
+  const params: any[] = []
+  const where: string[] = ['e.deleted_at IS NULL']
+  if (courseId) {
+    params.push(courseId)
+    where.push(`cl.course_id = $${params.length}`)
+  }
+  params.push(adminId)
   const r = await query(
     `SELECT e.id, e.exact_text, e.title, e.status, e.factcheck_status, e.body_md,
             e.requests_count, e.opens_count, e.created_at, e.edited_at, e.edited_by,
             e.parent_expansion_id,
             cl.id AS lesson_id, cl.position AS lesson_position, cl.title AS lesson_title,
+            c.id AS course_id, c.title AS course_title,
             u.email AS requested_by_email,
-            p.title AS parent_title, p.exact_text AS parent_exact_text
+            p.title AS parent_title, p.exact_text AS parent_exact_text,
+            s.seen_at AS seen_at
        FROM lesson_expansions e
        JOIN course_lessons cl ON cl.id = COALESCE(e.lesson_id,
          (SELECT root.lesson_id FROM lesson_expansions root WHERE root.id = e.parent_expansion_id))
+       LEFT JOIN courses c ON c.id = cl.course_id
        LEFT JOIN users u ON u.id = e.requested_by
        LEFT JOIN lesson_expansions p ON p.id = e.parent_expansion_id
-      WHERE cl.course_id = $1 AND e.deleted_at IS NULL
+       LEFT JOIN expansion_admin_seen s ON s.expansion_id = e.id AND s.admin_id = $${params.length}
+      WHERE ${where.join(' AND ')}
       ORDER BY e.created_at DESC
       LIMIT 200`,
-    [courseId],
+    params,
   );
   return r.rows;
+}
+
+/** ТЗ-269: число неудалённых материалов, которые админ ещё не открывал. */
+export async function countUnseenExpansions(adminId: string): Promise<number> {
+  const r = await query(
+    `SELECT count(*) AS count
+       FROM lesson_expansions e
+      WHERE e.deleted_at IS NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM expansion_admin_seen s
+           WHERE s.expansion_id = e.id AND s.admin_id = $1
+        )`,
+    [adminId],
+  );
+  return Number(r.rows[0]?.count || 0);
+}
+
+/** ТЗ-269: идемпотентная отметка «админ открыл материал». */
+export async function markExpansionSeen(expansionId: string, adminId: string): Promise<void> {
+  await query(
+    `INSERT INTO expansion_admin_seen (expansion_id, admin_id)
+     VALUES ($1, $2)
+     ON CONFLICT (expansion_id, admin_id) DO UPDATE SET seen_at = NOW()`,
+    [expansionId, adminId],
+  );
 }
 
 /** ТЗ-263 Задача 3: витрина жалоб (глобальная + по курсу). Жалобы на

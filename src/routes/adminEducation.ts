@@ -30,7 +30,8 @@ import { AuthRequest } from '../middleware/auth';
 import { adminMiddleware } from '../middleware/admin';
 // ТЗ-259 «Детальнее»: общий ИИ-слой раскрытия выделений — админ-контур
 import {
-  listCourseExpansions, listExpansionAnchors, cascadeDeleteMissingExpansions,
+  listExpansions, countUnseenExpansions, markExpansionSeen,
+  listExpansionAnchors, cascadeDeleteMissingExpansions,
   listExpansionReports, cascadeDeleteMissingChildExpansions,
 } from '../services/education/expansions';
 import { checkRateLimit, lmsUploadLimiter } from '../middleware/rateLimit';
@@ -3468,13 +3469,44 @@ router.get('/expansion-reports', h(async (req, res) => {
   res.json({ items });
 }));
 
-// GET /courses/:id/expansions — все материалы курса (кроме удалённых)
+// ТЗ-269: глобальная витрина «Материалы» + per-admin метки просмотра.
+// admin_id берётся только из req.user (свежая проверка прав в adminMiddleware).
+// GET /expansions/unseen-count — лёгкий счётчик для пилюли (объявлен до /expansions)
+router.get('/expansions/unseen-count', h(async (req, res) => {
+  const unseen_count = await countUnseenExpansions(req.user!.userId);
+  res.json({ unseen_count });
+}));
+
+// GET /expansions — глобальный список материалов (без фильтра по курсу) + счётчик
+router.get('/expansions', h(async (req, res) => {
+  const adminId = req.user!.userId;
+  const [items, unseen_count] = await Promise.all([
+    listExpansions(null, adminId),
+    countUnseenExpansions(adminId),
+  ]);
+  res.json({ items, unseen_count });
+}));
+
+// POST /expansions/:id/seen — отметить материал просмотренным текущим админом
+router.post('/expansions/:id/seen', h(async (req, res) => {
+  const id = String(req.params.id);
+  const row = await query(`SELECT 1 FROM lesson_expansions WHERE id = $1 AND deleted_at IS NULL`, [id]);
+  if (row.rows.length === 0) return fail(res, 404, 'Материал не найден');
+  await markExpansionSeen(id, req.user!.userId);
+  res.json({ ok: true });
+}));
+
+// GET /courses/:id/expansions — все материалы курса (кроме удалённых) + seen-метки
 router.get('/courses/:id/expansions', h(async (req, res) => {
-  const courseId = req.params.id;
+  const courseId = String(req.params.id);
   const courseR = await query(`SELECT 1 FROM courses WHERE id = $1`, [courseId]);
   if (courseR.rows.length === 0) return fail(res, 404, 'Курс не найден');
-  const items = await listCourseExpansions(String(courseId));
-  res.json({ items });
+  const adminId = req.user!.userId;
+  const [items, unseen_count] = await Promise.all([
+    listExpansions(courseId, adminId),
+    countUnseenExpansions(adminId),
+  ]);
+  res.json({ items, unseen_count });
 }));
 
 // GET /lessons/:id/expansion-anchors — маркеры для редактора урока
