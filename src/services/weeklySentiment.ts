@@ -42,6 +42,15 @@ export interface SentimentPoint {
 /** Деградация панели: меньше ненейтральных новостей за окно → sentiment: null */
 export const SENTIMENT_MIN_NEWS = 2;
 
+/** Диалект-нейтральный парсинг: SQLite хранит 'YYYY-MM-DD HH:MM:SS' в UTC без
+ *  суффикса — new Date() без 'Z' трактовал бы строку как локальную таймзону машины. */
+function toUtcMs(raw: string | Date): number {
+  if (raw instanceof Date) return raw.getTime();
+  const s = String(raw).trim();
+  const iso = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(s) ? `${s.replace(' ', 'T')}Z` : s;
+  return new Date(iso).getTime();
+}
+
 /**
  * Ступенчатая серия по окну недели. weekEndUtc не передан (архив) — окно ровно
  * 7 дней от weekStartUtc; live передаёт now. События вне окна отбрасываются.
@@ -57,11 +66,12 @@ export function buildSentimentSeries(
 
   const scored: { ms: number; idx: number; delta: number; news_id: string | null; published_at: string }[] = [];
   events.forEach((e, idx) => {
-    const ms = new Date(e.published_at).getTime();
+    const ms = toUtcMs(e.published_at);
     if (Number.isNaN(ms) || ms < t0 || ms >= t1) return;
     const delta = e.sentiment === 'positive' ? 1 : e.sentiment === 'negative' ? -1 : 0;
     if (delta === 0) return;
-    scored.push({ ms, idx, delta, news_id: e.news_id ?? null, published_at: e.published_at });
+    const t = new Date(ms).toISOString();
+    scored.push({ ms, idx, delta, news_id: e.news_id ?? null, published_at: t });
   });
 
   if (scored.length < SENTIMENT_MIN_NEWS) return null;

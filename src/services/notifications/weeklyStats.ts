@@ -15,6 +15,7 @@
  */
 
 import { query } from '../../config/db';
+import { buildSentimentSeries, type WeeklySentimentEvent } from '../weeklySentiment';
 
 const USE_SQLITE = process.env.USE_SQLITE === 'true';
 
@@ -244,9 +245,75 @@ export function elapsedWeekdays(now: Date = new Date()): number {
   return dow === 0 ? 6 : dow;
 }
 
+export interface WeeklyStatsDayTonRow {
+  date: string;       // YYYY-MM-DD (МСК)
+  positive: number;
+  neutral: number;
+  negative: number;
+}
+
+export interface WeeklyMood {
+  points: { t: string; cum: number }[];
+  final: number;
+}
+
 export interface LiveWeeklyStats extends WeeklyStats {
   /** сколько будних дней текущей недели уже прошло (длина perDay) */
   elapsedDays: number;
+  /** ТЗ-198: дневная разбивка тональности за прошедшие дни недели */
+  perDayTon: WeeklyStatsDayTonRow[];
+  /** ТЗ-198: row-level накопительная кривая настроения (новость с несколькими тегами — один раз) */
+  mood: WeeklyMood | null;
+}
+
+/** Сборка perDayTon по прошедшим дням недели (пустые дни/тональности — 0). */
+function buildPerDayTon(
+  rows: any[],
+  weekStart: Date,
+  elapsed: number,
+): WeeklyStatsDayTonRow[] {
+  const byDay = new Map<string, { positive: number; neutral: number; negative: number }>();
+  for (const r of rows) {
+    const cur = byDay.get(r.day) ?? { positive: 0, neutral: 0, negative: 0 };
+    const s = r.sentiment === 'positive' ? 'positive' : r.sentiment === 'negative' ? 'negative' : 'neutral';
+    cur[s] += Number(r.cnt) || 0;
+    byDay.set(r.day, cur);
+  }
+  const out: WeeklyStatsDayTonRow[] = [];
+  for (let i = 0; i < elapsed; i++) {
+    const date = new Date(weekStart.getTime() + i * DAY_MS + MSK_OFFSET_MS).toISOString().slice(0, 10);
+    const v = byDay.get(date) ?? { positive: 0, neutral: 0, negative: 0 };
+    out.push({ date, ...v });
+  }
+  return out;
+}
+
+/** Равномерный прореж серии до maxPoints с сохранением первой и последней точек. */
+export function downsampleMood(mood: WeeklyMood | null, maxPoints: number): WeeklyMood | null {
+  if (!mood || mood.points.length <= maxPoints) return mood;
+  if (maxPoints < 2) return { points: [mood.points[mood.points.length - 1]], final: mood.final };
+  const pts: { t: string; cum: number }[] = [];
+  for (let i = 0; i < maxPoints; i++) {
+    const idx = Math.round((i * (mood.points.length - 1)) / (maxPoints - 1));
+    pts.push(mood.points[idx]);
+  }
+  return { points: pts, final: mood.final };
+}
+
+/** Общая сборка кривой настроения из row-level событий (конец = positive − negative). */
+function buildMood(
+  events: WeeklySentimentEvent[],
+  weekStart: Date,
+  now: Date,
+  maxPoints?: number,
+): WeeklyMood | null {
+  const series = buildSentimentSeries(events, weekStart, now);
+  if (!series || series.length === 0) return null;
+  const mood: WeeklyMood = {
+    points: series.map((p) => ({ t: p.t, cum: p.cum })),
+    final: series[series.length - 1].cum,
+  };
+  return maxPoints ? downsampleMood(mood, maxPoints) : mood;
 }
 
 /**
@@ -266,11 +333,27 @@ export async function computeLiveWeeklyStats(
   const prevEnd = new Date(now.getTime() - 7 * DAY_MS); // те же будни прошлой недели
   const monthStart = new Date(now.getTime() - 30 * DAY_MS);
   const elapsed = elapsedWeekdays(now);
+  const tagIds = tags.map(t => t.tagId);
 
-  const [perTagRows, perDayRows, sentimentRows] = await Promise.all([
-    queryLivePerTag(q, tags.map(t => t.tagId), weekStart, prevStart, prevEnd, monthStart, now),
-    queryLivePerDay(q, tags.map(t => t.tagId), weekStart, now),
-    queryLiveSentiment(q, tags.map(t => t.tagId), weekStart, prevStart, prevEnd, monthStart, now),
+  if (tagIds.length === 0) {
+    const perDayTon = buildPerDayTon([], weekStart, elapsed);
+    return {
+      perTag: [],
+      perDay: perDayTon.map(d => ({ date: d.date, count: 0 })),
+      sentiment: { positive: 0, negative: 0, neutral: 0, prevPositive: 0, prevNegative: 0, prevNeutral: 0 },
+      elapsedDays: elapsed,
+      perDayTon,
+      mood: null,
+      kpis: { totalDeltaWeekPct: null, totalDeltaMonthPct: null, topTagId: null, peakDay: null },
+    };
+  }
+
+  const [perTagRows, perDayRows, sentimentRows, perDayTonRows, moodRows] = await Promise.all([
+    queryLivePerTag(q, tagIds, weekStart, prevStart, prevEnd, monthStart, now),
+    queryLivePerDay(q, tagIds, weekStart, now),
+    queryLiveSentiment(q, tagIds, weekStart, prevStart, prevEnd, monthStart, now),
+    queryLivePerDayTon(q, tagIds, weekStart, now),
+    queryLiveMoodEvents(q, tagIds, weekStart, now),
   ]);
 
   const perTagMap = new Map<string, { current: number; prevWeek: number; monthTotal: number }>();
@@ -335,6 +418,8 @@ export async function computeLiveWeeklyStats(
     perDay,
     sentiment,
     elapsedDays: elapsed,
+    perDayTon: buildPerDayTon(perDayTonRows.rows, weekStart, elapsed),
+    mood: buildMood(moodRows.rows as WeeklySentimentEvent[], weekStart, now),
     kpis: {
       // ТЗ-191: на неполной неделе процентные дельты не считаем (сравнение будни-к-будням — только tempo)
       totalDeltaWeekPct: null,
@@ -549,5 +634,229 @@ async function querySentiment(
        AND GREATEST(fetched_at, published_at) > $4
      GROUP BY sentiment`,
     [tagIds, toIso(currentStart), toIso(prevStart), toIso(monthStart)]
+  );
+}
+
+// ── ТЗ-198: виджет «Неделя сверху» — perDayTon и row-level mood ─────────────
+
+async function queryLivePerDayTon(q: WeeklyQueryFn, tagIds: string[], weekStart: Date, now: Date) {
+  if (USE_SQLITE) {
+    const ph = tagIds.map(() => '?').join(',');
+    return q(
+      `SELECT date(max(n.fetched_at, n.published_at), '+3 hours') AS day,
+              COALESCE(n.sentiment, 'neutral') AS sentiment, COUNT(*) AS cnt
+       FROM news n
+       WHERE EXISTS (SELECT 1 FROM json_each(n.matched_tags) je WHERE je.value IN (${ph}))
+         AND max(n.fetched_at, n.published_at) > ?
+         AND max(n.fetched_at, n.published_at) <= ?
+       GROUP BY day, sentiment`,
+      [...tagIds, toDb(weekStart), toDb(now)]
+    );
+  }
+  return q(
+    `SELECT to_char(date_trunc('day', GREATEST(fetched_at, published_at) AT TIME ZONE 'Europe/Moscow'), 'YYYY-MM-DD') AS day,
+            COALESCE(sentiment, 'neutral') AS sentiment, COUNT(*) AS cnt
+     FROM news
+     WHERE matched_tags && $1::text[]
+       AND GREATEST(fetched_at, published_at) > $2
+       AND GREATEST(fetched_at, published_at) <= $3
+     GROUP BY day, sentiment`,
+    [tagIds, toIso(weekStart), toIso(now)]
+  );
+}
+
+// Row-level выборка БЕЗ unnest: новость с несколькими тегами учитывается один раз.
+// Время приводим к GREATEST(fetched_at, published_at) — тому же полю, что в агрегатах,
+// поэтому конец кривой строго равен positive − negative сводки.
+async function queryLiveMoodEvents(q: WeeklyQueryFn, tagIds: string[], weekStart: Date, now: Date) {
+  if (USE_SQLITE) {
+    const ph = tagIds.map(() => '?').join(',');
+    return q(
+      `SELECT n.id, max(n.fetched_at, n.published_at) AS published_at, COALESCE(n.sentiment, 'neutral') AS sentiment
+       FROM news n
+       WHERE EXISTS (SELECT 1 FROM json_each(n.matched_tags) je WHERE je.value IN (${ph}))
+         AND max(n.fetched_at, n.published_at) > ?
+         AND max(n.fetched_at, n.published_at) <= ?
+       ORDER BY published_at ASC`,
+      [...tagIds, toDb(weekStart), toDb(now)]
+    );
+  }
+  return q(
+    `SELECT id, GREATEST(fetched_at, published_at) AS published_at, COALESCE(sentiment, 'neutral') AS sentiment
+     FROM news
+     WHERE matched_tags && $1::text[]
+       AND GREATEST(fetched_at, published_at) > $2
+       AND GREATEST(fetched_at, published_at) <= $3
+     ORDER BY published_at ASC`,
+    [tagIds, toIso(weekStart), toIso(now)]
+  );
+}
+
+// ── ТЗ-198: гостевая сводка платформы (все новости недели, без персональных данных)
+
+export interface PlatformTopTag {
+  tag_id: string;
+  name: string;
+  type: string;
+  current: number;
+  prev: number;
+}
+
+export interface PlatformWeeklySummary {
+  elapsedDays: number;
+  topTags: PlatformTopTag[];
+  perDay: WeeklyStatsDayRow[];
+  perDayTon: WeeklyStatsDayTonRow[];
+  sentiment: { positive: number; negative: number; neutral: number };
+  mood: WeeklyMood | null;
+}
+
+export const PLATFORM_MOOD_MAX_POINTS = 200;
+const PLATFORM_TOP_TAGS = 5;
+
+export async function computePlatformWeeklySummary(
+  q: WeeklyQueryFn,
+  now: Date = new Date(),
+): Promise<PlatformWeeklySummary> {
+  const weekStart = weekStartMsk(now);
+  const prevStart = new Date(weekStart.getTime() - 7 * DAY_MS);
+  const prevEnd = new Date(now.getTime() - 7 * DAY_MS);
+  const elapsed = elapsedWeekdays(now);
+
+  const [topTagRows, perDayTonRows, sentimentRows, moodRows] = await Promise.all([
+    queryPlatformTopTags(q, weekStart, prevStart, prevEnd, now),
+    queryPlatformPerDayTon(q, weekStart, now),
+    queryPlatformSentiment(q, weekStart, now),
+    queryPlatformMoodEvents(q, weekStart, now),
+  ]);
+
+  const topSlice = topTagRows.rows.slice(0, PLATFORM_TOP_TAGS);
+  const tagIds = topSlice.map((r: any) => String(r.tag_id));
+  let metaById = new Map<string, { tag_name: string; tag_type: string }>();
+  if (tagIds.length > 0) {
+    const meta = USE_SQLITE
+      ? await q(`SELECT tag_id, tag_name, tag_type FROM user_defined_tags WHERE tag_id IN (${tagIds.map(() => '?').join(',')})`, tagIds)
+      : await q(`SELECT tag_id, tag_name, tag_type FROM user_defined_tags WHERE tag_id = ANY($1::text[])`, [tagIds]);
+    metaById = new Map(meta.rows.map((m: any) => [String(m.tag_id), { tag_name: m.tag_name, tag_type: m.tag_type || 'company' }]));
+  }
+  const topTags: PlatformTopTag[] = topSlice.map((r: any) => {
+    const id = String(r.tag_id);
+    const m = metaById.get(id);
+    return {
+      tag_id: id,
+      name: m?.tag_name || id,
+      type: m?.tag_type || 'company',
+      current: Number(r.current) || 0,
+      prev: Number(r.prev) || 0,
+    };
+  });
+
+  const perDayTon = buildPerDayTon(perDayTonRows.rows, weekStart, elapsed);
+  const sentiment = { positive: 0, negative: 0, neutral: 0 };
+  for (const r of sentimentRows.rows) {
+    const s = r.sentiment === 'positive' ? 'positive' : r.sentiment === 'negative' ? 'negative' : 'neutral';
+    sentiment[s] += Number(r.cnt) || 0;
+  }
+
+  return {
+    elapsedDays: elapsed,
+    topTags,
+    perDay: perDayTon.map(d => ({ date: d.date, count: d.positive + d.neutral + d.negative })),
+    perDayTon,
+    sentiment,
+    mood: buildMood(moodRows.rows as WeeklySentimentEvent[], weekStart, now, PLATFORM_MOOD_MAX_POINTS),
+  };
+}
+
+async function queryPlatformTopTags(q: WeeklyQueryFn, weekStart: Date, prevStart: Date, prevEnd: Date, now: Date) {
+  if (USE_SQLITE) {
+    return q(
+      `SELECT je.value AS tag_id,
+              SUM(CASE WHEN max(n.fetched_at, n.published_at) > ? AND max(n.fetched_at, n.published_at) <= ? THEN 1 ELSE 0 END) AS current,
+              SUM(CASE WHEN max(n.fetched_at, n.published_at) > ? AND max(n.fetched_at, n.published_at) <= ? THEN 1 ELSE 0 END) AS prev
+       FROM news n, json_each(n.matched_tags) je
+       WHERE max(n.fetched_at, n.published_at) > ? AND max(n.fetched_at, n.published_at) <= ?
+       GROUP BY je.value
+       ORDER BY current DESC, prev DESC, tag_id ASC`,
+      [toDb(weekStart), toDb(now), toDb(prevStart), toDb(prevEnd), toDb(prevStart), toDb(now)]
+    );
+  }
+  return q(
+    `SELECT u.tag AS tag_id,
+            COUNT(*) FILTER (WHERE GREATEST(n.fetched_at, n.published_at) > $1
+                             AND GREATEST(n.fetched_at, n.published_at) <= $4) AS current,
+            COUNT(*) FILTER (WHERE GREATEST(n.fetched_at, n.published_at) > $2
+                             AND GREATEST(n.fetched_at, n.published_at) <= $3) AS prev
+     FROM news n
+     CROSS JOIN LATERAL unnest(n.matched_tags) AS u(tag)
+     WHERE GREATEST(n.fetched_at, n.published_at) > $2
+       AND GREATEST(n.fetched_at, n.published_at) <= $4
+     GROUP BY u.tag
+     ORDER BY current DESC, prev DESC, tag_id ASC`,
+    [toIso(weekStart), toIso(prevStart), toIso(prevEnd), toIso(now)]
+  );
+}
+
+async function queryPlatformPerDayTon(q: WeeklyQueryFn, weekStart: Date, now: Date) {
+  if (USE_SQLITE) {
+    return q(
+      `SELECT date(max(fetched_at, published_at), '+3 hours') AS day,
+              COALESCE(sentiment, 'neutral') AS sentiment, COUNT(*) AS cnt
+       FROM news
+       WHERE max(fetched_at, published_at) > ? AND max(fetched_at, published_at) <= ?
+       GROUP BY day, sentiment`,
+      [toDb(weekStart), toDb(now)]
+    );
+  }
+  return q(
+    `SELECT to_char(date_trunc('day', GREATEST(fetched_at, published_at) AT TIME ZONE 'Europe/Moscow'), 'YYYY-MM-DD') AS day,
+            COALESCE(sentiment, 'neutral') AS sentiment, COUNT(*) AS cnt
+     FROM news
+     WHERE GREATEST(fetched_at, published_at) > $1
+       AND GREATEST(fetched_at, published_at) <= $2
+     GROUP BY day, sentiment`,
+    [toIso(weekStart), toIso(now)]
+  );
+}
+
+async function queryPlatformSentiment(q: WeeklyQueryFn, weekStart: Date, now: Date) {
+  if (USE_SQLITE) {
+    return q(
+      `SELECT COALESCE(sentiment, 'neutral') AS sentiment, COUNT(*) AS cnt
+       FROM news
+       WHERE max(fetched_at, published_at) > ? AND max(fetched_at, published_at) <= ?
+       GROUP BY sentiment`,
+      [toDb(weekStart), toDb(now)]
+    );
+  }
+  return q(
+    `SELECT COALESCE(sentiment, 'neutral') AS sentiment, COUNT(*) AS cnt
+     FROM news
+     WHERE GREATEST(fetched_at, published_at) > $1
+       AND GREATEST(fetched_at, published_at) <= $2
+     GROUP BY sentiment`,
+    [toIso(weekStart), toIso(now)]
+  );
+}
+
+async function queryPlatformMoodEvents(q: WeeklyQueryFn, weekStart: Date, now: Date) {
+  if (USE_SQLITE) {
+    return q(
+      `SELECT id, max(fetched_at, published_at) AS published_at, COALESCE(sentiment, 'neutral') AS sentiment
+       FROM news
+       WHERE max(fetched_at, published_at) > ? AND max(fetched_at, published_at) <= ?
+         AND COALESCE(sentiment, 'neutral') <> 'neutral'
+       ORDER BY published_at ASC`,
+      [toDb(weekStart), toDb(now)]
+    );
+  }
+  return q(
+    `SELECT id, GREATEST(fetched_at, published_at) AS published_at, COALESCE(sentiment, 'neutral') AS sentiment
+     FROM news
+     WHERE GREATEST(fetched_at, published_at) > $1
+       AND GREATEST(fetched_at, published_at) <= $2
+       AND COALESCE(sentiment, 'neutral') <> 'neutral'
+     ORDER BY published_at ASC`,
+    [toIso(weekStart), toIso(now)]
   );
 }

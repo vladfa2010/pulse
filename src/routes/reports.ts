@@ -17,6 +17,10 @@
  * Графики: tag_id только ВЫБИРАЕТ тег внутри payload, символ инструмента
  * строго из данных тега (SSRF-гард — пользовательский ввод в маркет-запрос
  * не попадает). Деградация: 200 {chart: null} / {chart: null, reason}.
+ *
+ * Исключение по авторизации (ТЗ-198): GET /weekly/platform-summary — ПУБЛИЧНЫЙ
+ * агрегат платформы для виджета главной (без checkSessionAccess по решению ТЗ-198,
+ * только обезличенные счётчики, кэш 15 мин). Объявлен строго ДО /weekly/:id.
  */
 
 import { Router } from 'express';
@@ -39,12 +43,14 @@ import { getEntitlement } from '../services/notifications/entitlement';
 import { buildWeeklyReportContent } from '../services/notifications/weeklyReportContent';
 import {
   computeLiveWeeklyStats,
+  computePlatformWeeklySummary,
   statsCurrentTotal,
   statsPrevTotal,
   weekStartMsk,
   weekStartMskDate,
   elapsedWeekdays,
 } from '../services/notifications/weeklyStats';
+import { getCachedGlobalSummary } from '../services/globalSummary';
 import {
   getWeeklyReportSnapshot,
   getCurrentWeekSnapshot,
@@ -66,11 +72,22 @@ router.use(optionalAuth);
 const LIVE_CACHE_TTL_MS = 5 * 60 * 1000;        // live-контент/chart: 5 мин
 const ARCHIVE_CHART_CACHE_TTL_MS = 24 * 3600 * 1000; // архив: неделя закрыта
 const AHEAD_CACHE_TTL_MS = 60 * 60 * 1000;      // «впереди»: 1 ч
+const PLATFORM_SUMMARY_CACHE_TTL_MS = 15 * 60 * 1000; // ТЗ-198: гостевая сводка — 15 мин
 
 const liveCache = new Map<string, { at: number; payload: any }>();
 const archiveChartCache = new Map<string, { at: number; payload: any }>();
 const liveChartCache = new Map<string, { at: number; payload: any }>();
 const aheadCache = new Map<string, { at: number; payload: any }>();
+const platformSummaryCache = new Map<string, { at: number; payload: any }>();
+
+/** Только для standalone-тестов: сброс in-memory кэшей роутера. */
+export function _resetReportsCachesForTests(): void {
+  liveCache.clear();
+  archiveChartCache.clear();
+  liveChartCache.clear();
+  aheadCache.clear();
+  platformSummaryCache.clear();
+}
 
 function cacheGet(store: Map<string, { at: number; payload: any }>, key: string, ttl: number): any | null {
   const hit = store.get(key);
@@ -380,6 +397,9 @@ router.get('/weekly/current', async (req: AuthRequest, res) => {
     pace,
     content,
     ai: { overall: null, perTag: [], meta: null },
+    // ТЗ-198: поля для виджета «Неделя сверху» (те же, что в content.stats)
+    perDayTon: liveStats?.perDayTon ?? [],
+    mood: liveStats?.mood ?? null,
   };
   cacheSet(liveCache, cacheKey, payload);
   res.setHeader('X-Cache', 'miss');
@@ -454,6 +474,26 @@ router.get('/weekly/current/ahead', async (req: AuthRequest, res) => {
   }
   const nextMonday = addDaysCal(weekStartMskDate(), 7);
   return respondAhead(res, access.userId, nextMonday);
+});
+
+// GET /api/reports/weekly/platform-summary — ПУБЛИЧНЫЙ гостевой агрегат для
+// виджета «Неделя сверху» на главной (ТЗ-198): БЕЗ checkSessionAccess по решению
+// ТЗ-198 (только платформенные счётчики, без персональных данных, LLM не вызывается).
+// ВАЖНО: объявлен ДО /weekly/:id — иначе Express перехватит «platform-summary» как :id → 401/404.
+router.get('/weekly/platform-summary', async (_req: AuthRequest, res) => {
+  const cached = cacheGet(platformSummaryCache, 'platform', PLATFORM_SUMMARY_CACHE_TTL_MS);
+  if (cached) {
+    res.setHeader('X-Cache', 'hit');
+    return res.json(cached);
+  }
+  const summary = await computePlatformWeeklySummary(query, new Date());
+  // AI-строка гостя — только из существующего in-memory кэша «Пульс рынка»
+  // (getCachedGlobalSummary никогда не триггерит генерацию LLM).
+  const marketPulse = getCachedGlobalSummary()?.summary ?? null;
+  const payload = { ...summary, marketPulse };
+  cacheSet(platformSummaryCache, 'platform', payload);
+  res.setHeader('X-Cache', 'miss');
+  return res.json(payload);
 });
 
 // GET /api/reports/weekly/:id — полный payload архивного снапшота
