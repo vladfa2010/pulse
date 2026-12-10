@@ -446,6 +446,9 @@ docker restart pulse-backend
 │                        # (каноническое обновление фронта, источник правды — git)
 ├── logs/                # логи бэкенда (volume)
 ├── backup-nightly.sh    # ночной дамп (cron 02:30) — см. «Бэкапы» ниже
+├── backups/             # nightly-*/files-* (ротация 3 daily + 2 weekly)
+├── backup-pre-deploy-*.sql.gz  # авто-дамп перед миграциями из update-backend.sh
+│                        # (ротация: хранятся только 2 последних — с 2026-12-10)
 └── dump.sql.gz          # дамп БД от миграции с Render (2026-09-02, 56 МБ)
 ```
 
@@ -557,7 +560,8 @@ docker restart pulse-backend
   инициализации пустого кластера). Без явного PGDATA контейнер падает с
   «initdb: directory exists but is not empty» или молча поднимает пустую БД.
   Миграция `src/migrations/news_embeddings_v1.sql` применена (vector, embedding,
-  clusters, cluster_items). Бэкап до: `/opt/pulse/pulse/backup_pre_tz91.sql` (228 МБ).
+  clusters, cluster_items). Бэкап до: `/opt/pulse/pulse/backup_pre_tz91.sql` (228 МБ;
+  удалён при чистке диска 2026-12-10 — период покрыт nightly-цепочкой).
 - **Сервис `embeddings`** (TEI + Qwen3-Embedding-0.6B, dim 1024): образ закреплён
   по digest (`cpu-1.9@sha256:ad950d30…`), порт наружу не опубликован, бекенд ходит
   по `http://embeddings:80`. Апгрейд VDS до 24 ядер / 10 ГБ RAM (2026-09-10):
@@ -946,6 +950,7 @@ docker exec pulse-backend node -e "require('/app/dist/services/education/seoRebu
 >   инцидент 2026-12-07: pull прошёл, сборка умерла, «0 коммитов позади»
 >   оставлял прод на старом контейнере)
 > - Pre-build (backend): авто-бэкап БД при изменениях schema.sql/migrations
+>   (`/opt/pulse/backup-pre-deploy-*.sql.gz`, ротация — 2 последних, с 2026-12-10)
 > - Post-deploy: `/api/health`, SEO dist mount, DB signature, `/media` static
 > - Post-deploy (frontend): chunk hash, API URL check
 >
@@ -1201,17 +1206,21 @@ cd /opt/pulse/pulse && git reset --hard origin/main
 
 ### Если кончилось место на диске (ENOSPC при сборке)
 
-Диск 8,6 ГБ — впритык. Симптом: сборка падает на `npm install` с ENOSPC.
-Чистка (безопасно, освобождает ~1 ГБ):
+Диск 38 ГБ, ночной дамп БД ~1.6 ГБ. Симптом: сборка падает на `npm install` /
+`pg_dump` с ENOSPC. Чистка (безопасно):
 
 ```bash
 docker image prune -af      # неиспользуемые образы (старые postgres и пр.)
 docker builder prune -af    # кэш сборок
 rm -f /opt/pulse/dump.sql.gz /opt/pulse/*.log   # старые дампы/логи (бэкап БД не трогать!)
+# Старые пред-деплойные дампы сверх 2 последних (обычно самый крупный выигрыш, ~1.6 ГБ/шт):
+ls -1t /opt/pulse/backup-pre-deploy-*.sql.gz 2>/dev/null | tail -n +3 | xargs -r rm -f
 df -h /                     # проверить
 ```
 
-При регулярных обновлениях — расширить диск у хостера до 20+ ГБ.
+С 2026-12-10 `update-backend.sh` сам ротирует `backup-pre-deploy-*.sql.gz`
+(оставляет 2 последних). Чистка 2026-12-10 удалила 4 дампа за 7–8.12 и
+сентябрьский `pulse/backup_pre_tz91.sql` — свободно стало 9.2 ГБ (76% занято).
 
 ### Ограничения среды
 

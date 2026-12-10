@@ -45,6 +45,8 @@ if [ "$SCHEMA_CHANGED" -gt 0 ]; then
   BACKUP_FILE="/opt/pulse/backup-pre-deploy-$(date +%Y%m%d-%H%M%S).sql.gz"
   docker exec pulse-postgres pg_dump -U pulse_user pulse | gzip > "$BACKUP_FILE"
   echo "[deploy-backend] бэкап: $BACKUP_FILE ($(du -h "$BACKUP_FILE" | cut -f1))"
+  # Ротация пред-деплойных бэкапов: храним только 2 последних (по образцу backup-nightly.sh)
+  ls -1t /opt/pulse/backup-pre-deploy-*.sql.gz 2>/dev/null | tail -n +3 | xargs -r rm -f
 fi
 
 # ─── Git pull ────────────────────────────────────────────────────────────────
