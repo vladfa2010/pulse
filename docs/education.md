@@ -1736,3 +1736,26 @@ backend `mdTodoImport.tz251` + смоуки; фронт 38 тестов (5 фа�
 (round-trip ТЗ-191). Офлайн-валидатор `scripts/validate_course_md.py`
 проверяет те же лимиты. Регламент: `docs/Регламент-оформления-курса-в-MD-v1.5.md`
 (пример блока — в полном примере раздела 10). Бэкенд `7ecb936`.
+
+## «Детальнее»: глобальная витрина материалов и метки просмотра (ТЗ-269, 2026-12-10)
+
+- **Миграции:** `lms_v16_expansions.sql` → `lms_v17_expansion_recursion.sql` →
+  `lms_v18_expansion_admin_seen.sql` применяются идемпотентно через
+  `POST /migrate-lms-expansions?secret=$CRON_SECRET_KEY` (порт бэкенда наружу не
+  проброшен — вызывать изнутри контейнера: `docker exec pulse-backend node -e "fetch('http://127.0.0.1:'+(process.env.PORT||3001)+'/migrate-lms-expansions?secret='+process.env.CRON_SECRET_KEY,{method:'POST'}).then(r=>r.text()).then(console.log)"`).
+  Каждый новый SQL-файл линейки копируется в образ явной строкой `RUN cp` в `Dockerfile`.
+- **Таблица `expansion_admin_seen`** (`(expansion_id, admin_id)` PK, оба FK
+  `ON DELETE CASCADE`): per-admin метка «материал открыт» (hard delete материала
+  чистит метки автоматически; метки разных админов независимы).
+- **Админ-эндпоинты** (`adminMiddleware`, `admin_id` только из `req.user`):
+  `GET /api/admin/education/expansions/unseen-count` → `{ unseen_count }`;
+  `GET /api/admin/education/expansions` → `{ items, unseen_count }` (глобально,
+  с `course_id`/`course_title`, `seen_at` текущего админа, LIMIT 200);
+  `POST /api/admin/education/expansions/:id/seen` → `{ ok: true }` (404 для
+  несуществующего/удалённого); `GET /courses/:id/expansions` → `{ items, unseen_count }`.
+- **Фронт:** под-вкладка «Материалы» в табе «Образование» (`EducationTab.tsx`) —
+  тот же `ExpansionsPane` с `courseId={null}` и колонкой «Курс» (переход в
+  `subTab='courses'` + `openEditor`). Точка `●` у непросмотренных снимается при
+  открытии «Смотреть» или «Править» (оптимистично, best-effort).
+- **Тест:** `USE_SQLITE=true npx ts-node --transpile-only src/tests/expansionAdminSeen.tz269.test.ts`
+  (12 проверок: per-admin изоляция, идемпотентный upsert, курсовой фильтр, soft-delete).
