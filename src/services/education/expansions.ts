@@ -218,11 +218,13 @@ export async function getNextGeneratingExpansion(): Promise<any | null> {
   return r.rows[0] ?? null;
 }
 
-const SYSTEM_PROMPT = `Ты — агент-исследователь образовательной платформы PULSE. Ты пишешь мини-уроки, раскрывающие отдельный фрагмент урока курса. Пишешь простым языком, строго по фактам, без воды и без советов «обратитесь к консультанту». Каждое проверяемое утверждение снабжаешь ссылкой на источник в формате [n]. Отвечаешь строго валидным JSON.`;
+const SYSTEM_PROMPT = `Ты — агент-исследователь образовательной платформы PULSE. Ты пишешь мини-уроки, раскрывающие отдельный фрагмент урока курса. Пишешь простым языком, строго по фактам, без воды и без советов «обратитесь к консультанту». Каждое проверяемое утверждение снабжаешь ссылкой на источник в формате [n]. Не даёшь инвестиционных рекомендаций: никаких советов купить/продать конкретные инструменты. Отвечаешь строго валидным JSON.`;
 
-function buildUserPrompt(args: { courseTitle: string; courseDescription: string; lessonText: string; fragment: string }): string {
+function buildUserPrompt(args: { courseTitle: string; courseDescription: string; lessonTitle: string; today: string; lessonText: string; fragment: string }): string {
   return [
     `Курс: ${args.courseTitle}`,
+    `Урок: ${args.lessonTitle}`,
+    `Сегодня: ${args.today}`,
     `Описание курса: ${(args.courseDescription || '').slice(0, 500)}`,
     '',
     'Текст урока (фрагмент):',
@@ -236,7 +238,8 @@ function buildUserPrompt(args: { courseTitle: string; courseDescription: string;
     '- body_md — markdown: определения, механика, пример с цифрами, где уместно;',
     '- каждое проверяемое утверждение снабди ссылкой на источник [n];',
     '- в конце body_md раздел «## Источники» со списком [n] {title} — {url};',
-    '- без воды, без дисклеймеров, без советов обратиться к консультанту.',
+    '- без воды, без советов обратиться к консультанту;',
+    '- после раздела «## Источники» последней строкой body_md: «Материал не является инвестиционной рекомендацией.»',
     '',
     'Ответь строго JSON: {"title": "…", "body_md": "…", "sources": [{"url": "https://…", "title": "…"}]}',
   ].join('\n');
@@ -248,11 +251,17 @@ interface ParsedExpansion {
   sources: { url: string; title: string }[];
 }
 
-function parseExpansionJson(raw: string): ParsedExpansion | null {
+// ТЗ-267 Задача 2: пустое/короткое тело — невалидный ответ (материал 300–600 слов,
+// реально всегда длиннее 200 символов; иначе воркер шёл бы в ready с пустым телом)
+const MIN_BODY_LEN = 200;
+
+/** Парсинг ответа LLM. Экспортировано для standalone-теста (ТЗ-267). */
+export function parseExpansionJson(raw: string): ParsedExpansion | null {
   const text = raw.trim().replace(/^```(json)?/i, '').replace(/```$/i, '').trim();
   try {
     const j = JSON.parse(text);
     if (typeof j?.title !== 'string' || typeof j?.body_md !== 'string') return null;
+    if (j.body_md.trim().length < MIN_BODY_LEN) return null;
     const sources = Array.isArray(j.sources)
       ? j.sources
           .filter((s: any) => s && typeof s.url === 'string' && /^https:\/\//.test(s.url))
@@ -281,9 +290,15 @@ async function generateExpansion(row: any): Promise<ParsedExpansion> {
   );
   const ctx = ctxR.rows[0] || {};
   const plainText = String(ctx.text_content ?? '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  // ТЗ-267 Задача 3: дата (Europe/Moscow, ДД.ММ.ГГГГ) и название урока в промпт —
+  // контекст «когда» и «где» для LLM (потеряно при вливе ТЗ-264)
+  const { getMskDateString } = await import('../calendar');
+  const today = (await getMskDateString()).split('-').reverse().join('.');
   const prompt = buildUserPrompt({
     courseTitle: String(ctx.course_title ?? ''),
     courseDescription: String(ctx.course_description ?? ''),
+    lessonTitle: String(ctx.lesson_title ?? ''),
+    today,
     lessonText: plainText,
     fragment: String(row.exact_text),
   });
