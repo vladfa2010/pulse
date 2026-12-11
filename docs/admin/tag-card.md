@@ -8,6 +8,7 @@
 > Статус: ✅ Finam-роутинг, поиск инструмента, свободный тикер и Market Timeline работают в проде.
 >
 > См. также: публичный график реакции цены в карточке новости описан в `docs/market-data.md` (TZ-3 / TZ-3.1).
+> Блок «Proactive-радар» (сразу после `Sites`: свитч `proactive_enabled`, `EditableCard` промпта с автозаполнением и RSS-ленты, инфо-плашки `proactive_summary`) описан в `docs/proactive.md` (ТЗ-256 v12).
 
 ---
 
