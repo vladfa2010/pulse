@@ -329,9 +329,12 @@ status TEXT NOT NULL DEFAULT 'queued'
 attempts INTEGER NOT NULL DEFAULT 0
 error_message TEXT
 next_retry_at TIMESTAMPTZ
+locked_at TIMESTAMPTZ
+result_seen_at TIMESTAMPTZ  -- ТЗ-271: просмотр результата заказавшим пользователем
 created_at TIMESTAMPTZ DEFAULT NOW()
 updated_at TIMESTAMPTZ DEFAULT NOW()
 UNIQUE(news_id, user_id)
+-- ТЗ-271: CREATE INDEX idx_fc_jobs_user_unseen ON fact_check_jobs (user_id, created_at DESC) WHERE result_seen_at IS NULL;
 ```
 
 ### Таблица `fact_check_sessions`
@@ -465,7 +468,7 @@ Telegram-отправка использует `sendTelegramMessage(..., 'Markdo
 - **Отметка просмотра `POST /api/news/:id/fact-check/seen`** (auth, без Premium-гейта — результат виден всем):
   - нет job'а текущего пользователя по `news_id` → `404 { error: 'Проверка не найдена' }`;
   - `result_seen_at IS NOT NULL` → `{ ok: true, already: true, news_id }`;
-  - иначе проставляет `result_seen_at`/`updated_at = NOW()` → `{ ok: true, news_id }`.
+  - иначе проставляет `result_seen_at = NOW()` → `{ ok: true, news_id }`. Колонка `updated_at` намеренно НЕ меняется: по ней `isLatestJobFailed` сравнивает свежесть сбоя с `checked_at`, и просмотр не должен «оживлять» старый `failed` поверх более свежего результата другого пользователя.
 - **Выборка в `GET /api/news`**: поле `factcheck_pending` (максимум 3 элемента) возвращается только при `!all && !history && page === 1`, запускается параллельно с `buildBuckets`/выборкой новостей и работает даже при пустом портфеле тегов. В `unread-count` плашки не входят. Лёгкий payload без полного `fact_check_result`:
   - `done` + `news.fact_check_status='checked'` + валидный V4 (`version=4`, без `error`, есть `assessment`) → `{ kind: 'factcheck', news_id, title, slug, status: 'checked', score, label, ordered_at }`;
   - `failed` (включая падение перепроверки успешной новости, если `j.updated_at >= result.checked_at`) → `{ kind: 'factcheck', news_id, title, slug, status: 'failed', ordered_at }`.

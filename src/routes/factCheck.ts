@@ -225,8 +225,10 @@ router.post('/:id/fact-check/seen', async (req: AuthRequest, res) => {
       return res.json({ ok: true, already: true, news_id: newsId });
     }
 
+    // updated_at НЕ трогаем: по нему isLatestJobFailed сравнивает свежесть сбоя
+    // с checked_at — просмотр не должен «оживлять» старый failed поверх чужого checked.
     await query(
-      `UPDATE fact_check_jobs SET result_seen_at = ${nowSql()}, updated_at = ${nowSql()}
+      `UPDATE fact_check_jobs SET result_seen_at = ${nowSql()}
        WHERE news_id = $1 AND user_id = $2 AND result_seen_at IS NULL`,
       [newsId, userId]
     );

@@ -80,14 +80,18 @@
 Авторизация. Ad-hoc проверки пользователя (все статусы, включая частные,
 `kind: "request"`) + новости, по которым пользователь заказывал фактчек
 (`fact_check_jobs.user_id`, `kind: "news"`, JOIN `news`). Единый список по дате создания.
+Для новостей действует приоритет свежего `failed` (ТЗ-271, `isLatestJobFailed`): если
+последний job пользователя упал не раньше `result.checked_at` (`job.updated_at >= checked_at`),
+возвращается `status: "failed"`, `result: null`, `error_message` job'а; если после сбоя
+новость успешно проверил другой пользователь (`checked_at > job.updated_at`) — свежий `checked`.
 
 ### GET `/api/fact-check/:id` — статус/результат
 
 Авторизация. Владелец — всё (включая полный `extracted_text`).
 Чужая проверка — всегда `403` (публичных пользовательских проверок в v1 нет).
 
-Если id не найден в `fact_check_requests`, роут резолвит id новости (ТЗ-245 / ТЗ-269):
-- `checked` + непустой `fact_check_result` → `200` `{ kind: "news", status: "checked", result, ... }` (любой авторизованный);
+Если id не найден в `fact_check_requests`, роут резолвит id новости (ТЗ-245 / ТЗ-269 / ТЗ-271):
+- `checked` + непустой `fact_check_result` → `200` `{ kind: "news", status: "checked", result, ... }` (любой авторизованный), КРОМЕ случая `isLatestJobFailed` для текущего пользователя (см. `GET /my` выше) → тогда `200` `{ kind: "news", status: "failed", result: null, error_message }`;
 - новость существует, но результата нет (провал первой проверки или выполняется) → `200` `{ kind: "news", status: "failed" | "in_progress", result: null, error_message }`, где `error_message` — текст последнего job из `fact_check_jobs` (ТЗ-269);
 - новости нет → `404`.
 

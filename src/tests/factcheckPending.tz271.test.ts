@@ -263,6 +263,22 @@ async function main(): Promise<void> {
       myRecheckB?.status === 'checked' && myRecheckB?.result?.assessment?.credibility_score === 95,
       myRecheckB);
 
+    // Ревью ТЗ-271: /seen не должен двигать job.updated_at, иначе старый failed
+    // юзера A «оживает» поверх более свежего checked-результата юзера B.
+    const jobUpdatedBeforeSeen = (await query(`SELECT updated_at FROM fact_check_jobs WHERE news_id = $1 AND user_id = 'u1'`, [nFailedRecheck])).rows[0].updated_at;
+    await query(`UPDATE fact_check_jobs SET updated_at = '2026-12-11 12:05:00' WHERE news_id = $1 AND user_id = 'u1'`, [nFailedRecheck]);
+    await req('POST', `/news/${nFailedRecheck}/fact-check/seen`, T1);
+    const jobRowAfterSeen = (await query(`SELECT updated_at, result_seen_at FROM fact_check_jobs WHERE news_id = $1 AND user_id = 'u1'`, [nFailedRecheck])).rows[0];
+    const detAfterSeenB = await req('GET', `/fact-check/${nFailedRecheck}`, T1);
+    const myAfterSeenB = await req('GET', '/fact-check/my', T1);
+    const myRecheckSeenB = myAfterSeenB.data.items.find((x: any) => x.id === nFailedRecheck);
+    check('/seen после успеха B не меняет job.updated_at и не «оживляет» failed у A',
+      String(jobRowAfterSeen.updated_at) === '2026-12-11 12:05:00' &&
+      jobRowAfterSeen.result_seen_at != null &&
+      detAfterSeenB.data.status === 'checked' &&
+      myRecheckSeenB?.status === 'checked',
+      { jobUpdatedBeforeSeen, jobRowAfterSeen, det: detAfterSeenB.data.status, my: myRecheckSeenB?.status });
+
     // ── 6. Границы: TTL 7 дней, queued, V3 ──────────────────────────────────
     const nOld = await seedNews({ status: 'checked', result: v4Result(80, 'Высокая', '2026-12-01T10:00:00.000Z') });
     await seedJob({ newsId: nOld, userId: 'u1', status: 'done' });
