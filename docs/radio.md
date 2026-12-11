@@ -514,9 +514,10 @@ fallback). Payload:
   дефолт (хэш от id, фразы из прототипа `scripts.ts`).
 - **`adapters/indexAdapter.ts` (ТЗ-256)** — `fetchIndexQuote()` (`GET /api/market/index-quote`,
   кэш 60 с, ошибка → `null`) и `buildIndexSegments()`.
-- **`adapters/bucketsAdapter.ts` (ТЗ-256)** — `buildBucketStep(buckets)` из поля `buckets`
-  ответа `GET /api/news`: до 3 закрытых непросмотренных слотов в хронологии
-  (`older` → `night` → `morning` → `day` → `evening`), остаток сворачивается в
+- **`adapters/bucketsAdapter.ts` (ТЗ-256/ТЗ-257)** — `buildBucketStep(buckets)` из поля `buckets`
+  ответа `GET /api/news`: до 3 закрытых непросмотренных 6-часовых слотов в хронологии
+  (`night` → `morning` → `day` → `evening`; sentinel «Вчера» `older` исключён по ТЗ-257 —
+  не озвучивается и не архивируется), остаток сворачивается в
   «И ещё K слотов…»; возвращает `{ segments, spokenKeys }`.
 
 ### Хуки (`src/hooks/`)
