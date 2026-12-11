@@ -569,7 +569,9 @@ router.get('/tags/:tagId', async (req, res) => {
   try {
     const { tagId } = req.params;
     const timeFilter = timeFilterSql();
-    const sourceFilter = req.query.source === 'proactive' ? " AND source = 'proactive'" : '';
+    const sourceFilter = req.query.source === 'proactive'
+      ? (USE_SQLITE ? " AND source = 'proactive'" : " AND n.source = 'proactive'")
+      : '';
 
     let result;
     if (USE_SQLITE) {
@@ -629,7 +631,9 @@ router.get('/tags/:tagId/unread', authMiddleware, async (req: AuthRequest, res) 
     const { tagId } = req.params;
     const userId = req.user!.userId;
     const timeFilter = timeFilterSql();
-    const sourceFilter = req.query.source === 'proactive' ? " AND source = 'proactive'" : '';
+    const sourceFilter = req.query.source === 'proactive'
+      ? (USE_SQLITE ? " AND source = 'proactive'" : " AND n.source = 'proactive'")
+      : '';
     const unreadFilter = USE_SQLITE
       ? `AND NOT EXISTS (SELECT 1 FROM user_news_reads r WHERE r.user_id = $2 AND r.news_id = news.id)`
       : `AND NOT EXISTS (SELECT 1 FROM user_news_reads r WHERE r.user_id = $2 AND r.news_id = n.id)`;
