@@ -587,9 +587,9 @@ fallback). Payload:
 
 ### Гейты и деплой фронта
 
-Перед коммитом: `npx tsc --noEmit` + `npx vitest run src/` (на 2026-12-11 — **827 тестов
-в 99 файлах**, из них **150** в `src/lib/radio/`, `useSpeech.marking.tz254.test.ts`
-и `radioWarmStart.tz258.test.tsx`).
+Перед коммитом: `npx tsc --noEmit` + `npx vitest run src/` (на 2026-12-11 — **833 теста
+в 100 файлах**, из них **150** в `src/lib/radio/`, `useSpeech.marking.tz254.test.ts`,
+`radioWarmStart.tz258.test.tsx` и `tvPerfProfile.tz271.test.ts`).
 Прод-деплой на VPS — скриптом `/opt/pulse/update-frontend.sh` по `DEPLOYMENT.md`:
 сборка в Docker `node:20` (`tsc && vite build && patch-build-meta && seo-prerender`
 с `VITE_TOPICS_ENABLED=true`), rsync в `/opt/pulse/frontend/dist`, маркер
