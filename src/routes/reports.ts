@@ -87,6 +87,7 @@ export function _resetReportsCachesForTests(): void {
   liveChartCache.clear();
   aheadCache.clear();
   platformSummaryCache.clear();
+  platformSummaryInflight = null;
 }
 
 function cacheGet(store: Map<string, { at: number; payload: any }>, key: string, ttl: number): any | null {
@@ -476,22 +477,47 @@ router.get('/weekly/current/ahead', async (req: AuthRequest, res) => {
   return respondAhead(res, access.userId, nextMonday);
 });
 
+// Ревью ТЗ-198: single-flight + stale-while-revalidate для публичной сводки —
+// при бурсте гостей после истечения TTL выполняется один расчёт, а не N × 3 скана.
+let platformSummaryInflight: Promise<any> | null = null;
+
+function refreshPlatformSummary(): Promise<any> {
+  if (platformSummaryInflight) return platformSummaryInflight;
+  platformSummaryInflight = (async () => {
+    try {
+      const summary = await computePlatformWeeklySummary(query, new Date());
+      // AI-строка гостя — только из существующего in-memory кэша «Пульс рынка»
+      // (getCachedGlobalSummary никогда не триггерит генерацию LLM).
+      const marketPulse = getCachedGlobalSummary()?.summary ?? null;
+      const payload = { ...summary, marketPulse };
+      cacheSet(platformSummaryCache, 'platform', payload);
+      return payload;
+    } finally {
+      platformSummaryInflight = null;
+    }
+  })();
+  return platformSummaryInflight;
+}
+
 // GET /api/reports/weekly/platform-summary — ПУБЛИЧНЫЙ гостевой агрегат для
 // виджета «Неделя сверху» на главной (ТЗ-198): БЕЗ checkSessionAccess по решению
 // ТЗ-198 (только платформенные счётчики, без персональных данных, LLM не вызывается).
 // ВАЖНО: объявлен ДО /weekly/:id — иначе Express перехватит «platform-summary» как :id → 401/404.
 router.get('/weekly/platform-summary', async (_req: AuthRequest, res) => {
-  const cached = cacheGet(platformSummaryCache, 'platform', PLATFORM_SUMMARY_CACHE_TTL_MS);
-  if (cached) {
+  const fresh = cacheGet(platformSummaryCache, 'platform', PLATFORM_SUMMARY_CACHE_TTL_MS);
+  if (fresh) {
     res.setHeader('X-Cache', 'hit');
-    return res.json(cached);
+    return res.json(fresh);
   }
-  const summary = await computePlatformWeeklySummary(query, new Date());
-  // AI-строка гостя — только из существующего in-memory кэша «Пульс рынка»
-  // (getCachedGlobalSummary никогда не триггерит генерацию LLM).
-  const marketPulse = getCachedGlobalSummary()?.summary ?? null;
-  const payload = { ...summary, marketPulse };
-  cacheSet(platformSummaryCache, 'platform', payload);
+  const staleEntry = platformSummaryCache.get('platform');
+  if (staleEntry) {
+    void refreshPlatformSummary().catch((err: any) =>
+      console.warn('[Reports] platform-summary background refresh failed:', err?.message),
+    );
+    res.setHeader('X-Cache', 'stale');
+    return res.json(staleEntry.payload);
+  }
+  const payload = await refreshPlatformSummary();
   res.setHeader('X-Cache', 'miss');
   return res.json(payload);
 });

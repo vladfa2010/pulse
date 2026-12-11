@@ -723,10 +723,11 @@ export async function computePlatformWeeklySummary(
   const prevEnd = new Date(now.getTime() - 7 * DAY_MS);
   const elapsed = elapsedWeekdays(now);
 
-  const [topTagRows, perDayTonRows, sentimentRows, moodRows] = await Promise.all([
+  // Ревью ТЗ-198: сводную тройку sentiment считаем из perDayTonRows (то же окно
+  // и те же строки) — на один Seq Scan по news меньше.
+  const [topTagRows, perDayTonRows, moodRows] = await Promise.all([
     queryPlatformTopTags(q, weekStart, prevStart, prevEnd, now),
     queryPlatformPerDayTon(q, weekStart, now),
-    queryPlatformSentiment(q, weekStart, now),
     queryPlatformMoodEvents(q, weekStart, now),
   ]);
 
@@ -752,11 +753,14 @@ export async function computePlatformWeeklySummary(
   });
 
   const perDayTon = buildPerDayTon(perDayTonRows.rows, weekStart, elapsed);
-  const sentiment = { positive: 0, negative: 0, neutral: 0 };
-  for (const r of sentimentRows.rows) {
-    const s = r.sentiment === 'positive' ? 'positive' : r.sentiment === 'negative' ? 'negative' : 'neutral';
-    sentiment[s] += Number(r.cnt) || 0;
-  }
+  const sentiment = perDayTon.reduce(
+    (acc, d) => ({
+      positive: acc.positive + d.positive,
+      neutral: acc.neutral + d.neutral,
+      negative: acc.negative + d.negative,
+    }),
+    { positive: 0, negative: 0, neutral: 0 },
+  );
 
   return {
     elapsedDays: elapsed,
@@ -815,26 +819,6 @@ async function queryPlatformPerDayTon(q: WeeklyQueryFn, weekStart: Date, now: Da
      WHERE GREATEST(fetched_at, published_at) > $1
        AND GREATEST(fetched_at, published_at) <= $2
      GROUP BY day, sentiment`,
-    [toIso(weekStart), toIso(now)]
-  );
-}
-
-async function queryPlatformSentiment(q: WeeklyQueryFn, weekStart: Date, now: Date) {
-  if (USE_SQLITE) {
-    return q(
-      `SELECT COALESCE(sentiment, 'neutral') AS sentiment, COUNT(*) AS cnt
-       FROM news
-       WHERE max(fetched_at, published_at) > ? AND max(fetched_at, published_at) <= ?
-       GROUP BY sentiment`,
-      [toDb(weekStart), toDb(now)]
-    );
-  }
-  return q(
-    `SELECT COALESCE(sentiment, 'neutral') AS sentiment, COUNT(*) AS cnt
-     FROM news
-     WHERE GREATEST(fetched_at, published_at) > $1
-       AND GREATEST(fetched_at, published_at) <= $2
-     GROUP BY sentiment`,
     [toIso(weekStart), toIso(now)]
   );
 }
