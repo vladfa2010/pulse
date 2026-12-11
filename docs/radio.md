@@ -47,6 +47,7 @@ Finam: тикеры из активных тегов портфеля)** ✅.
 | ТЗ-254 пометка «прочитано» по факту старта звука (`audio.play()` / `utterance.onstart`), `isCustom` не помечает | ✅ на проде | 2026-12-06 |
 | ТЗ-256 живое открытие эфира: IMOEX (`/api/market/index-quote`), сводки каскадов в приветствии, бакеты, санитайзер чисел/ссылок (`ttsSanitizer.ts`), `plural.ts`, TLS Минцифры для MOEX ISS | ✅ на проде (backend `be71f18`, frontend `7a4c8f6`) | 2026-12-11 |
 | ТЗ-257 sentinel-бакет «Вчера» (`older`) исключён из шага «Пока вас не было» | ✅ на проде (frontend `99de7d8`) | 2026-12-11 |
+| ТЗ-258 warm-start прелоад стартовых сегментов эфира (≤ 4 mp3 в `mp3Cache` в idle до первого ▶; `openingBlock.ts`, `getMinimaxVoiceParams`) | ✅ на проде | 2026-12-11 |
 
 ## Матрица переключателей (ТЗ-46)
 
@@ -586,8 +587,9 @@ fallback). Payload:
 
 ### Гейты и деплой фронта
 
-Перед коммитом: `npx tsc --noEmit` + `npx vitest run src/` (на 2026-12-11 — **814 тестов
-в 97 файлах**, из них **137** в `src/lib/radio/` и `useSpeech.marking.tz254.test.ts`).
+Перед коммитом: `npx tsc --noEmit` + `npx vitest run src/` (на 2026-12-11 — **827 тестов
+в 99 файлах**, из них **150** в `src/lib/radio/`, `useSpeech.marking.tz254.test.ts`
+и `radioWarmStart.tz258.test.tsx`).
 Прод-деплой на VPS — скриптом `/opt/pulse/update-frontend.sh` по `DEPLOYMENT.md`:
 сборка в Docker `node:20` (`tsc && vite build && patch-build-meta && seo-prerender`
 с `VITE_TOPICS_ENABLED=true`), rsync в `/opt/pulse/frontend/dist`, маркер
@@ -1401,6 +1403,47 @@ useMusicOnIdle видел `!isSpeaking && queue.length === 0` = idle → зап�
   - markdown-ссылки `[текст](url)` → текст, голые URL удаляются, схлопываются двойные
     пробелы, срезаются висячие предлоги/союзы/тире (и запятая перед ними) в конце сегмента.
 
-Тесты: фронт `src/lib/radio/__tests__/radioTz256.test.ts` (21 кейс);
+Тесты: фронт `src/lib/radio/__tests__/radioTz256.test.ts` (22 кейса);
 бэк `src/tests/indexQuote.tz256.test.ts` (11 проверок). Механика ТЗ-254
 (пометка новостей по факту старта звука) не изменена.
+
+## Warm-start прелоад стартовых сегментов — ТЗ-258 (2026-12-11, фронт)
+
+Пауза 2–5 с между ▶ Эфир и первым звуком возникала потому, что конвейер ТЗ-59 B
+начинает грузить `N+1` только после старта `N`, а следующие `speakCustom` (IMOEX,
+календарь, бакеты) встают в очередь уже после синхронного старта приветствия.
+Fetch mp3 жеста не требует (жест нужен только для `audio.play()`), поэтому
+стартовые сегменты прогреваются в `mp3Cache` при открытии `/radio` в idle.
+
+- **`src/lib/radio/openingBlock.ts` (чистый модуль):**
+  - `pickBroadcastNews(feed, broadcastLimit)` — свёртка каскадов + max score +
+    лимит (единый код для `pickedCount` в приветствии и шага 4 `startBroadcast`);
+  - `buildOpeningBlock({ feed, broadcastLimit, now, isLoggedIn, moodOverride, indexQuote, calendarEvents, buckets })`
+    — приветствие, IMOEX, календарная строка, полный `bucketStep` и плоский
+    `preloadSegments` = `[greeting, imoex?, calendarLine?, bucketStep.segments[0]?]`
+    (≤ 4 сегментов; полный шаг бакетов в прелоад не входит). Сам модуль не вызывает
+    `new Date()` и `Math.random()`;
+  - `withOpeningMeta(prev, { indexQuote, calendarEvents, now })` — прогрессивная
+    догрузка IMOEX/календаря ДО клика: приветствие (со случайным MOOD) и бакеты
+    не пересобираются, их ключи остаются прежними.
+- **`getMinimaxVoiceParams(role, hostVoice, guestVoice)` в `mp3Cache.ts`** — единый
+  расчёт `voiceId`/`pitch` (+2 полутона гостю при совпадающих голосах) для
+  `useSpeech`, warm-start прелоада и префетча диалога ТЗ-59 C (у префетча диалога
+  добавлен гейт `provider === 'minimax'`).
+- **Жизненный цикл в `RadioPage.tsx`:**
+  - `openingSessionRef = { date, built, consumed }` — единый снэпшот времени на визит;
+    первая сборка ждёт settle `fetchTodayCascadesGreeting()` (чтобы не менять MOOD
+    на сводку каскадов после прелоада) и `openingReady`:
+    `radio_service_enabled && (!isLoggedIn || (tagsLoaded && userTags.length > 0 && feedResponse !== undefined))`
+    (на заглушках «Радио молчит» / kill-switch и при `provider === 'browser'` TTS не вызывается);
+  - прелоад выполняется только в idle до первого ▶ (`!consumed && !isSpeaking && !paused`);
+    новых запросов к данным нет — только уже загруженные react-query/props-данные и `loadMp3`
+    (single-flight по `sanitizeForTts(text)\0voice\0rate\0pitch`);
+  - при первом `startBroadcast` `consumed = true`, шаги 1/1.5/1.6/1.7 берутся из
+    `openingRef` байт-в-байт (в `speakCustom('Пока вас не было')` передаётся полный
+    `bucketStep` со своими `spokenKeys`); если снэпшота нет (холодный react-query)
+    или это повторный ▶ — работает прежний свежий fallback-путь.
+
+Тесты: `src/lib/radio/__tests__/openingBlock.tz258.test.ts` (7 кейсов) и
+`src/pages/__tests__/radioWarmStart.tz258.test.tsx` (6 интеграционных кейсов,
+включая регрессию на смену `Math.random()` при позднем IMOEX и гейты заглушек).
