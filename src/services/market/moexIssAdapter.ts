@@ -15,6 +15,8 @@
  */
 
 import axios from 'axios';
+import https from 'https';
+import tls from 'tls';
 import {
   MarketCandle,
   getMoscowDayBounds,
@@ -23,10 +25,19 @@ import {
   formatMskDate,
   aggregateTo5min,
 } from './utils';
+import { RUSSIAN_TRUSTED_CA_PEM } from './russianTrustedCa';
 
 const BASE_URL = 'https://iss.moex.com/iss';
 const REQUEST_TIMEOUT_MS = 15000;
 const INTRADAY_CHUNK_MINUTES = 500; // max candles per ISS request for 1-min interval
+
+// ТЗ-256: MOEX ISS использует национальную TLS-цепочку Минцифры, которой нет
+// в CA-store Node. Строгая проверка TLS сохраняется (стандартные корни + корень РФ).
+// Общий агент также используется в services/imoexAdapter.ts (крон Sentiment).
+export const moexHttpsAgent = new https.Agent({
+  ca: [...tls.rootCertificates, RUSSIAN_TRUSTED_CA_PEM],
+  keepAlive: true,
+});
 
 const AXIOS_HEADERS = {
   'User-Agent': 'Pulse-Admin/1.0 (contact@inside-trade.ru)',
@@ -67,6 +78,7 @@ export async function resolveTicker(ticker: string): Promise<TickerBoard> {
     const res = await axios.get(`${BASE_URL}/securities/${encodeURIComponent(key)}.json`, {
       params: { 'iss.meta': 'off' },
       headers: AXIOS_HEADERS,
+      httpsAgent: moexHttpsAgent,
       timeout: REQUEST_TIMEOUT_MS,
     });
 
@@ -144,6 +156,7 @@ export async function getDailyCandles(ticker: string, days: number = 90): Promis
         'iss.meta': 'off',
       },
       headers: AXIOS_HEADERS,
+      httpsAgent: moexHttpsAgent,
       timeout: REQUEST_TIMEOUT_MS,
     });
 
@@ -199,6 +212,7 @@ export async function getCurrentPrice(ticker: string): Promise<number | null> {
         'iss.meta': 'off',
       },
       headers: AXIOS_HEADERS,
+      httpsAgent: moexHttpsAgent,
       timeout: REQUEST_TIMEOUT_MS,
     });
 
@@ -273,6 +287,7 @@ export async function getIntraday5min(ticker: string, dateStr: string): Promise<
           'iss.meta': 'off',
         },
         headers: AXIOS_HEADERS,
+        httpsAgent: moexHttpsAgent,
         timeout: REQUEST_TIMEOUT_MS,
       });
 
@@ -306,5 +321,68 @@ export async function getIntraday5min(ticker: string, dateStr: string): Promise<
     return aggregated;
   } catch (err: any) {
     throw new Error(`MOEX intraday candles failed: ${err.message}`);
+  }
+}
+
+// ─── ТЗ-256: текущее значение индекса (IMOEX) для открытия радиоэфира ────────
+
+export interface IndexQuote {
+  value: number;
+  changePct: number;
+}
+
+const INDEX_QUOTE_TTL_MS = 60 * 1000;
+const indexQuoteCache = new Map<string, { data: IndexQuote; expiresAt: number }>();
+
+/**
+ * GET /iss/engines/stock/markets/index/securities/{secid}.json
+ * У индексов MOEX ISS в marketdata нет биржевых LAST/LASTCHANGEPRCNT (это поля
+ * акций): значение лежит в CURRENTVALUE, изменение — в LASTCHANGEPRC
+ * (к официальному закрытию) / PREV_DAY_CLOSE_CHANGEPRC (к PREV_DAY_CLOSE).
+ * Кэш 60 с. При недоступности/пустом ответе — throw (роут отдаст 502).
+ */
+export async function getIndexQuote(secid = 'IMOEX'): Promise<IndexQuote> {
+  const key = secid.toUpperCase();
+  const cached = indexQuoteCache.get(key);
+  if (cached && cached.expiresAt > nowMs()) return cached.data;
+
+  try {
+    const res = await axios.get(
+      `${BASE_URL}/engines/stock/markets/index/securities/${encodeURIComponent(key)}.json`,
+      {
+        params: { 'iss.meta': 'off', 'iss.only': 'marketdata' },
+        headers: AXIOS_HEADERS,
+        httpsAgent: moexHttpsAgent,
+        timeout: 8000,
+      }
+    );
+    const md = res.data?.marketdata;
+    const columns: string[] = md?.columns;
+    const row: any[] | undefined = Array.isArray(md?.data) ? md.data[0] : undefined;
+    if (!Array.isArray(columns) || !row) {
+      throw new Error(`MOEX index ${key}: empty marketdata`);
+    }
+    const idx: Record<string, number> = {};
+    columns.forEach((c, i) => (idx[c] = i));
+    const pick = (...names: string[]): number => {
+      for (const n of names) {
+        const raw = row[idx[n]];
+        if (raw !== null && raw !== undefined && raw !== '') {
+          const num = Number(raw);
+          if (Number.isFinite(num)) return num;
+        }
+      }
+      return NaN;
+    };
+    const value = pick('CURRENTVALUE', 'LAST', 'LASTVALUE');
+    const changePct = pick('LASTCHANGEPRC', 'LASTCHANGEPRCNT', 'PREV_DAY_CLOSE_CHANGEPRC');
+    if (!Number.isFinite(value) || !Number.isFinite(changePct)) {
+      throw new Error(`MOEX index ${key}: invalid quote fields`);
+    }
+    const quote: IndexQuote = { value, changePct };
+    indexQuoteCache.set(key, { data: quote, expiresAt: nowMs() + INDEX_QUOTE_TTL_MS });
+    return quote;
+  } catch (err: any) {
+    throw new Error(`MOEX index quote failed: ${err.message}`);
   }
 }

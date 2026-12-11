@@ -10,6 +10,7 @@
  */
 
 import axios from 'axios';
+import { moexHttpsAgent } from './market/moexIssAdapter';
 
 export interface ImoexCandle {
   time: string // ISO UTC
@@ -57,7 +58,7 @@ async function fetchChunk(from: Date, till: Date): Promise<any[]> {
     'iss.meta': 'off',
   };
 
-  const res = await axios.get(BASE_URL, { params });
+  const res = await axios.get(BASE_URL, { params, httpsAgent: moexHttpsAgent });
   if (res.status !== 200) {
     throw new Error(`MOEX ISS error: ${res.status}`);
   }

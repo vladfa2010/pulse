@@ -134,6 +134,10 @@ export const MIC_TIMEZONE: Record<string, string> = {
 | Метод | Путь | Назначение |
 |-------|------|------------|
 | GET | `/api/market/news-chart?news_id=<uuid>` | 5-минутные свечи для тегов новости с моментом публикации |
+| GET | `/api/market/index-quote` | ТЗ-256: `{ value, changePct }` индекса IMOEX из MOEX ISS (кэш 60 с; ошибка ISS → 502 `{ error: 'index_quote_unavailable' }`) |
+
+**MOEX ISS и TLS Минцифры (ТЗ-256):** `iss.moex.com` отдаёт национальную TLS-цепочку `Russian Trusted Root CA`, которой нет в стандартном CA-store Node (`SELF_SIGNED_CERT_IN_CHAIN`). Все запросы к MOEX ISS (`services/market/moexIssAdapter.ts` и `services/imoexAdapter.ts` — крон Sentiment Index) идут через общий `moexHttpsAgent` (`https.Agent` со стандартными `tls.rootCertificates` + закреплённый официальный корень из `services/market/russianTrustedCa.ts`, источник `gu-st.ru`). Проверка TLS не отключается (`rejectUnauthorized` остаётся `true`).
+У индексов (`/iss/engines/stock/markets/index/securities/IMOEX.json`) в `marketdata` нет биржевых полей акций `LAST`/`LASTCHANGEPRCNT`: `getIndexQuote` читает `CURRENTVALUE` (значение) и `LASTCHANGEPRC` (fallback `LAST`/`LASTCHANGEPRCNT`/`PREV_DAY_CLOSE_CHANGEPRC`). Тест: `src/tests/indexQuote.tz256.test.ts`.
 
 **Ответ `/api/market/news-chart`:**
 

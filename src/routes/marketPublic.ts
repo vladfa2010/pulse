@@ -16,6 +16,7 @@ import {
 } from '../services/market/exchangeTimezones';
 import { getDailyCandles, getIntraday5minRange, getExchanges } from '../services/market/marketRouter';
 import { formatMskLocal } from '../services/market/utils';
+import { getIndexQuote } from '../services/market/moexIssAdapter';
 
 const router = Router();
 
@@ -1454,6 +1455,32 @@ router.get('/chart', async (req, res) => {
     }
     console.error('[marketPublic] chart error:', err.message);
     return res.status(500).json({ error: 'market_unavailable' });
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// ТЗ-256: GET /api/market/index-quote — значение IMOEX и % изменения (MOEX ISS)
+// Публичный (эфир радио доступен гостю), кэш 60 с. Ошибка ISS → 502 { error },
+// фронт молча пропускает шаг 1.5 эфира.
+// ═══════════════════════════════════════════════════════════════════════════
+
+const INDEX_QUOTE_CACHE_TTL_MS = 60 * 1000;
+const indexQuoteRouteCache = new Map<string, { at: number; payload: any }>();
+
+router.get('/index-quote', async (_req, res) => {
+  try {
+    const cached = cacheGet(indexQuoteRouteCache, 'IMOEX', INDEX_QUOTE_CACHE_TTL_MS);
+    if (cached) {
+      res.setHeader('X-Cache', 'hit');
+      return res.json(cached);
+    }
+    const quote = await getIndexQuote('IMOEX');
+    cacheSet(indexQuoteRouteCache, 'IMOEX', quote);
+    res.setHeader('X-Cache', 'miss');
+    return res.json(quote);
+  } catch (err: any) {
+    console.error('[marketPublic] index-quote error:', err.message);
+    return res.status(502).json({ error: 'index_quote_unavailable' });
   }
 });
 
