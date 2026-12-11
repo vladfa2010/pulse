@@ -1,6 +1,7 @@
 import { RSS_SOURCES, RssSource } from './rssSources';
 import { query } from '../config/db';
 import { normalizeUrl } from '../utils/normalizeUrl';
+import { safeFetch } from './safeFetch';
 import crypto from 'crypto';
 import http from 'http';
 import https from 'https';
@@ -205,74 +206,95 @@ function stripHtml(html: string): string {
     .replace(/&nbsp;/g, ' ');
 }
 
-async function fetchSource(source: RssSource): Promise<ParsedArticle[]> {
-  const stat: typeof lastFetchStats[0] = { source: source.id, status: 'pending', items: 0, filtered: 0, kept: 0 };
+export interface SingleRssResult {
+  status: 'ok' | 'http_error' | 'not_xml' | 'error';
+  httpStatus?: number;
+  articles: ParsedArticle[];
+  totalParsed: number;
+  error?: string;
+}
+
+export function isValidFeedXml(xml: string): boolean {
+  if (!xml || xml.length < 20 || !xml.includes('<')) return false;
+  const head = xml.slice(0, 1000);
+  if (/<html[\s>]/i.test(head) || /<!DOCTYPE html/i.test(head)) return false;
+  return /<(rss|feed|rdf:RDF)\b/i.test(xml);
+}
+
+export async function fetchSingleRSS(
+  source: RssSource,
+  opts?: { useSafeFetch?: boolean; blockedDomains?: string[]; timeoutMs?: number; skipMetaFilter?: boolean },
+): Promise<SingleRssResult> {
+  const timeoutMs = opts?.timeoutMs ?? FETCH_TIMEOUT;
   try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), FETCH_TIMEOUT);
-
-    const response = await fetch(source.url, {
-      signal: controller.signal,
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (compatible; PULSE RSS Bot/1.0)',
-        'Accept': 'application/rss+xml, application/xml, text/xml, */*',
-      },
-      redirect: 'follow',
-    });
-
-    clearTimeout(timeout);
-
-    stat.httpStatus = response.status;
-
-    if (!response.ok) {
-      stat.status = `http_${response.status}`;
-      console.warn(`[RSS] ❌ [${source.id}]: HTTP ${response.status}`);
-      lastFetchStats.push(stat);
-      return [];
-    }
-
-    const text = await response.text();
-
-    // Sanity check: must look like XML
-    if (!text.includes('<') || text.length < 50) {
-      stat.status = 'not_xml';
-      console.warn(`[RSS] ❌ [${source.id}]: Response is not XML (len=${text.length})`);
-      lastFetchStats.push(stat);
-      return [];
-    }
-
-    const articles = parseRSS(text, source);
-    stat.items = articles.length;
-
-    // Filter: skip articles older than last successful fetch for this source
-    const lastFetched = sourceMetaCache.get(source.id);
-    if (lastFetched) {
-      const filtered = articles.filter(a => a.publishedAt > lastFetched);
-      stat.filtered = articles.length - filtered.length;
-      stat.kept = filtered.length;
-      stat.status = 'ok';
-      if (filtered.length < articles.length) {
-        console.log(`[RSS] ✅ [${source.id}]: ${filtered.length}/${articles.length} new (filtered ${stat.filtered} older than ${lastFetched.toISOString()})`);
-      } else {
-        console.log(`[RSS] ✅ [${source.id}]: ${filtered.length}/${articles.length} new`);
+    let status: number;
+    let text: string;
+    if (opts?.useSafeFetch) {
+      const res = await safeFetch(source.url, {
+        blockedDomains: opts.blockedDomains,
+        timeoutMs,
+        readBody: true,
+        maxBodyBytes: 3_000_000,
+        headers: { Accept: 'application/rss+xml, application/xml, text/xml, */*' },
+      });
+      status = res.status;
+      text = res.body || '';
+    } else {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const response = await fetch(source.url, {
+          signal: controller.signal,
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (compatible; PULSE RSS Bot/1.0)',
+            'Accept': 'application/rss+xml, application/xml, text/xml, */*',
+          },
+          redirect: 'follow',
+        });
+        status = response.status;
+        text = response.ok ? await response.text() : '';
+      } finally {
+        clearTimeout(timeout);
       }
-      lastFetchStats.push(stat);
-      return filtered;
     }
 
-    stat.kept = articles.length;
-    stat.status = 'ok';
-    console.log(`[RSS] ✅ [${source.id}]: ${articles.length} articles (no last_fetched filter)`);
-    lastFetchStats.push(stat);
-    return articles;
+    if (status < 200 || status >= 300) {
+      console.warn(`[RSS] ❌ [${source.id}]: HTTP ${status}`);
+      return { status: 'http_error', httpStatus: status, articles: [], totalParsed: 0 };
+    }
+
+    if (!isValidFeedXml(text)) {
+      console.warn(`[RSS] ❌ [${source.id}]: Response is not XML (len=${text.length})`);
+      return { status: 'not_xml', httpStatus: status, articles: [], totalParsed: 0 };
+    }
+
+    const parsed = parseRSS(text, source);
+    const lastFetched = opts?.skipMetaFilter ? undefined : sourceMetaCache.get(source.id);
+    const articles = lastFetched ? parsed.filter(a => a.publishedAt > lastFetched) : parsed;
+    return { status: 'ok', httpStatus: status, articles, totalParsed: parsed.length };
   } catch (err: any) {
     const code = err.name === 'AbortError' ? 'TIMEOUT' : (err.code || err.message || 'ERROR');
-    stat.status = 'error';
-    stat.error = String(code).slice(0, 100);
     console.warn(`[RSS] ❌ [${source.id}]: ${code}`);
+    return { status: 'error', articles: [], totalParsed: 0, error: String(code).slice(0, 200) };
+  }
+}
+
+async function fetchSource(source: RssSource): Promise<ParsedArticle[]> {
+  const stat: typeof lastFetchStats[0] = { source: source.id, status: 'pending', items: 0, filtered: 0, kept: 0 };
+  const res = await fetchSingleRSS(source);
+  if (res.httpStatus !== undefined) stat.httpStatus = res.httpStatus;
+  if (res.status !== 'ok') {
+    stat.status = res.status === 'http_error' ? `http_${res.httpStatus}` : res.status;
+    if (res.error) stat.error = res.error;
     lastFetchStats.push(stat);
     return [];
   }
+  stat.items = res.totalParsed;
+  stat.filtered = res.totalParsed - res.articles.length;
+  stat.kept = res.articles.length;
+  stat.status = 'ok';
+  lastFetchStats.push(stat);
+  return res.articles;
 }
 
 export async function fetchAllRSS(customSources?: RssSource[]): Promise<ParsedArticle[]> {
@@ -306,7 +328,7 @@ export async function fetchAllRSS(customSources?: RssSource[]): Promise<ParsedAr
       }
     }
 
-    if (i + BATCH_SIZE < RSS_SOURCES.length) {
+    if (i + BATCH_SIZE < sources.length) {
       await new Promise(r => setTimeout(r, BATCH_DELAY));
     }
   }

@@ -53,6 +53,8 @@ RUN cp src/migrations/lms_v16_expansions.sql dist/migrations/lms_v16_expansions.
 RUN cp src/migrations/lms_v17_expansion_recursion.sql dist/migrations/lms_v17_expansion_recursion.sql
 # ТЗ-269: per-admin метки просмотра заказанных материалов
 RUN cp src/migrations/lms_v18_expansion_admin_seen.sql dist/migrations/lms_v18_expansion_admin_seen.sql
+# ТЗ-256: Proactive engine для POST /migrate-proactive
+RUN cp src/migrations/proactive_v1.sql dist/migrations/proactive_v1.sql
 # Метка коммита для deploy-скрипта: update-backend.sh сверяет её с HEAD и
 # принудительно пересобирает, если образ отстал (инцидент: pull прошёл,
 # сборка умерла — следующий запрос скрипта видел BEHIND=0 и пропускал сборку)

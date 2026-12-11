@@ -15,6 +15,8 @@ import {
   ALERT_EVENT_TYPES,
 } from '../services/adminAlerts';
 import { listAdapters } from '../services/llm/registry';
+import { getProactiveSettings } from '../services/proactiveSettings';
+import { FINDINGS_DECISIONS } from '../services/proactiveEngine';
 
 const router = Router();
 const USE_SQLITE = process.env.USE_SQLITE === 'true';
@@ -621,7 +623,8 @@ router.get('/tags/:tagId', adminMiddleware, async (req, res) => {
 
     // Tag info
     const tagResult = await query(`
-      SELECT tag_id, tag_name, tag_type, keywords, enriched_data, is_verified, created_at
+      SELECT tag_id, tag_name, tag_type, keywords, enriched_data, is_verified, created_at,
+             proactive_enabled, proactive_prompt, proactive_rss, proactive_last_run_at, proactive_last_found_at
       FROM user_defined_tags
       WHERE tag_id = $1
     `, [tagId]);
@@ -778,6 +781,33 @@ router.get('/tags/:tagId', adminMiddleware, async (req, res) => {
       }
     }
 
+    let proactiveSummary: { interval_min: number; findings_7d: number; accept_rate_7d: number | null } = {
+      interval_min: 240,
+      findings_7d: 0,
+      accept_rate_7d: null,
+    };
+    try {
+      const settings = await getProactiveSettings();
+      const findingsList = FINDINGS_DECISIONS.map((d) => `'${d}'`).join(',');
+      const cutoff7 = USE_SQLITE
+        ? new Date(Date.now() - 7 * 86_400_000).toISOString().slice(0, 19).replace('T', ' ')
+        : new Date(Date.now() - 7 * 86_400_000).toISOString();
+      const pr = await query(
+        `SELECT
+           SUM(CASE WHEN decision IN (${findingsList}) THEN 1 ELSE 0 END) AS findings,
+           SUM(CASE WHEN decision = 'accepted' THEN 1 ELSE 0 END) AS accepted
+         FROM proactive_log WHERE tag_id = $1 AND created_at > $2`,
+        [tagId, cutoff7],
+      );
+      const f = Number(pr.rows[0]?.findings) || 0;
+      const a = Number(pr.rows[0]?.accepted) || 0;
+      proactiveSummary = {
+        interval_min: settings.intervalMin,
+        findings_7d: f,
+        accept_rate_7d: f > 0 ? Math.round((1000 * a) / f) / 10 : null,
+      };
+    } catch { /* proactive_log может ещё не существовать до миграции */ }
+
     res.json({
       tag: {
         tag_id: tag.tag_id,
@@ -808,6 +838,12 @@ router.get('/tags/:tagId', adminMiddleware, async (req, res) => {
         geo_countries: geoCountries,
         geo_regions: geoRegions,
         geo_cities: geoCities,
+        proactive_enabled: tag.proactive_enabled === true || tag.proactive_enabled === 1,
+        proactive_prompt: tag.proactive_prompt || null,
+        proactive_rss: tag.proactive_rss || null,
+        proactive_last_run_at: tag.proactive_last_run_at || null,
+        proactive_last_found_at: tag.proactive_last_found_at || null,
+        proactive_summary: proactiveSummary,
       },
       daily_stats: dailyResult.rows.map((r: any) => ({
         day: r.day,
@@ -861,6 +897,9 @@ const TAG_UPDATE_RULES: Record<string, any> = {
   geo_regions:   { type: 'array', maxItems: 10, items: { type: 'string', max: 100 }, optional: true },
   geo_cities:    { type: 'array', maxItems: 10, items: { type: 'string', max: 100 }, optional: true },
   is_verified: { type: 'boolean' },
+  proactive_enabled: { type: 'boolean' },
+  proactive_prompt: { type: 'string', max: 2000, optional: true },
+  proactive_rss: { type: 'url', max: 500, optional: true },
 };
 
 function validateField(key: string, value: any): string | null {
@@ -927,6 +966,53 @@ async function checkCircularReference(tagId: string, relatedTags: string[]): Pro
   );
   return result.rows.length === 0;
 }
+
+// GET /admin/tags/:tagId/proactive-autofill — детерминированный промпт радара (ТЗ-256, задача 4)
+router.get('/tags/:tagId/proactive-autofill', adminMiddleware, async (req, res) => {
+  try {
+    const tagId = req.params.tagId.toLowerCase();
+    const result = await query(
+      `SELECT tag_id, tag_name, enriched_data FROM user_defined_tags WHERE tag_id = $1`,
+      [tagId],
+    );
+    if (result.rows.length === 0) {
+      return res.status(404).json({ error: 'Tag not found' });
+    }
+    const tag = result.rows[0];
+    let ed: any = tag.enriched_data;
+    if (typeof ed === 'string') {
+      try { ed = JSON.parse(ed); } catch { ed = {}; }
+    }
+    if (!ed || typeof ed !== 'object') ed = {};
+
+    const lines: string[] = [];
+    const ticker = typeof ed.ticker === 'string' && ed.ticker.trim() ? ` (${ed.ticker.trim()})` : '';
+    lines.push(`Новости по компании «${tag.tag_name}»${ticker}.`);
+    lines.push('Релевантно: ключевые события, финансовые результаты, сделки M&A, регуляторика и санкции, смена менеджмента.');
+    const synonyms = Array.isArray(ed.synonyms_ru)
+      ? ed.synonyms_ru.filter((s: unknown) => typeof s === 'string' && s.trim()).slice(0, 5)
+      : [];
+    if (synonyms.length > 0) {
+      lines.push(`Синонимы: ${synonyms.join(', ')}.`);
+    }
+    const sites = Array.isArray(ed.websites) && ed.websites.length > 0 ? ed.websites : (ed.website ? [ed.website] : []);
+    const domains = sites
+      .map((w: unknown) => {
+        if (typeof w !== 'string' || !w.trim()) return '';
+        try { return new URL(/^https?:\/\//i.test(w) ? w : `https://${w}`).hostname.replace(/^www\./, ''); } catch { return ''; }
+      })
+      .filter(Boolean)
+      .slice(0, 5);
+    if (domains.length > 0) {
+      lines.push(`Официальные сайты: ${domains.join(', ')}.`);
+    }
+    lines.push('Не релевантно: криптомошенничество, гаджеты без бизнес-контекста, фан-контент.');
+
+    res.json({ prompt: lines.join('\n') });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
 
 router.put('/tags/:tagId', adminMiddleware, async (req, res) => {
   try {
@@ -999,6 +1085,9 @@ router.put('/tags/:tagId', adminMiddleware, async (req, res) => {
         typeof url === 'string' && !url.match(/^https?:\/\//) ? 'https://' + url : url
       );
     }
+    if (updates.proactive_rss && !updates.proactive_rss.match(/^https?:\/\//)) {
+      updates.proactive_rss = 'https://' + updates.proactive_rss;
+    }
 
     // Build SET clauses for flat columns
     const setClauses: string[] = [];
@@ -1014,6 +1103,20 @@ router.put('/tags/:tagId', adminMiddleware, async (req, res) => {
     if (updates.is_verified !== undefined) {
       setClauses.push(`is_verified = $${paramIdx++}`);
       params.push(updates.is_verified);
+    }
+
+    // ТЗ-256: плоские колонки proactive_* (не enriched_data)
+    if (updates.proactive_enabled !== undefined) {
+      setClauses.push(`proactive_enabled = $${paramIdx++}`);
+      params.push(updates.proactive_enabled);
+    }
+    if (updates.proactive_prompt !== undefined) {
+      setClauses.push(`proactive_prompt = $${paramIdx++}`);
+      params.push(updates.proactive_prompt === '' ? null : updates.proactive_prompt);
+    }
+    if (updates.proactive_rss !== undefined) {
+      setClauses.push(`proactive_rss = $${paramIdx++}`);
+      params.push(updates.proactive_rss === '' ? null : updates.proactive_rss);
     }
 
     // Direct keywords update (admin override)
@@ -1092,7 +1195,8 @@ router.put('/tags/:tagId', adminMiddleware, async (req, res) => {
 
     // Fetch updated row explicitly (SQLite does not support RETURNING * via db.run)
     const result = await query(`
-      SELECT tag_id, tag_name, tag_type, keywords, enriched_data, is_verified, created_at
+      SELECT tag_id, tag_name, tag_type, keywords, enriched_data, is_verified, created_at,
+             proactive_enabled, proactive_prompt, proactive_rss, proactive_last_run_at, proactive_last_found_at
       FROM user_defined_tags
       WHERE tag_id = $1
     `, [tagId]);
@@ -1162,6 +1266,11 @@ router.put('/tags/:tagId', adminMiddleware, async (req, res) => {
       geo_countries: ed.geo_countries || (ed.country ? [ed.country] : []),
       geo_regions: ed.geo_regions || [],
       geo_cities: ed.geo_cities || [],
+      proactive_enabled: updated.proactive_enabled === true || updated.proactive_enabled === 1,
+      proactive_prompt: updated.proactive_prompt || null,
+      proactive_rss: updated.proactive_rss || null,
+      proactive_last_run_at: updated.proactive_last_run_at || null,
+      proactive_last_found_at: updated.proactive_last_found_at || null,
     };
 
     // Any successful tag update may affect matching keywords.

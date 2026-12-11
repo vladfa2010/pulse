@@ -139,6 +139,7 @@ router.get('/', authMiddleware, async (req: AuthRequest, res) => {
     const userId = req.user!.userId;
     const showAll = req.query.all === 'true';     // ← true = ВСЕ по тегам (read + unread)
     const history = req.query.history === 'true';  // ← true = только ПРОЧИТАННЫЕ по тегам
+    const sourceFilter = req.query.source === 'proactive' ? " AND source = 'proactive'" : '';
     const page = parseInt(req.query.page as string) || 1;
     const limit = Math.min(parseInt(req.query.limit as string) || 50, 100);
     const offset = (page - 1) * limit;
@@ -216,7 +217,7 @@ router.get('/', authMiddleware, async (req: AuthRequest, res) => {
                 tag_impact, source_count, all_sources, fact_check_status, fact_check_result, slug,
                 NULL AS cluster_id, NULL AS cluster_size, NULL AS cluster_position, NULL AS cluster_last_seen_at, 0 AS cluster_growing, 0 AS cluster_pending
          FROM news
-         WHERE (${conditions})${readFilter}${exclSql}
+         WHERE (${conditions})${readFilter}${exclSql}${sourceFilter}
          AND ${timeFilter}
          ORDER BY published_at ${orderDir}
          LIMIT ? OFFSET ?`,
@@ -274,7 +275,7 @@ router.get('/', authMiddleware, async (req: AuthRequest, res) => {
          LEFT JOIN ranked r ON r.id = n.id
          JOIN (
            SELECT id FROM news
-           WHERE matched_tags && $1::text[]${pgReadFilter}${exclSql}
+           WHERE matched_tags && $1::text[]${pgReadFilter}${exclSql}${sourceFilter}
            AND ${timeFilter}
            -- TZ-7.4: (published_at + INTERVAL '0 seconds') вместо published_at.
            -- Значение идентично, но планировщик не может использовать idx_news_published_at
@@ -568,6 +569,7 @@ router.get('/tags/:tagId', async (req, res) => {
   try {
     const { tagId } = req.params;
     const timeFilter = timeFilterSql();
+    const sourceFilter = req.query.source === 'proactive' ? " AND source = 'proactive'" : '';
 
     let result;
     if (USE_SQLITE) {
@@ -576,7 +578,7 @@ router.get('/tags/:tagId', async (req, res) => {
                 tag_impact, source_count, all_sources, fact_check_status, fact_check_result, slug,
                 NULL AS cluster_id, NULL AS cluster_size, NULL AS cluster_position, NULL AS cluster_last_seen_at, 0 AS cluster_growing, 0 AS cluster_pending
          FROM news
-         WHERE matched_tags LIKE $1 AND ${timeFilter}
+         WHERE matched_tags LIKE $1${sourceFilter} AND ${timeFilter}
          ORDER BY published_at DESC
          LIMIT 50`,
         [`%"${tagId}"%`]
@@ -604,7 +606,7 @@ router.get('/tags/:tagId', async (req, res) => {
          FROM news n
          LEFT JOIN clusters c ON c.id = n.cluster_id
          LEFT JOIN ranked r ON r.id = n.id
-         WHERE n.matched_tags @> ARRAY[$1]::text[]
+         WHERE n.matched_tags @> ARRAY[$1]::text[]${sourceFilter}
          AND ${timeFilter}
          ORDER BY (n.published_at + INTERVAL '0 seconds') DESC
          LIMIT 50`,
@@ -627,6 +629,7 @@ router.get('/tags/:tagId/unread', authMiddleware, async (req: AuthRequest, res) 
     const { tagId } = req.params;
     const userId = req.user!.userId;
     const timeFilter = timeFilterSql();
+    const sourceFilter = req.query.source === 'proactive' ? " AND source = 'proactive'" : '';
     const unreadFilter = USE_SQLITE
       ? `AND NOT EXISTS (SELECT 1 FROM user_news_reads r WHERE r.user_id = $2 AND r.news_id = news.id)`
       : `AND NOT EXISTS (SELECT 1 FROM user_news_reads r WHERE r.user_id = $2 AND r.news_id = n.id)`;
@@ -638,7 +641,7 @@ router.get('/tags/:tagId/unread', authMiddleware, async (req: AuthRequest, res) 
                 tag_impact, source_count, all_sources, fact_check_status, fact_check_result, slug,
                 NULL AS cluster_id, NULL AS cluster_size, NULL AS cluster_position, NULL AS cluster_last_seen_at, 0 AS cluster_growing, 0 AS cluster_pending
          FROM news
-         WHERE matched_tags LIKE $1 AND ${timeFilter} ${unreadFilter}
+         WHERE matched_tags LIKE $1${sourceFilter} AND ${timeFilter} ${unreadFilter}
          ORDER BY published_at DESC
          LIMIT 50`,
         [`%"${tagId}"%`, userId]
@@ -663,7 +666,7 @@ router.get('/tags/:tagId/unread', authMiddleware, async (req: AuthRequest, res) 
          FROM news n
          LEFT JOIN clusters c ON c.id = n.cluster_id
          LEFT JOIN ranked r ON r.id = n.id
-         WHERE n.matched_tags @> ARRAY[$1]::text[]
+         WHERE n.matched_tags @> ARRAY[$1]::text[]${sourceFilter}
          AND ${timeFilter} ${unreadFilter}
          ORDER BY (n.published_at + INTERVAL '0 seconds') DESC
          LIMIT 50`,

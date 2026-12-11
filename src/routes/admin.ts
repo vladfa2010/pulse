@@ -105,6 +105,22 @@ import {
   isAdapterReady,
 } from '../services/calendarAdapters';
 
+import {
+  getProactiveSettings,
+  setProactiveSettings,
+  ProactiveValidationError,
+  PROACTIVE_SETTING_KEYS,
+  type ProactiveSettingsPatch,
+} from '../services/proactiveSettings';
+import {
+  runProactiveCycle,
+  getProactiveStatus,
+  isProactiveRunning,
+  ALL_PROACTIVE_DECISIONS,
+  FINDINGS_DECISIONS,
+} from '../services/proactiveEngine';
+import { acquireCronLock, releaseCronLock } from '../services/cron';
+
 const router = Router();
 const USE_SQLITE = process.env.USE_SQLITE === 'true';
 
@@ -113,6 +129,177 @@ const USE_SQLITE = process.env.USE_SQLITE === 'true';
 import { adminMiddleware } from '../middleware/admin';
 import { closedBucketsSince } from '../services/bucketTime'; // ТЗ-219 З7
 export { adminMiddleware };
+
+// ═══════════════════════════════════════════════════════════════════════════
+// ТЗ-256: Proactive engine — запуск, статус, настройки, статистика, журнал
+// ═══════════════════════════════════════════════════════════════════════════
+
+router.post('/proactive/run', adminMiddleware, async (_req, res) => {
+  try {
+    if (isProactiveRunning()) {
+      return res.status(409).json({ error: 'already_running', status: getProactiveStatus() });
+    }
+    const acquired = await acquireCronLock('proactive-engine');
+    if (!acquired) {
+      return res.status(409).json({ error: 'already_running', status: getProactiveStatus() });
+    }
+    void runProactiveCycle()
+      .catch((err: any) => console.error('[Proactive] manual run failed:', err?.message))
+      .finally(() => releaseCronLock('proactive-engine'));
+    res.status(202).json({ started: true, status: getProactiveStatus() });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.get('/proactive/status', adminMiddleware, (_req, res) => {
+  res.json(getProactiveStatus());
+});
+
+router.get('/proactive/settings', adminMiddleware, async (_req, res) => {
+  try {
+    const settings = await getProactiveSettings();
+    res.json({ settings });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.put('/proactive/settings', adminMiddleware, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const patch: ProactiveSettingsPatch = {};
+    for (const key of PROACTIVE_SETTING_KEYS) {
+      if (body[key] !== undefined) patch[key] = body[key];
+    }
+    const settings = await setProactiveSettings(patch);
+    console.log('[Proactive] settings updated', Object.keys(patch));
+    res.json({ ok: true, settings });
+  } catch (err: any) {
+    if (err instanceof ProactiveValidationError) {
+      return res.status(400).json({ error: err.message, field: err.field });
+    }
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.get('/proactive/stats', adminMiddleware, async (_req, res) => {
+  try {
+    const fmt = (d: Date) => USE_SQLITE ? d.toISOString().slice(0, 19).replace('T', ' ') : d.toISOString();
+    const cutoff7 = fmt(new Date(Date.now() - 7 * 86_400_000));
+    const cutoff30 = fmt(new Date(Date.now() - 30 * 86_400_000));
+    const findingsList = FINDINGS_DECISIONS.map((d) => `'${d}'`).join(',');
+
+    const [tagsRes, logRes, subsRes] = await Promise.all([
+      query(
+        `SELECT tag_id, tag_name, enriched_data, proactive_enabled, proactive_last_run_at, proactive_last_found_at
+         FROM user_defined_tags
+         ORDER BY proactive_enabled ${USE_SQLITE ? 'DESC' : 'DESC'},
+                  ${USE_SQLITE ? 'proactive_last_run_at IS NOT NULL,' : ''}
+                  proactive_last_run_at ASC ${USE_SQLITE ? '' : 'NULLS FIRST'},
+                  tag_name ASC`,
+      ),
+      query(
+        `SELECT tag_id,
+           SUM(CASE WHEN created_at > $1 AND decision IN (${findingsList}) THEN 1 ELSE 0 END) AS findings_7d,
+           SUM(CASE WHEN created_at > $1 AND decision = 'accepted' THEN 1 ELSE 0 END) AS accepted_7d,
+           AVG(CASE WHEN created_at > $1 AND score IS NOT NULL AND decision IN (${findingsList}) THEN score END) AS avg_score_7d,
+           SUM(CASE WHEN created_at > $1 AND decision = 'skipped_empty_query' THEN 1 ELSE 0 END) AS skipped_7d,
+           SUM(CASE WHEN decision IN (${findingsList}) THEN 1 ELSE 0 END) AS findings_30d,
+           SUM(CASE WHEN decision = 'accepted' THEN 1 ELSE 0 END) AS accepted_30d,
+           AVG(CASE WHEN score IS NOT NULL AND decision IN (${findingsList}) THEN score END) AS avg_score_30d,
+           SUM(CASE WHEN decision = 'skipped_empty_query' THEN 1 ELSE 0 END) AS skipped_30d
+         FROM proactive_log
+         WHERE created_at > $2
+         GROUP BY tag_id`,
+        [cutoff7, cutoff30],
+      ),
+      query(
+        `SELECT tag_id, COUNT(*) AS cnt FROM portfolios
+         WHERE is_frozen = ${USE_SQLITE ? '0' : 'FALSE'}
+         GROUP BY tag_id`,
+      ),
+    ]);
+
+    const logMap = new Map(logRes.rows.map((r: any) => [r.tag_id, r]));
+    const subsMap = new Map(subsRes.rows.map((r: any) => [r.tag_id, Number(r.cnt) || 0]));
+    const round1 = (v: unknown) => (v === null || v === undefined ? null : Math.round(Number(v) * 10) / 10);
+
+    const tags = tagsRes.rows.map((t: any) => {
+      let ticker: string | null = null;
+      try {
+        const ed = typeof t.enriched_data === 'string' ? JSON.parse(t.enriched_data) : t.enriched_data;
+        ticker = ed?.ticker || null;
+      } catch { /* ignore */ }
+      const l: any = logMap.get(t.tag_id) || {};
+      const f7 = Number(l.findings_7d) || 0;
+      const a7 = Number(l.accepted_7d) || 0;
+      const f30 = Number(l.findings_30d) || 0;
+      const a30 = Number(l.accepted_30d) || 0;
+      return {
+        tag_id: t.tag_id,
+        tag_name: t.tag_name,
+        ticker,
+        proactive_enabled: t.proactive_enabled === true || t.proactive_enabled === 1,
+        proactive_last_run_at: t.proactive_last_run_at || null,
+        proactive_last_found_at: t.proactive_last_found_at || null,
+        subscribers_count: subsMap.get(t.tag_id) || 0,
+        findings_7d: f7,
+        accepted_7d: a7,
+        accept_rate_7d: f7 > 0 ? Math.round((1000 * a7) / f7) / 10 : null,
+        avg_score_7d: round1(l.avg_score_7d),
+        skipped_7d: Number(l.skipped_7d) || 0,
+        findings_30d: f30,
+        accepted_30d: a30,
+        accept_rate_30d: f30 > 0 ? Math.round((1000 * a30) / f30) / 10 : null,
+        avg_score_30d: round1(l.avg_score_30d),
+        skipped_30d: Number(l.skipped_30d) || 0,
+      };
+    });
+
+    res.json({ tags });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.get('/proactive/log', adminMiddleware, async (req, res) => {
+  try {
+    const rawLimit = parseInt(String(req.query.limit ?? '50'), 10);
+    const limit = Number.isInteger(rawLimit) ? Math.min(Math.max(rawLimit, 1), 100) : 50;
+    const tagId = typeof req.query.tag_id === 'string' && req.query.tag_id.trim() ? req.query.tag_id.trim() : null;
+    const decision = typeof req.query.decision === 'string' && req.query.decision.trim() ? req.query.decision.trim() : null;
+
+    if (decision && !(ALL_PROACTIVE_DECISIONS as readonly string[]).includes(decision)) {
+      return res.status(400).json({ error: `Unknown decision: ${decision}` });
+    }
+
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (tagId) {
+      params.push(tagId);
+      clauses.push(`tag_id = $${params.length}`);
+    }
+    if (decision) {
+      params.push(decision);
+      clauses.push(`decision = $${params.length}`);
+    }
+    params.push(limit);
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+
+    const result = await query(
+      `SELECT created_at, tag_id, provider, query, found_url, found_title, decision, score, news_id, error, run_id
+       FROM proactive_log
+       ${where}
+       ORDER BY created_at DESC
+       LIMIT $${params.length}`,
+      params,
+    );
+    res.json({ entries: result.rows });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
 
 // GET /api/admin/users — list all users with payment totals
 router.get('/users', adminMiddleware, async (_req, res) => {

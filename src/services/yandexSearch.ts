@@ -9,6 +9,7 @@ export interface YandexSource {
   title: string;
   url: string;
   snippet: string;
+  date: string | null;
   engine: 'yandex_ru' | 'yandex_com';
 }
 
@@ -67,10 +68,17 @@ export async function yandexSearch(
       const url = doc.url || '';
       if (!url) continue;
 
+      const rawDate = typeof doc.date === 'string' && doc.date.trim()
+        ? doc.date.trim()
+        : (typeof doc.modtime === 'string' && /^\d+$/.test(doc.modtime.trim())
+          ? new Date(Number(doc.modtime.trim()) * 1000).toISOString()
+          : null);
+
       results.push({
         title: extractXmlText(doc.title),
         url,
         snippet: extractXmlText(doc.passages),
+        date: rawDate,
         engine: engineLabel,
       });
     }

@@ -1228,3 +1228,30 @@ export function startClubAuditCron(opts?: { isShuttingDown?: () => boolean }) {
   });
   console.log('[Cron] Club access audit scheduled daily at 10:07 UTC');
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// ТЗ-256, задача 3 — Proactive engine (проактивный поиск новостей по тегам)
+// ═══════════════════════════════════════════════════════════════════════════
+// Каждые 30 минут под рубильником PROACTIVE_ENABLED (по умолчанию выключен).
+// Общий cron-лок 'proactive-engine' разделяется с ручным запуском из админки.
+
+export function startProactiveCron(opts?: { isShuttingDown?: () => boolean }) {
+  if (process.env.PROACTIVE_ENABLED !== 'true') {
+    console.log('[Cron] Proactive engine disabled (PROACTIVE_ENABLED != true) — cron not scheduled');
+    return;
+  }
+  cron.schedule('*/30 * * * *', async () => {
+    if (opts?.isShuttingDown?.()) return;
+    const { runProactiveCycle } = await import('./proactiveEngine');
+    const acquired = await acquireCronLock('proactive-engine');
+    if (!acquired) return;
+    try {
+      await runProactiveCycle();
+    } catch (err: any) {
+      console.error('[Cron] Proactive cycle failed:', err.message);
+    } finally {
+      await releaseCronLock('proactive-engine');
+    }
+  });
+  console.log('[Cron] Proactive engine scheduled every 30 minutes');
+}

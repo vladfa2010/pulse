@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS subscription_plans (
   billing_frequency VARCHAR(20) NOT NULL DEFAULT 'monthly',
   yearly_discount INTEGER DEFAULT 0,
   tag_limit       INTEGER NOT NULL,
-  -- ТЗ-182: лимит клиентских портфелей (advisor_clients); -1 = без лимита
+  -- ТЗ-182: лимит клиентских портфелей (advisor_clients), -1 = без лимита
   portfolio_limit INTEGER NOT NULL DEFAULT 0,
   features        JSONB NOT NULL DEFAULT '{}',
   display_order   INTEGER NOT NULL DEFAULT 0,
@@ -83,7 +83,7 @@ CREATE TABLE IF NOT EXISTS users (
 );
 
 -- ТЗ-157: уникальность username (case-insensitive) — свежие инсталляции
--- получают индекс сразу; на существующих базах — миграция users_username_lower_unique_idx.
+-- получают индекс сразу, на существующих базах — миграция users_username_lower_unique_idx.
 CREATE UNIQUE INDEX IF NOT EXISTS users_username_lower_idx ON users (LOWER(username));
 
 -- ============================================================
@@ -1071,3 +1071,33 @@ CREATE TABLE IF NOT EXISTS llm_usage (
 CREATE INDEX IF NOT EXISTS idx_llm_usage_created ON llm_usage (created_at);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_provider ON llm_usage (provider);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_task ON llm_usage (task);
+
+-- ============================================================
+-- 29. Proactive engine (ТЗ-256 v12)
+-- ============================================================
+ALTER TABLE user_defined_tags
+  ADD COLUMN IF NOT EXISTS proactive_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+  ADD COLUMN IF NOT EXISTS proactive_prompt TEXT,
+  ADD COLUMN IF NOT EXISTS proactive_rss TEXT,
+  ADD COLUMN IF NOT EXISTS proactive_last_run_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS proactive_last_found_at TIMESTAMPTZ;
+
+CREATE TABLE IF NOT EXISTS proactive_log (
+  id           UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  run_id       UUID NOT NULL,
+  tag_id       VARCHAR(50) NOT NULL,
+  provider     VARCHAR(20) NOT NULL,
+  query        TEXT,
+  found_url    TEXT,
+  found_title  TEXT,
+  decision     VARCHAR(30) NOT NULL,
+  score        INTEGER,
+  news_id      UUID,
+  error        TEXT,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_proactive_log_tag ON proactive_log(tag_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_proactive_log_run ON proactive_log(run_id);
+CREATE INDEX IF NOT EXISTS idx_proactive_log_created ON proactive_log(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_news_url_normalized ON news(url_normalized);
+CREATE INDEX IF NOT EXISTS idx_news_proactive_published ON news(published_at DESC) WHERE source = 'proactive';

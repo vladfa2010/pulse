@@ -78,7 +78,7 @@ import { startVirusScanSweeper } from './services/education/virusScan'; // ТЗ-
 import { initEducationSeoBootHeal } from './services/education/seoRebuild'; // ТЗ-164: heal пропавших SEO-файлов после ручной заливки dist
 import { mediaGuard } from './services/storage/media';       // ТЗ-100 v15: отдача файлов /media
 import { apiLimiter, authLimiter, webhookLimiter, forgotPasswordLimiter, passwordResetFlowLimiter, promoValidateLimiter, adminLimiter, checkRateLimit, ogRenderLimiter } from './middleware/rateLimit';
-import { startCron, startHeatmapFreezeCron, startClusteringCron, startTopicsNamingCron, startEducationMatchCron, startAnalyzeNewsCron, startKnowledgeGraphCron, startMcpCron, startViralityCron, startSourceStatsCron, startMcpSecurityCron, startClubAuditCron, startLessonReviewCron, startLessonTodoRemindersCron } from './services/cron';   // startCron (RSS) отключен (TZ_REMOVE_DUPLICATE_RSS_CRON); heatmap freeze — TZ-49; clustering — ТЗ-92 (флаг CLUSTERING_ENABLED); topics naming — ТЗ-115 (флаг TOPICS_ENABLED); education match catch-up — ТЗ-103 (флаг EDUCATION_MATCH_ENABLED); analyze news — ТЗ-150 задача 7 (без флага); knowledge graph — ТЗ-107 v3 (флаг EDUCATION_GRAPH_ENABLED); MCP-обслуживание — ТЗ-183 Задача 5; virality analytics — ТЗ-185; source stats daily — ТЗ-186; MCP security daily — ТЗ-190; club access audit — TZ-197-club; lesson todo reminders — ТЗ-251
+import { startCron, startHeatmapFreezeCron, startClusteringCron, startTopicsNamingCron, startEducationMatchCron, startAnalyzeNewsCron, startKnowledgeGraphCron, startMcpCron, startViralityCron, startSourceStatsCron, startMcpSecurityCron, startClubAuditCron, startLessonReviewCron, startLessonTodoRemindersCron, startProactiveCron } from './services/cron';   // startCron (RSS) отключен (TZ_REMOVE_DUPLICATE_RSS_CRON); heatmap freeze — TZ-49; clustering — ТЗ-92 (флаг CLUSTERING_ENABLED); topics naming — ТЗ-115 (флаг TOPICS_ENABLED); education match catch-up — ТЗ-103 (флаг EDUCATION_MATCH_ENABLED); analyze news — ТЗ-150 задача 7 (без флага); knowledge graph — ТЗ-107 v3 (флаг EDUCATION_GRAPH_ENABLED); MCP-обслуживание — ТЗ-183 Задача 5; virality analytics — ТЗ-185; source stats daily — ТЗ-186; MCP security daily — ТЗ-190; club access audit — TZ-197-club; lesson todo reminders — ТЗ-251
 import { mountMcp } from './mcp/index'; // ТЗ-183 Задача 1: транспорт /mcp (streamable HTTP, токены)
 import { startMcpCounterFlush } from './mcp/counters'; // ТЗ-185 Задача 1: requests_count, flush раз в минуту
 import { startMcpSecurityFlush } from './mcp/securityStats'; // ТЗ-190: счётчики безопасности /mcp, flush раз в минуту
@@ -983,6 +983,57 @@ app.post('/migrate-lms', async (req, res) => {
         results.push(`OK: ${stmt.trim().substring(0, 60)}`);
       } catch (e: any) {
         // Игнорируем «already exists» — объект создан ранее (идемпотентность)
+        if (!e.message?.includes('already exists')) {
+          results.push(`WARN: ${e.message?.substring(0, 100)}`);
+        }
+      }
+    }
+
+    res.json({ success: true, applied: results.length, details: results });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// POST /migrate-proactive?secret=KEY — Proactive engine (ТЗ-256 v12, Задача 1)
+// Применяет src/migrations/proactive_v1.sql (PostgreSQL). Идемпотентна.
+// CONCURRENTLY-индексы выполняются по одному statement через pool.query (autocommit).
+// ═══════════════════════════════════════════════════════════════════════════
+app.post('/migrate-proactive', async (req, res) => {
+  const secret = req.headers['x-trigger-secret'] || req.query.secret;
+  if (secret !== CRON_SECRET_KEY) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+
+  if (USE_SQLITE) {
+    return res.json({ skipped: true, message: 'SQLite mode: proactive schema is created by migrations' });
+  }
+
+  try {
+    const fs = await import('fs');
+    const path = await import('path');
+    const sqlPath = path.join(__dirname, 'migrations', 'proactive_v1.sql');
+    if (!fs.existsSync(sqlPath)) {
+      return res.status(500).json({ error: `proactive_v1.sql not found at ${sqlPath}` });
+    }
+
+    const sql = fs.readFileSync(sqlPath, 'utf-8');
+    const cleaned = sql
+      .split('\n')
+      .map((l: string) => {
+        const i = l.indexOf('--');
+        return i >= 0 ? l.slice(0, i) : l;
+      })
+      .join('\n');
+    const statements = cleaned.split(';').filter((s: string) => s.trim());
+    const results: string[] = [];
+
+    for (const stmt of statements) {
+      try {
+        await query(stmt + ';');
+        results.push(`OK: ${stmt.trim().substring(0, 60)}`);
+      } catch (e: any) {
         if (!e.message?.includes('already exists')) {
           results.push(`WARN: ${e.message?.substring(0, 100)}`);
         }
@@ -4573,6 +4624,15 @@ async function start() {
     { sql: `ALTER TABLE notification_settings ADD COLUMN IF NOT EXISTS digest_frequency VARCHAR(10) DEFAULT '1h'`, name: 'digest_frequency' },
     { sql: `ALTER TABLE notification_settings ADD COLUMN IF NOT EXISTS web_push_enabled BOOLEAN DEFAULT TRUE`, name: 'web_push_enabled' },
     { sql: `ALTER TABLE user_defined_tags ADD COLUMN IF NOT EXISTS enriched_data JSONB`, name: 'enriched_data' },
+    { sql: `ALTER TABLE user_defined_tags ADD COLUMN IF NOT EXISTS proactive_enabled BOOLEAN NOT NULL DEFAULT FALSE`, name: 'proactive_enabled' },
+    { sql: `ALTER TABLE user_defined_tags ADD COLUMN IF NOT EXISTS proactive_prompt TEXT`, name: 'proactive_prompt' },
+    { sql: `ALTER TABLE user_defined_tags ADD COLUMN IF NOT EXISTS proactive_rss TEXT`, name: 'proactive_rss' },
+    { sql: `ALTER TABLE user_defined_tags ADD COLUMN IF NOT EXISTS proactive_last_run_at TIMESTAMPTZ`, name: 'proactive_last_run_at' },
+    { sql: `ALTER TABLE user_defined_tags ADD COLUMN IF NOT EXISTS proactive_last_found_at TIMESTAMPTZ`, name: 'proactive_last_found_at' },
+    { sql: `CREATE TABLE IF NOT EXISTS proactive_log (id UUID PRIMARY KEY, run_id UUID NOT NULL, tag_id VARCHAR(50) NOT NULL, provider VARCHAR(20) NOT NULL, query TEXT, found_url TEXT, found_title TEXT, decision VARCHAR(30) NOT NULL, score INTEGER, news_id UUID, error TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT ${_SQL_NOW})`, name: 'proactive_log' },
+    { sql: `CREATE INDEX IF NOT EXISTS idx_proactive_log_tag ON proactive_log(tag_id, created_at DESC)`, name: 'idx_proactive_log_tag' },
+    { sql: `CREATE INDEX IF NOT EXISTS idx_proactive_log_run ON proactive_log(run_id)`, name: 'idx_proactive_log_run' },
+    { sql: `CREATE INDEX IF NOT EXISTS idx_proactive_log_created ON proactive_log(created_at DESC)`, name: 'idx_proactive_log_created' },
     { sql: `ALTER TABLE notification_settings ADD COLUMN IF NOT EXISTS last_digest_sent TIMESTAMP`, name: 'last_digest_sent' },
     { sql: `ALTER TABLE notification_settings ADD COLUMN IF NOT EXISTS digest_email VARCHAR(255)`, name: 'digest_email' },
     { sql: `ALTER TABLE notification_settings ADD COLUMN IF NOT EXISTS email_digest_enabled BOOLEAN DEFAULT FALSE`, name: 'email_digest_enabled' },
@@ -5153,7 +5213,7 @@ END $$`,
 
   // News Processor: initialize needs_translation for existing articles (all → FALSE, only new articles get TRUE)
   try {
-    await query(`UPDATE news SET needs_translation = FALSE WHERE needs_translation IS NULL OR needs_translation = TRUE`);
+    await query(`UPDATE news SET needs_translation = FALSE WHERE (needs_translation IS NULL OR needs_translation = TRUE) AND sentiment_source IS NOT NULL`);
     console.log('[DB] Migration: initialized needs_translation = FALSE for existing articles');
   } catch (e: any) {
     console.log('[DB] Migration needs_translation warning:', e.message);
@@ -5439,6 +5499,7 @@ END $$`,
       startKnowledgeGraphCron({ isShuttingDown: () => shuttingDown }); // ТЗ-107 v3: граф знаний ежедневно 04:50 МСК, флаг EDUCATION_GRAPH_ENABLED
       startMcpCron({ isShuttingDown: () => shuttingDown }); // ТЗ-183 Задача 5: MCP-обслуживание ежедневно 06:20 МСК (аудит 90д, чистка токенов, ротация)
       startViralityCron({ isShuttingDown: () => shuttingDown }); // ТЗ-185: аналитика виральности ежедневно 05:30 МСК (после topics-нейминга)
+      startProactiveCron({ isShuttingDown: () => shuttingDown }); // ТЗ-256: проактивный поиск по тегам каждые 30 мин, флаг PROACTIVE_ENABLED
       startSourceStatsCron({ isShuttingDown: () => shuttingDown }); // ТЗ-186: срезы эффективности источников ежедневно 05:40 МСК (после виральности)
       startMcpSecurityCron({ isShuttingDown: () => shuttingDown }); // ТЗ-190: оценка безопасности /mcp ежедневно 06:40 МСК (базовая линия, алертинг)
       startClubAuditCron({ isShuttingDown: () => shuttingDown }); // TZ-197-club: аудит доступа в канал «Клуб» ежедневно 10:07 UTC (после subscription-крона)
