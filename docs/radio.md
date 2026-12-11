@@ -42,7 +42,11 @@ Finam: тикеры из активных тегов портфеля)** ✅.
 | Hotfix `3fe6938`: парсер снимает `<think>/<answer>` (MiniMax-M2.5 — reasoning-модель) | ✅ на проде | 2026-09-24 |
 | ТЗ-59 префетч mp3 диалога + конвейер с единым кешем (0 мс между репликами) | ✅ на проде (frontend `0c80ce4`) | 2026-09-25 |
 | ТЗ-61 TTS `speech-02-hd` → `speech-2.8-hd` через env `MINIMAX_TTS_MODEL` | ✅ на проде (backend `77bc128`) | 2026-09-25 |
-| ТЗ-61.5 (опц.) sound tags `<#N#>` паузы в диалоге | ⬜ бэклог | — |
+| ТЗ-61.5 sound tags `<#N#>` паузы (`<#0.5#>` в гостевом CTA `greeting.ts`; защищены от санитайзера в ТЗ-256) | ✅ на проде | 2026-12-11 |
+| ТЗ-251/ТЗ-253 виральность и каскады в эфире (`viralAdapter.ts`, сворачивание кластеров, `cascade-chart`) | ✅ на проде | 2026-12-04…06 |
+| ТЗ-254 пометка «прочитано» по факту старта звука (`audio.play()` / `utterance.onstart`), `isCustom` не помечает | ✅ на проде | 2026-12-06 |
+| ТЗ-256 живое открытие эфира: IMOEX (`/api/market/index-quote`), сводки каскадов в приветствии, бакеты, санитайзер чисел/ссылок (`ttsSanitizer.ts`), `plural.ts`, TLS Минцифры для MOEX ISS | ✅ на проде (backend `be71f18`, frontend `7a4c8f6`) | 2026-12-11 |
+| ТЗ-257 sentinel-бакет «Вчера» (`older`) исключён из шага «Пока вас не было» | ✅ на проде (frontend `99de7d8`) | 2026-12-11 |
 
 ## Матрица переключателей (ТЗ-46)
 
@@ -130,14 +134,22 @@ pulse-backend
    5. Ошибка/нет env → null → 204 (сервис никогда не бросает)
         ▼
 [фронт] RadioPage
-   1. marketCached появился → fetchMarketDialog() → стейт marketDialog
-   2. через 5 сек: префетч (C) — Promise.all всех реплик в mp3Cache
-      (голоса из /api/radio/config, темп = speech.rate, pitch при
-      одинаковых голосах +2 — ключи совпадают с плеером)
-   3. ▶ Эфир → шаг 2 speakCustom('Саммари: диалог', segments)
+   1. Префетчи на mount: marketCached → fetchMarketDialog() → через 5 сек
+      префетч (C) реплик в mp3Cache; fetchIndexQuote() (IMOEX);
+      fetchTodayCascadesGreeting() (утро 5–12 / вечер 18–24); fetchViralTop()
+   2. ▶ Эфир → startBroadcast() ставит в очередь шаги (ТЗ-256/ТЗ-257):
+      Приветствие → IMOEX (если доступен) → ближайшее событие календаря →
+      «Пока вас не было» (бакеты night/morning/day/evening, без older) →
+      Саммари рынка (диалог → plain → молчит) → Виральность (за последние
+      сутки) → Персональное саммари → топ непрочитанных → Повестка дня
+      (или «Сегодня событий в вашем календаре нет»)
         ▼
-[озвучка] useSpeech.speakSegment() по каждому сегменту
-   1. конвейер (B): следующий сегмент догружается в mp3Cache,
+[озвучка] useSpeech: enqueue / speakCustom
+   0. Санитайзер (ТЗ-256): sanitizeForTts(text) — годы/целые ≥100/дробные
+      прописью, удаление URL и markdown-ссылок, срез висячих предлогов;
+      <#0.5#>, тикеры с латиницей, №, HH:MM и DD.MM.YYYY сохраняются.
+      Выполняется ДО makeKey — Minimax и browser-фолбэк получают один текст.
+   1. speakSegment(): конвейер (B) — следующий сегмент догружается в mp3Cache,
       пока играет текущий
    2. loadMp3(text, voice, speed, pitch) — cache hit → 0 мс,
       miss → POST /api/radio/tts
@@ -145,9 +157,13 @@ pulse-backend
       (MINIMAX_TTS_MODEL, дефолт speech-2.8-hd, env — ТЗ-61)
    4. Blob mp3 → Audio.play(); guest = presenter_female (+2 полутона
       если голоса совпадают), host = presenter_male
-   5. Ошибки: 503 radio_service_disabled → стоп эфира + заглушка;
+   5. Пометка «прочитано» (ТЗ-254): только по факту старта звука
+      (play() resolved / utterance.onstart) и только для новостей
+      (!entry.isCustom); после последнего сегмента записи — entry.onComplete?.()
+      (архивация озвученных бакетов, ТЗ-256)
+   6. Ошибки: 503 radio_service_disabled → стоп эфира + заглушка;
       503 tts_not_configured → фолбэк на браузерный синтез;
-      502 → сегмент пропускается, очередь идёт
+      502 → сегмент пропускается, очередь идёт; reject play() → пауза без пометки
 ```
 
 Ключевые кеши и их границы:
@@ -156,10 +172,13 @@ pulse-backend
 |---|---|---|---|
 | Сводка рынка | бэк in-memory | 6ч10м | recreate контейнера (до warm-up 3 мин + ~50 мин генерации) |
 | Диалог (JSON сегментов) | бэк in-memory | 6ч30м | recreate; генерится кроном сводки (`primeMarketDialog`), стохастическая перегенерация после протухания TTL |
+| IMOEX `/api/market/index-quote` | бэк in-memory + фронт `indexAdapter` | 60 с | по TTL; ошибка ISS не кэшируется на фронте |
+| Каскады 24h для радио | бэк `/market/cascades` (60 с) + фронт `viralAdapter` (60 с) | 60 с | по TTL; общий кэш для топа виральности, сводки в приветствии и утреннего фолбэка |
 | mp3 сегментов (бэк) | бэк in-memory | 24ч | лениво при cacheGet; `POST /clear` из админки |
-| mp3 сегментов (фронт) | браузер in-memory (Map) | сессия | LRU 64; непереживает reload |
+| mp3 сегментов (фронт) | браузер in-memory (Map) | сессия | LRU 64; ключ = sanitizeForTts(text)+voice+speed+pitch; непереживает reload |
 
 Отказоустойчивость (каждый шаг деградирует, ничего не падает):
+MOEX ISS недоступен/ошибка TLS → 502 → шаг IMOEX молча пропускается;
 204/ошибка диалога → plain-монолог кэша крона → нет кэша крона → шаг 2 молчит,
 остальные шаги эфира идут. Minimax TTS недоступен → браузерный синтез →
 голосовой движок недоступен → текст на экране.
@@ -486,8 +505,7 @@ fallback). Payload:
 
 Репо `pulse-frontend`. Всё радио-специфичное — под `src/lib/radio/`, `src/types/radio.ts`,
 `src/hooks/useRadio*`, `src/pages/RadioPage.tsx`. Роут `/radio` (lazy-чанк) в App.tsx.
-Пункты «Радио» в NavBar/Footer временно убраны (коммит `f6b3f21` pulse-frontend,
-2026-09-22) — тестирование по прямой ссылке `/radio`; возврат в меню — отдельным решением.
+Пункт «Радио» присутствует в основном меню `Navbar.tsx`; в `Footer.tsx` скрыт.
 
 ### Адаптеры (`src/lib/radio/`)
 
@@ -543,32 +561,40 @@ fallback). Payload:
   (`SummaryBar isLoggedIn`). Кнопка «Войти» — в шапке (не блок).
 - **Авторизован без тегов** → заглушка «Радио молчит» + CTA в `/portfolio`
   (настройки тегов) + «послушать общее саммари» (`GET /api/user/summary-global`).
-- **Лента:** baseFeed = `GET /api/news` (`useQuery(['radio','feed'])`, staleTime 2 мин)
-  + liveItems из SSE. Склейка: live сверху, дедуп по id через `seenIdsRef`,
+- **Лента:** baseFeed = `GET /api/news` (`useQuery(['radio','feed'])`, staleTime 30 с)
+  + liveItems из SSE; из того же ответа читается `buckets` для шага «Пока вас не было»
+  (ТЗ-256/257). Склейка: live сверху, дедуп по id через `seenIdsRef`,
   лимит 40 (`MAX_FEED`). Свежая SSE-новость подсвечивается 4 с (`FRESH_HIGHLIGHT_MS`,
   периодическая чистка setInterval 1 с).
 - **Карточка** (`RadioCard`): score-чип цветом — ≥8.5 красный, ≥7 жёлтый, иначе серый;
   при score = 0 чипа нет. Чип «ПЕРЕПЕЧАТКА ×N» при `source_count > 1`. Блок
   «Что это значит»: абзацы `sentiment_reasoning` + строки `buildImpactLines()`,
-  пустые поля не рендерятся. Кнопка «▶ слушать» → `onEntryStart`.
-- **Прочитанность:** `handleEntryStart(id)` — оптимистично в `readIds` +
-  `POST /api/news/:id/read` (body `{}` — сигнатура `api.post(path, body)` требует
-  body), при ошибке revert. После успешного POST — дебаунс-инвалидация
-  `['radio','feed']` (1 с, ТЗ-50), плюс рефетч ленты по focus окна и
-  `staleTime` 30 с — счётчик «непрочитано» в плеере не залипает на старом
-  значении. Прочитанные выпадают из ленты мгновенно. Скип после
-  старта тоже считается прочитанным — v1 без opt-out (RADIO.md §3.1).
+  пустые поля не рендерятся. Кнопка «▶ слушать» ставит карточку в очередь.
+- **Прочитанность (ТЗ-254 + ТЗ-251):** пометка происходит **по факту старта звука**,
+  а не при входе в очередь: `useSpeech` вызывает `onEntryStart(item)` один раз на
+  запись после `audio.play()` resolved (Minimax) или `utterance.onstart` (browser).
+  `speakCustom` (`isCustom: true` — приветствие, саммари, бакеты, календарь) новости
+  не помечает; отклонённый `play()` ставит паузу без пометки. `handleEntryStart(id)`
+  собирает `idsToMark` — саму новость + все новости того же `clusterId` из ленты
+  (свёрнутый каскад не оставляет перепечатки непрочитанными), оптимистично пишет в
+  `readIds` + `POST /api/news/:id/read` для каждого id, при ошибке — revert.
+  После успешного POST — дебаунс-инвалидация `['radio','feed']` и `['tagUnreadCounts']`
+  (1 с, ТЗ-50/ТЗ-260), плюс рефетч ленты по focus окна и `staleTime` 30 с.
+  Прочитанные выпадают из ленты мгновенно.
 - **`scorePhrase(score)`** (экспорт) — «Оценка N из десяти», `null` при 0;
   переиспользует голосовой движок ТЗ-44.
 
 ### Гейты и деплой фронта
 
-`npx vitest run` (127 тестов, из них 22 радио) + `npm run build` (tsc + vite).
-Прод-сборка строго по DEPLOYMENT.md: sed-патч 4 файлов на `pulse.inside-trade.ru` →
-`VITE_TOPICS_ENABLED=true npm run build` → проверка `grep -c onrender = 0` и
-инлайна флага (`isTopicsEnabled("true")` в чанке CascadesPage) →
-`git checkout --` патча → `COPYFILE_DISABLE=1 tar` → scp → на сервере
-`rm -rf /opt/pulse/frontend/dist/assets` + распаковка поверх.
+Перед коммитом: `npx tsc --noEmit` + `npx vitest run src/` (на 2026-12-11 — **814 тестов
+в 97 файлах**, из них **137** в `src/lib/radio/` и `useSpeech.marking.tz254.test.ts`).
+Прод-деплой на VPS — скриптом `/opt/pulse/update-frontend.sh` по `DEPLOYMENT.md`:
+сборка в Docker `node:20` (`tsc && vite build && patch-build-meta && seo-prerender`
+с `VITE_TOPICS_ENABLED=true`), rsync в `/opt/pulse/frontend/dist`, маркер
+`.built-commit`, recreate `pulse-backend` (RW-моунт для SEO) и post-deploy проверки
+(chunk hash, отсутствие `onrender`, `/api/health`, SEO dist mount). Ручной sed-патч
+и tar/scp не используются. Android APK собирается GitHub Actions
+(`.github/workflows/android-release.yml`) при пуше в `main` с bump версии.
 
 ## Голосовой движок и UI эфира (ТЗ-44, в проде)
 
@@ -583,6 +609,9 @@ fallback). Payload:
 onend/onerror) с устаревшей генерацией выходят молча. Ревью-правило: любое
 «упрощение» колбэков — блокер (ТЗ-44 §5).
 
+- **Санитайзер (ТЗ-256):** все сегменты (`enqueue` и `speakCustom`) проходят
+  `sanitizeForTts()` при постановке в очередь — до `loadMp3`/`makeKey` и до
+  браузерного `SpeechSynthesisUtterance`.
 - **Minimax-ветка** — `POST /api/radio/tts` через `lib/radio/ttsApi.ts`
   (`serverTTS`), ключ в браузере не существует. Провайдер и голоса ролей —
   из серверного конфига. Пауза/резюме — `audioRef.pause/play`.
@@ -595,34 +624,46 @@ onend/onerror) с устаревшей генерацией выходят мо�
   5-минутного кэша фронта продолжало бы звучать браузерным голосом.
   Различие по телу ответа: `RadioTtsError.message` несёт серверный `error`-код.
 - **502 tts_upstream** → сегмент пропускается, очередь продолжается.
-- **skip = вся новость** (не сегмент) — зафиксировано поведение прототипа.
+- **skip = вся новость** (не сегмент) — зафиксировано поведение прототипа;
+  `onComplete` при skip/stopAll не вызывается.
 - `enqueue(item, label, mode)` дедупит по id карточки; hard cap очереди
-  `MAX_QUEUE = 30` (ТЗ-47: warn + drop при переполнении — новости не встают
-  быстрее, чем юзер слушает); `speakCustom(label,
-  segments)` — саммари/приветствие; reasoning для режима «мысли» строится
-  через `buildReflectReasoning()` (ТЗ-43) на момент постановки в очередь.
+  `MAX_QUEUE = 30` (ТЗ-47: warn + drop при переполнении); `speakCustom(label,
+  segments, onComplete?)` — саммари/приветствие/бакеты (пустой `segments`
+  игнорируется; `onComplete` вызывается один раз после последнего сегмента,
+  ТЗ-256); reasoning для режима «мысли» строится через `buildReflectReasoning()`
+  (ТЗ-43) на момент постановки в очередь.
 - Браузерная ветка: RU-голоса (auto = первый/второй русский), при общем
   голосе на обе роли аналитик тембром ниже (pitch 0.82); пауза/резюме —
   `speechSynthesis.pause/resume`.
 
 ### Режимы и тексты (`lib/radio/`)
 
+- `plural.ts` (ТЗ-256) — единая русская плюрализация (`pluralRu`, `pluralSources`,
+  `unreadWord`, `percentWordForIndex` и др.); `scripts.ts` реэкспортирует `pluralSources`.
+- `ttsSanitizer.ts` (ТЗ-256) — текстовый санитайзер чисел/годов/дробных и ссылок
+  перед TTS (без SSML).
 - `scripts.ts` — `buildSegments(item, mode, reflectReasoning)`:
   text (1 сегмент) / reflect (новость + reasoning) / podcast (5 сегментов,
   host+guest; открывающая реплика по bucket-у score ≥8.5/≥7/иное; «Размышление. »
   срезается из реплики аналитика). `scorePhrase` — «Оценка N и N из десяти»
-  (8.5 → «8 и 5»), score = 0 → фразы нет. Реплики ведущего 1:1 прототип.
-- `greeting.ts`, `sound.ts`, `share.ts` — порты без правок (beepCritical
-  вызывается при score ≥ 8.5; шеринг — navigator.share, фолбэк буфер).
+  (8.5 → «8 и 5»), score = 0 → фразы нет. При `text === title` или пустом `text`
+  заголовок читается один раз (ТЗ-256); при `clusterGrowing` — префикс
+  «Сюжет развивается прямо сейчас: ».
+- `greeting.ts` — `buildGreeting(unreadCount, pickedCount, d, isLoggedIn, moodOverride?)`
+  (ТЗ-256: плюрализация, связка «P главных из U», сводка каскадов вместо MOOD
+  утром/вечером), `sound.ts`, `share.ts`.
 - `summary.ts` — клиентский фолбэк, когда LLM-эндпоинты недоступны:
-  buildPersonalSummary / buildMarketSummary / buildQuotesSegments. Сюжетность =
-  `!reprint` (storyKey в Pulse нет). Заодно исправлена инверсия лидер/аутсайдер
-  прототипа (лидер = max changePct).
-- `config.ts` — локальный конфиг `pulse-radio-config-v1`: blocks (7),
-  threshold, newsPace, broadcastLimit, summaryTopN. Удалено по ТЗ-44:
-  minimaxKey, userTags, voiceProvider, minimax-голоса, дефолтные режимы.
-- `calendarAdapter.ts` дополнен `buildCalendarSegments` / `nextEventLine`
-  (голосовые строки календаря; в прототипе жили в lib/calendar.ts).
+  buildPersonalSummary (различение причин пустоты, без смешанных ординалов),
+  buildMarketSummary (прогноз по темпу `accumulatedMs`), buildQuotesSegments
+  («к закрытию вчерашнего дня», ТЗ-256). Сюжетность = `!reprint`.
+- `viralAdapter.ts` (ТЗ-251/253/256) — общий 60-с кэш `/market/cascades?window=24h`,
+  топ виральности («за последние сутки»), `fetchTodayCascadesGreeting()` для приветствия.
+- `adapters/indexAdapter.ts` (ТЗ-256) и `adapters/bucketsAdapter.ts` (ТЗ-256/257) —
+  шаги IMOEX и «Пока вас не было» (без `older`).
+- `config.ts` — локальный конфиг `pulse-radio-config-v1`: blocks (8, включая `viral`),
+  threshold, newsPace, broadcastLimit, summaryTopN.
+- `calendarAdapter.ts` — `adaptCalendarToday`, `buildCalendarSegments` (пустой
+  календарь проговаривается, ТЗ-256) / `nextEventLine` (ближайшее событие после IMOEX).
 
 ### Компоненты (`components/radio/`, 10 шт.)
 
@@ -716,13 +757,20 @@ SettingsPanel, ТЗ-49; **дефолт вкл с 2026-09-23** — решение
   `/api/market/watchlist-quotes`).
 - Прямой вызов Minimax из фронта (`lib/minimax.ts` прототипа не переносится).
 
-## Сценарии эфира (контракт для ТЗ-43/44)
+## Сценарии эфира (актуальный контракт: ТЗ-53/57/251/254/256/257)
 
-1. **Запуск (ТЗ-53):** приветствие → общее саммари рынка (**ТЗ-57:** диалог
-   host+guest через Minimax chat, fallback на plain text) → персональное саммари
-   (без интересов — пропуск) → топ непрочитанных по убыванию score (лимит
-   5/8/12, без новостей из саммари) → полный календарь. Анонс «эфир · N из M» —
-   только визуальный label плеера.
+1. **Запуск:** приветствие (время суток; утром 5–12 / вечером 18–24 — сводка каскадов
+   с 00:00 МСК вместо MOOD; «P главных из U непрочитанных» или «зачитаю все») →
+   IMOEX (`/api/market/index-quote`, при сбое молча пропускается) → ближайшее событие
+   календаря (`nextEventLine`) → бакеты «Пока вас не было» (только night/morning/day/evening,
+   без `older`; архивация по `onComplete` после озвучки) → общее саммари рынка
+   (**ТЗ-57:** диалог host+guest через Minimax chat, fallback на plain text кэша) →
+   «Самое обсуждаемое за последние сутки» (виральность, при включённом блоке) →
+   персональное саммари (без интересов — пропуск) → топ непрочитанных по убыванию score
+   (после коллапса каскадов, лимит `broadcastLimit` 5/8/12, без новостей из саммари) →
+   полный календарь (при пустом — «Сегодня событий в вашем календаре нет.»).
+   Анонс «эфир · N из M» — только визуальный label плеера. Подробный разбор —
+   в разделе «Живое открытие эфира и контекстность реплик — ТЗ-256» в конце документа.
 2. **Фон:** SSE-новость по тегам → подсветка 4 с + пилик (≥8.5 — тройной) →
    авточтение при юзерском `blocks.autoRead` (ТЗ-46; дефолт вкл с 2026-09-23;
    кулдаун 30 с после запуска эфира).
@@ -1238,10 +1286,11 @@ UnreadCountContext вообще.
 - DEPLOYMENT.md — env-таблица (`MINIMAX_API_KEY`), правила установки ключей.
 - ARCHITECTURE.md §Real-time Updates (SSE) — payload `news` и история фикса.
 - RADIO.md (пакет радио) — продуктовый контекст и сценарии.
-- `docs/market-data.md` — единый market-провайдер Finam (TTL-кэши, алиасы
-  MOEX→MISX/NASDAQ→XNGS/NYSE→XNYS); watchlist ТЗ-56 стоит на нём.
-- ТЗ-42/43/44/45/46/47/49/50/53/54/55/56, REVIEW_RADIO_TZ42_V31 — исходные
-  ТЗ и вердикт техлида; `TZ-56_RADIO_WATCHLIST_FINAM_2026-09-23.md` — ТЗ и аудит.
+- `docs/market-data.md` — market-провайдеры Finam (watchlist ТЗ-56, алиасы
+  MOEX→MISX/NASDAQ→XNGS/NYSE→XNYS) и MOEX ISS (`/api/market/index-quote` ТЗ-256,
+  TLS-агент с корнем Минцифры для MOEX ISS и крона Sentiment Index).
+- ТЗ-42…61, 251/253/254/255/256/257 (выполненные ТЗ — в `сделанные тз/` у владельца;
+  разделы по ТЗ-251…257 — в конце этого документа), REVIEW_RADIO_TZ42_V31.
 - Прототип-донор `radio-app/` — песочница, в прод не переносится целиком
   (переносятся 10 компонентов, useSpeech с genRef, greeting/scripts/share/sound/
   summary/config — карта в ТЗ-44 задача 3).
