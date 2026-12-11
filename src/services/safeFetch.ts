@@ -12,8 +12,10 @@
  */
 import dns from 'dns';
 import net from 'net';
+import tls from 'tls';
 import http from 'http';
 import https from 'https';
+import { RUSSIAN_TRUSTED_CA_PEM } from './market/russianTrustedCa';
 
 export type SafeFetchErrorCode =
   | 'invalid_url'
@@ -159,6 +161,7 @@ function requestOnce(
         },
         lookup,
         servername: net.isIP(target.hostname.replace(/^\[|\]$/g, '')) ? undefined : target.hostname,
+        ca: [...tls.rootCertificates, RUSSIAN_TRUSTED_CA_PEM],
       } as https.RequestOptions,
       (res) => {
         const status = res.statusCode || 0;
