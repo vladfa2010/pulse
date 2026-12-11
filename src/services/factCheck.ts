@@ -164,7 +164,8 @@ export async function createFactCheckJob(newsId: string, userId: string): Promis
       `INSERT INTO fact_check_jobs (news_id, user_id, status, attempts)
        VALUES ($1, $2, 'queued', 0)
        ON CONFLICT (news_id, user_id) DO UPDATE
-         SET status = 'queued', attempts = 0, error_message = NULL, next_retry_at = NULL, updated_at = ${nowSql()}
+         SET status = 'queued', attempts = 0, error_message = NULL, next_retry_at = NULL,
+             created_at = ${nowSql()}, result_seen_at = NULL, locked_at = NULL, updated_at = ${nowSql()}
        RETURNING id`,
       [newsId, userId]
     );
@@ -438,7 +439,7 @@ async function kimiChat(
   throw lastError;
 }
 
-function parseFactCheckResult(raw: any): FactCheckResultV4 | null {
+export function parseFactCheckResult(raw: any): FactCheckResultV4 | null {
   if (!raw) return null;
   if (typeof raw === 'string') {
     try { return JSON.parse(raw); } catch { return null; }

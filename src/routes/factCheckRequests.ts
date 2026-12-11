@@ -37,6 +37,8 @@ import {
   getRequestById,
   getCheckedNewsById,
   getLatestNewsJobError,
+  getUserNewsJob,
+  isLatestJobFailed,
   listPublicFeed,
   listMyChecks,
   parseResultJson,
@@ -259,6 +261,19 @@ router.get('/:id', authMiddleware, async (req: AuthRequest, res) => {
     if (!request) {
       const news = await getCheckedNewsById(req.params.id);
       if (news && news.fact_check_status === 'checked' && news.fact_check_result) {
+        const userJob = await getUserNewsJob(news.id, userId);
+        if (isLatestJobFailed(news, userJob)) {
+          return res.json({
+            id: news.id,
+            kind: 'news',
+            title: news.title_ru || news.title_original || 'Без названия',
+            url: news.url || null,
+            status: 'failed',
+            result: null,
+            error_message: userJob?.error_message ?? null,
+            created_at: news.created_at,
+          });
+        }
         return res.json({
           id: news.id,
           kind: 'news',

@@ -458,6 +458,7 @@ export async function initSQLiteSchema(): Promise<void> {
       max_attempts INTEGER NOT NULL DEFAULT 3,
       next_retry_at TEXT,
       locked_at TEXT,
+      result_seen_at TEXT,
       created_at TEXT DEFAULT (datetime('now')),
       updated_at TEXT DEFAULT (datetime('now')),
       UNIQUE(news_id, user_id)
@@ -466,6 +467,7 @@ export async function initSQLiteSchema(): Promise<void> {
     CREATE INDEX IF NOT EXISTS idx_fact_check_jobs_status ON fact_check_jobs(status);
     CREATE INDEX IF NOT EXISTS idx_fact_check_jobs_news_id ON fact_check_jobs(news_id);
     CREATE INDEX IF NOT EXISTS idx_fact_check_jobs_user_id ON fact_check_jobs(user_id);
+    CREATE INDEX IF NOT EXISTS idx_fc_jobs_user_unseen ON fact_check_jobs (user_id, created_at DESC) WHERE result_seen_at IS NULL;
 
     CREATE TABLE IF NOT EXISTS fact_check_sessions (
       id TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(16)))),

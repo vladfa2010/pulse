@@ -718,6 +718,7 @@ CREATE TABLE IF NOT EXISTS fact_check_jobs (
   attempts      INTEGER NOT NULL DEFAULT 0,
   max_attempts  INTEGER NOT NULL DEFAULT 3,
   next_retry_at TIMESTAMPTZ,
+  result_seen_at TIMESTAMPTZ,
   created_at    TIMESTAMPTZ DEFAULT NOW(),
   updated_at    TIMESTAMPTZ DEFAULT NOW(),
   UNIQUE(news_id, user_id)
@@ -726,6 +727,7 @@ CREATE TABLE IF NOT EXISTS fact_check_jobs (
 CREATE INDEX IF NOT EXISTS idx_fact_check_jobs_status ON fact_check_jobs(status);
 CREATE INDEX IF NOT EXISTS idx_fact_check_jobs_news_id ON fact_check_jobs(news_id);
 CREATE INDEX IF NOT EXISTS idx_fact_check_jobs_user_id ON fact_check_jobs(user_id);
+CREATE INDEX IF NOT EXISTS idx_fc_jobs_user_unseen ON fact_check_jobs (user_id, created_at DESC) WHERE result_seen_at IS NULL;
 
 
 -- ============================================================

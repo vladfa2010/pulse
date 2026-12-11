@@ -32,6 +32,7 @@ import { markAllNewsAsRead, timeFilterSql } from '../services/newsReads';
 import { getBucketArticles } from '../services/bucketArticles'; // ТЗ-224: полный список бакета
 import { buildBuckets, exclusionPredicate } from '../services/newsBuckets'; // ТЗ-218
 import { markBucketRead, archiveAllBuckets } from '../services/bucketRead'; // ТЗ-218
+import { listPendingFactChecks } from '../services/factCheckRequests'; // ТЗ-271
 import type { BucketKey } from '../services/bucketTime';
 import { embedBatch } from '../services/embeddings';
 import { SEARCH_COURSES_ENABLED, SEARCH_LESSONS_ENABLED } from '../config/courseSearch';
@@ -152,14 +153,31 @@ router.get('/', authMiddleware, async (req: AuthRequest, res) => {
       [userId]
     );
     const tagIds = portfolioResult.rows.map(r => r.tag_id);
+    const unreadMode = !showAll && !history;
+
+    // ТЗ-271: готовые проверки заказавшего пользователя — только unread, стр. 1.
+    // Запускаем до return пустого портфеля (юзер без тегов тоже видит плашки)
+    // и параллельно с buildBuckets / выборкой новостей / COUNT(*).
+    const pendingFcPromise: Promise<any[]> = unreadMode && page === 1
+      ? listPendingFactChecks(userId).catch((err: any) => {
+          console.error('[News] factcheck_pending error:', err.message);
+          return [];
+        })
+      : Promise.resolve([]);
 
     if (tagIds.length === 0) {
-      return res.json({ articles: [], total: null, page, hasMore: false, buckets: [] });
+      return res.json({
+        articles: [],
+        total: null,
+        page,
+        hasMore: false,
+        buckets: [],
+        factcheck_pending: await pendingFcPromise,
+      });
     }
 
     // ТЗ-218: бакеты «Пока вас не было» — только unread-режим, первая страница.
     // Режимы all/history/global и page>1 — байт-в-байт прежние.
-    const unreadMode = !showAll && !history;
     const bucketCtx = unreadMode && page === 1
       ? await buildBuckets(userId, tagIds)
       : { buckets: [], exclude: [] as Array<{ start: Date | null; end: Date }> };
@@ -312,6 +330,7 @@ router.get('/', authMiddleware, async (req: AuthRequest, res) => {
       page,
       hasMore,
       buckets: bucketCtx.buckets,
+      factcheck_pending: await pendingFcPromise,
     });
   } catch (err: any) {
     console.error('[News] Feed error:', err.message, err.stack?.substring(0, 200));
@@ -336,6 +355,13 @@ router.post('/read-all', authMiddleware, async (req: AuthRequest, res) => {
     // ТЗ-218: заодно архивируем все закрытые непросмотренные бакеты + sentinel «Вчера»
     await archiveAllBuckets(userId).catch((err: any) =>
       console.error('[News] Read-all bucket archive error:', err.message)
+    );
+    // ТЗ-271: «Прочитать всё» сжигает и плашки готовых проверок
+    await query(
+      `UPDATE fact_check_jobs SET result_seen_at = ${nowSql()} WHERE user_id = $1 AND result_seen_at IS NULL`,
+      [userId]
+    ).catch((err: any) =>
+      console.error('[News] Read-all fact-check seen error:', err.message)
     );
     console.log(`[News] Read-all: user=${userId} marked=${marked}`);
     res.json({ success: true, marked });

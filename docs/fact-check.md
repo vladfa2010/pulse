@@ -455,3 +455,21 @@ $4/M, web-search $0.005/вызов) и `computeCostUsd()`. Метер
 Если у пользователя не подключён соответствующий канал (Telegram-бот или email) или отключена ячейка `fact_check`/`канал`, отправка пропускается.
 
 Telegram-отправка использует `sendTelegramMessage(..., 'MarkdownV2')`.
+
+## Готовый результат в «Непрочитанном» на главной (ТЗ-271)
+
+Заказанная пользователем проверка новости после завершения появляется первой в карусели «Это вы ещё не видели» на главной (только unread-режим, `page === 1`; в «Вся лента» и «Общую ленту» не переезжает). Просмотренность результата хранится отдельно от прочитанности новости (`user_news_reads`): прочитанная новость ≠ просмотренный результат.
+
+- **Схема (`fact_check_jobs`)**: колонка `result_seen_at TIMESTAMPTZ NULL` (boot-миграция `fc_jobs_result_seen_at`) и partial index `idx_fc_jobs_user_unseen (user_id, created_at DESC) WHERE result_seen_at IS NULL`. Порог жизни плашки — 7 дней от `j.created_at`.
+- **Перезаказ (`createFactCheckJob`)**: `ON CONFLICT (news_id, user_id) DO UPDATE` обновляет `created_at = NOW()`, сбрасывает `result_seen_at = NULL` и `locked_at = NULL`. Это открывает новый 7-дневный цикл плашки и чинит учёт перезаказа в часовой квоте `checkRateLimit`.
+- **Отметка просмотра `POST /api/news/:id/fact-check/seen`** (auth, без Premium-гейта — результат виден всем):
+  - нет job'а текущего пользователя по `news_id` → `404 { error: 'Проверка не найдена' }`;
+  - `result_seen_at IS NOT NULL` → `{ ok: true, already: true, news_id }`;
+  - иначе проставляет `result_seen_at`/`updated_at = NOW()` → `{ ok: true, news_id }`.
+- **Выборка в `GET /api/news`**: поле `factcheck_pending` (максимум 3 элемента) возвращается только при `!all && !history && page === 1`, запускается параллельно с `buildBuckets`/выборкой новостей и работает даже при пустом портфеле тегов. В `unread-count` плашки не входят. Лёгкий payload без полного `fact_check_result`:
+  - `done` + `news.fact_check_status='checked'` + валидный V4 (`version=4`, без `error`, есть `assessment`) → `{ kind: 'factcheck', news_id, title, slug, status: 'checked', score, label, ordered_at }`;
+  - `failed` (включая падение перепроверки успешной новости, если `j.updated_at >= result.checked_at`) → `{ kind: 'factcheck', news_id, title, slug, status: 'failed', ordered_at }`.
+  - SQL берёт `LIMIT 10`, фильтрация V1–V3/битых результатов и `.slice(0, 3)` — после парсинга. Сравнение дат в SQLite идёт через `julianday(...)` (строковое сравнение `' '` vs `'T'` запрещено).
+- **`POST /api/news/read-all`** («Прочитать всё») дополнительно проставляет `result_seen_at = NOW()` всем непросмотренным job'ам пользователя (fail-soft с логом, ответ без новых полей).
+- **Приоритет `failed` по свежести (`isLatestJobFailed`)**: падение job'а пользователя перекрывает кэш `checked` только если `job.updated_at >= result.checked_at` (или `checked_at` отсутствует). Если после сбоя пользователя A новость успешно проверил пользователь B (`checked_at > jobA.updated_at`), в `GET /api/fact-check/:id` и `GET /api/fact-check/my` (`listMyChecks`) пользователь A видит свежий `checked`-результат, а не «вечный failed». При активном `failed` оба метода отдают `status: 'failed'`, `result: null`, `error_message` job'а.
+- **Тесты**: `USE_SQLITE=true npx ts-node --transpile-only src/tests/factcheckPending.tz271.test.ts`.

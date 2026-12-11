@@ -31,7 +31,7 @@ import axios from 'axios';
 import crypto from 'crypto';
 import { query } from '../config/db';
 import { nowSql } from '../utils/nowSql';
-import { runFactCheckPipelineV4, getEmitter, FactCheckResultV4 } from './factCheck';
+import { runFactCheckPipelineV4, getEmitter, parseFactCheckResult, FactCheckResultV4 } from './factCheck';
 import { chat } from './llm/client';
 import { listAdapters, getAdapter, resolveActiveAdapter } from './llm/registry';
 
@@ -412,6 +412,119 @@ export async function getLatestNewsJobError(newsId: string): Promise<string | nu
   return result.rows[0]?.error_message ?? null;
 }
 
+// ТЗ-271: SQLite хранит 'YYYY-MM-DD HH:MM:SS' в UTC без суффикса — без 'Z'
+// new Date() трактует строку как локальную таймзону процесса.
+function toUtcMs(raw: any): number | null {
+  if (raw == null || raw === '') return null;
+  if (raw instanceof Date) {
+    const ms = raw.getTime();
+    return Number.isNaN(ms) ? null : ms;
+  }
+  const s = String(raw).trim();
+  const iso = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(s) ? `${s.replace(' ', 'T')}Z` : s;
+  const ms = new Date(iso).getTime();
+  return Number.isNaN(ms) ? null : ms;
+}
+
+export async function getUserNewsJob(newsId: string, userId: string): Promise<any | null> {
+  const result = await query(
+    `SELECT status, error_message, updated_at FROM fact_check_jobs WHERE news_id = $1 AND user_id = $2`,
+    [newsId, userId]
+  );
+  return result.rows[0] || null;
+}
+
+// Падение job'а юзера побеждает кэш checked только если после сбоя новость
+// не была успешно проверена повторно (например, другим пользователем).
+export function isLatestJobFailed(
+  newsRow: { fact_check_status?: string | null; fact_check_result?: any },
+  jobRow: { status?: string | null; updated_at?: any } | null | undefined
+): boolean {
+  if (jobRow?.status !== 'failed') return false;
+  if (newsRow.fact_check_status !== 'checked' || !newsRow.fact_check_result) return true;
+  const parsed = parseFactCheckResult(newsRow.fact_check_result);
+  const checkedMs = toUtcMs(parsed?.checked_at);
+  if (checkedMs === null) return true;
+  const jobMs = toUtcMs(jobRow.updated_at);
+  if (jobMs === null) return false;
+  return jobMs >= checkedMs;
+}
+
+export interface PendingFactCheck {
+  kind: 'factcheck';
+  news_id: string;
+  title: string;
+  slug: string | null;
+  status: 'checked' | 'failed';
+  score?: number | null;
+  label?: string | null;
+  ordered_at: any;
+}
+
+export async function listPendingFactChecks(userId: string): Promise<PendingFactCheck[]> {
+  const cutoffSql = USE_SQLITE ? "datetime('now', '-7 days')" : "NOW() - INTERVAL '7 days'";
+  const checkedAtSql = USE_SQLITE
+    ? "json_extract(n.fact_check_result, '$.checked_at')"
+    : "NULLIF(n.fact_check_result->>'checked_at', '')::timestamptz";
+  const notOlderSql = USE_SQLITE
+    ? "julianday(j.updated_at) >= julianday(json_extract(n.fact_check_result, '$.checked_at'))"
+    : "j.updated_at >= NULLIF(n.fact_check_result->>'checked_at', '')::timestamptz";
+
+  // LIMIT 10 → slice(0, 3) после парсинга: битые/старые V1–V3 результаты
+  // не должны вытеснять валидные плашки из тройки.
+  const result = await query(
+    `SELECT n.id AS news_id, n.title_ru, n.title_original, n.slug,
+            j.status AS job_status, j.created_at AS ordered_at, j.updated_at AS job_updated_at,
+            n.fact_check_status, n.fact_check_result
+     FROM fact_check_jobs j JOIN news n ON n.id = j.news_id
+     WHERE j.user_id = $1 AND j.result_seen_at IS NULL
+       AND j.created_at >= ${cutoffSql}
+       AND (
+         (j.status = 'failed' AND (
+           n.fact_check_status <> 'checked'
+           OR n.fact_check_result IS NULL
+           OR ${checkedAtSql} IS NULL
+           OR ${notOlderSql}
+         ))
+         OR (j.status = 'done' AND n.fact_check_status = 'checked' AND n.fact_check_result IS NOT NULL)
+       )
+     ORDER BY j.created_at DESC
+     LIMIT 10`,
+    [userId]
+  );
+
+  const items: PendingFactCheck[] = [];
+  for (const row of result.rows) {
+    const title = row.title_ru || row.title_original || '';
+    if (row.job_status === 'failed') {
+      items.push({
+        kind: 'factcheck',
+        news_id: row.news_id,
+        title,
+        slug: row.slug || null,
+        status: 'failed',
+        ordered_at: row.ordered_at,
+      });
+    } else if (row.job_status === 'done') {
+      const parsed = parseFactCheckResult(row.fact_check_result);
+      if (parsed?.version === 4 && !parsed?.error && parsed?.assessment) {
+        items.push({
+          kind: 'factcheck',
+          news_id: row.news_id,
+          title,
+          slug: row.slug || null,
+          status: 'checked',
+          score: parsed.assessment.credibility_score ?? null,
+          label: parsed.assessment.credibility_label ?? null,
+          ordered_at: row.ordered_at,
+        });
+      }
+    }
+    if (items.length >= 3) break;
+  }
+  return items;
+}
+
 // Оставлено для v2 (публикация проверок). В v1 не вызывается — PATCH /:id/visibility
 // отвечает заглушкой 403 visibility_locked (§7.6).
 export async function setRequestVisibility(_id: string, _isPublic: boolean): Promise<void> {
@@ -469,7 +582,8 @@ export async function listMyChecks(userId: string, limit: number, offset: number
     ),
     query(
       `SELECT n.id AS news_id, n.title_ru, n.url, n.fact_check_status, n.fact_check_result,
-              j.status AS job_status, j.created_at AS job_created_at
+              j.status AS job_status, j.error_message AS job_error_message,
+              j.created_at AS job_created_at, j.updated_at AS job_updated_at
        FROM fact_check_jobs j JOIN news n ON n.id = j.news_id
        WHERE j.user_id = $1
        ORDER BY j.created_at DESC LIMIT $2`,
@@ -489,15 +603,19 @@ export async function listMyChecks(userId: string, limit: number, offset: number
       is_public: r.is_public === true || r.is_public === 1,
       created_at: r.created_at,
     })),
-    ...jobs.rows.map((j: any) => ({
-      kind: 'news',
-      id: j.news_id,
-      title: j.title_ru || '',
-      url: j.url || null,
-      status: j.fact_check_status === 'checked' ? 'checked' : j.job_status,
-      result: parseResultJson(j.fact_check_result),
-      created_at: j.job_created_at,
-    })),
+    ...jobs.rows.map((j: any) => {
+      const failedLatest = isLatestJobFailed(j, { status: j.job_status, updated_at: j.job_updated_at });
+      return {
+        kind: 'news',
+        id: j.news_id,
+        title: j.title_ru || '',
+        url: j.url || null,
+        status: failedLatest ? 'failed' : (j.fact_check_status === 'checked' ? 'checked' : j.job_status),
+        result: failedLatest ? null : parseResultJson(j.fact_check_result),
+        error_message: failedLatest ? (j.job_error_message ?? null) : null,
+        created_at: j.job_created_at,
+      };
+    }),
   ];
 
   items.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());

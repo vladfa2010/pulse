@@ -4685,6 +4685,9 @@ async function start() {
     // ТЗ-205: маркер атомарного захвата job'а воркером (FOR UPDATE SKIP LOCKED).
     // CHECK не трогаем — маркер в отдельной колонке, диалект-нейтрально.
     { sql: `ALTER TABLE fact_check_jobs ADD COLUMN IF NOT EXISTS locked_at ${USE_SQLITE ? 'TEXT' : 'TIMESTAMPTZ'}`, name: 'fact_check_jobs_locked_at' },
+    // ТЗ-271: просмотр результата заказавшим пользователем (плашки в «Непрочитанном»)
+    { sql: `ALTER TABLE fact_check_jobs ADD COLUMN IF NOT EXISTS result_seen_at ${USE_SQLITE ? 'TEXT' : 'TIMESTAMPTZ'} NULL`, name: 'fc_jobs_result_seen_at' },
+    { sql: `CREATE INDEX IF NOT EXISTS idx_fc_jobs_user_unseen ON fact_check_jobs (user_id, created_at DESC) WHERE result_seen_at IS NULL`, name: 'idx_fc_jobs_user_unseen' },
     // ТЗ-207: разбивка токенов по этапам pipeline (учёт стоимости фактчека)
     { sql: `ALTER TABLE fact_check_sessions ADD COLUMN IF NOT EXISTS tokens_breakdown_json ${USE_SQLITE ? 'TEXT' : 'JSONB'}`, name: 'fc_sessions_tokens_breakdown_json' },
     // ТЗ-207: дедупликация дневного алерта бюджета — максимум 1 алерт/UTC-сутки

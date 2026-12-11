@@ -206,6 +206,37 @@ router.get('/:id/fact-check/stream', async (req: AuthRequest, res) => {
   }
 });
 
+// POST /api/news/:id/fact-check/seen — результат просмотрен заказавшим (ТЗ-271).
+// Отдельный флаг от user_news_reads: прочитанная новость ≠ просмотренный результат.
+router.post('/:id/fact-check/seen', async (req: AuthRequest, res) => {
+  try {
+    const newsId = req.params.id.toLowerCase();
+    const userId = req.user!.userId;
+
+    // SELECT перед UPDATE: в SQLite rowCount у UPDATE всегда 0.
+    const existing = await query(
+      `SELECT result_seen_at FROM fact_check_jobs WHERE news_id = $1 AND user_id = $2`,
+      [newsId, userId]
+    );
+    if (existing.rows.length === 0) {
+      return res.status(404).json({ error: 'Проверка не найдена' });
+    }
+    if (existing.rows[0].result_seen_at != null) {
+      return res.json({ ok: true, already: true, news_id: newsId });
+    }
+
+    await query(
+      `UPDATE fact_check_jobs SET result_seen_at = ${nowSql()}, updated_at = ${nowSql()}
+       WHERE news_id = $1 AND user_id = $2 AND result_seen_at IS NULL`,
+      [newsId, userId]
+    );
+    res.json({ ok: true, news_id: newsId });
+  } catch (err: any) {
+    console.error('[FactCheckRoute] seen error:', err.message);
+    res.status(500).json({ error: 'Failed to mark fact-check as seen' });
+  }
+});
+
 // POST /api/news/:id/fact-check/share — многоразовая шеринговая ссылка (ТЗ-209).
 // Создавать может любой авторизованный (результат внутри платформы виден всем,
 // включая Free). Мягкая квота: 20 активных ссылок на пользователя. Ссылка без
