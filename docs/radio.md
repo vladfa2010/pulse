@@ -49,6 +49,7 @@ Finam: тикеры из активных тегов портфеля)** ✅.
 | ТЗ-257 sentinel-бакет «Вчера» (`older`) исключён из шага «Пока вас не было» | ✅ на проде (frontend `99de7d8`) | 2026-12-11 |
 | ТЗ-258 warm-start прелоад стартовых сегментов эфира (≤ 4 mp3 в `mp3Cache` в idle до первого ▶; `openingBlock.ts`, `getMinimaxVoiceParams`) | ✅ на проде | 2026-12-11 |
 | ТЗ-261 одно приветствие на эфир: диалог сводки (`radioPodcast.ts`) и персональное саммари (`summary.ts`) начинаются сразу с темы, без `helloWord` | ✅ на проде | 2026-12-13 |
+| ТЗ-259 качество речи гостя: свои формулировки состояния/счётчика в `buildGreeting`, новый CTA с `<#0.5#>`, гостевые котировки, кнопка «◉ моё саммари» открыта гостю (`buildGuestPersonalSummary`, без 401 `/user/summary`) | ✅ на проде | 2026-12-13 |
 
 ## Матрица переключателей (ТЗ-46)
 
@@ -556,11 +557,14 @@ fallback). Payload:
 
 ### Страница (`src/pages/RadioPage.tsx`)
 
-- **Гость (ТЗ-64)** → полноценный общий эфир без login-gate: приветствие
-  (с гостевым CTA из `buildGreeting`), диалог сводки, календарь.
-  Персональное деградирует само: feed/tags/SSE-guarded по isLoggedIn,
-  watchlist при `false` = INITIAL без запросов, «◉ моё саммари» скрыт
-  (`SummaryBar isLoggedIn`). Кнопка «Войти» — в шапке (не блок).
+- **Гость (ТЗ-64, ТЗ-259)** → полноценный общий эфир без login-gate: приветствие
+  (`buildGreeting` без «у вас N непрочитанных»: «Смотрю без персонализации…» при N=0 или
+  «Собрал N новостей…» при N>0 + гостевой CTA с `<#0.5#>`), диалог сводки, календарь.
+  Feed/tags/SSE guarded по `isLoggedIn`, watchlist при `false` = INITIAL без запросов.
+  Кнопка «◉ моё саммари» видна гостю (`SummaryBar`): `/user/summary` не вызывается —
+  `buildGuestPersonalSummary` даёт общую картину при непустой ленте или CTA «Персональное
+  саммари доступно после входа…» при пустой. Пустые котировки (`buildQuotesSegments(…, false)`)
+  озвучивают CTA «Наблюдение за активами — после входа…». Кнопка «Войти» — в шапке (не блок).
 - **Авторизован без тегов** → заглушка «Радио молчит» + CTA в `/portfolio`
   (настройки тегов) + «послушать общее саммари» (`GET /api/user/summary-global`).
 - **Лента:** baseFeed = `GET /api/news` (`useQuery(['radio','feed'])`, staleTime 30 с)
@@ -588,9 +592,10 @@ fallback). Payload:
 
 ### Гейты и деплой фронта
 
-Перед коммитом: `npx tsc --noEmit` + `npx vitest run src/` (на 2026-12-13 — **867 тестов
-в 105 файлах**, из них **151** в `src/lib/radio/`, `useSpeech.marking.tz254.test.ts`
-и `radioWarmStart.tz258.test.tsx`; тест `radioTz256.test.ts` детерминирован по дате/TZ).
+Перед коммитом: `npx tsc --noEmit` + `npx vitest run src/` (на 2026-12-13 — **876 тестов
+в 107 файлах**, из них **158** в `src/lib/radio/`, `useSpeech.marking.tz254.test.ts`,
+`radioWarmStart.tz258.test.tsx` и `summaryBar.tz259.test.tsx`; тест `radioTz256.test.ts`
+детерминирован по дате/TZ).
 Прод-деплой на VPS — скриптом `/opt/pulse/update-frontend.sh` по `DEPLOYMENT.md`:
 сборка в Docker `node:20` (`tsc && vite build && patch-build-meta && seo-prerender`
 с `VITE_TOPICS_ENABLED=true`), rsync в `/opt/pulse/frontend/dist`, маркер
