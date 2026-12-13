@@ -7,7 +7,7 @@
  */
 
 import http from 'http';
-import { buildProactiveQuery, isFreshEnough, parseEnrichedData } from '../services/proactiveEngine';
+import { buildProactiveQuery, isFreshEnough, isHttpSuccess, parseEnrichedData } from '../services/proactiveEngine';
 import { isPrivateIp, isBlockedDomain, safeFetch, requestOnce, SafeFetchError } from '../services/safeFetch';
 import { isValidFeedXml } from '../services/rssFetcher';
 import { setProactiveSettings, ProactiveValidationError } from '../services/proactiveSettings';
@@ -66,6 +66,12 @@ async function main() {
     check('date=null проходит к гейту', isFreshEnough(null, 7));
     check('NaN-дата проходит к гейту', isFreshEnough('не дата', 7));
     check('maxAgeDays=0 выключает фильтр возраста', isFreshEnough('2020-01-01', 0));
+  }
+
+  // ─── 2.1. isHttpSuccess (не-2xx при пробе → rejected_unreachable) ────────
+  {
+    check('HTTP 200 и 204 — успех', isHttpSuccess(200) && isHttpSuccess(204));
+    check('HTTP 301/404/500 — не успех (не идут на платный гейт)', !isHttpSuccess(301) && !isHttpSuccess(404) && !isHttpSuccess(500));
   }
 
   // ─── 3. SSRF: isPrivateIp ────────────────────────────────────────────────
@@ -173,6 +179,10 @@ async function main() {
         deadlineAt: Date.now() + 2000, readBody: true, maxBodyBytes: 10_000,
       });
       check('requestOnce читает валидное тело', okRes.status === 200 && (okRes.body || '').includes('<title>ok</title>'));
+      const notFoundRes = await requestOnce(new URL(`http://127.0.0.1:${port}/missing`), resolved, {
+        deadlineAt: Date.now() + 2000, readBody: false, maxBodyBytes: 10_000,
+      });
+      check('HTTP-проба 404 возвращает status=404 без throw → отсекается через isHttpSuccess', notFoundRes.status === 404 && !isHttpSuccess(notFoundRes.status));
 
       await expectSafeError(
         'requestOnce обрывает slow-drip по общему дедлайну',

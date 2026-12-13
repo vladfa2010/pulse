@@ -142,6 +142,10 @@ export function isFreshEnough(dateStr: string | null | undefined, maxAgeDays: nu
   return ts >= Date.now() - maxAgeDays * 86_400_000;
 }
 
+export function isHttpSuccess(status: number): boolean {
+  return status >= 200 && status < 300;
+}
+
 async function writeLog(entry: LogEntry): Promise<void> {
   await query(
     `INSERT INTO proactive_log (id, run_id, tag_id, provider, query, found_url, found_title, decision, score, news_id, error)
@@ -410,11 +414,16 @@ async function processFinding(
       return 'rejected';
     }
 
-    await safeFetch(finding.url, {
+    const probe = await safeFetch(finding.url, {
       blockedDomains: ctx.settings.blockedDomains,
       timeoutMs: 10_000,
       readBody: false,
     });
+    // §2.3: не-2xx без редиректа — rejected_unreachable, на платный гейт не отправляем
+    if (!isHttpSuccess(probe.status)) {
+      await writeLog({ ...baseLog, decision: 'rejected_unreachable', error: `HTTP ${probe.status}` });
+      return 'rejected';
+    }
 
     if (ctx.shouldStop?.()) return 'rejected';
     const urlNormalized = normalizeUrl(finding.url);
