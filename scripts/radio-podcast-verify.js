@@ -8,6 +8,7 @@ const {
   parseDialogResponse,
   invalidatePodcastCache,
   logRadioPodcastConfig,
+  SYSTEM_PROMPT,
 } = require('../dist/services/radioPodcast');
 
 let passed = 0;
@@ -88,4 +89,13 @@ ok('hotfix: <answer>-обёртка снимается', () => {
   assert.deepStrictEqual(r, [{ role: 'host', text: 'OK' }]);
 });
 
-console.log(`[verify] radioPodcast: ${passed}/11 OK`);
+// ТЗ-261: диалог звучит в середине эфира — промпт не должен требовать приветствий
+ok('ТЗ-261: SYSTEM_PROMPT без приветствий и представлений гостя', () => {
+  assert.ok(!SYSTEM_PROMPT.includes('короткое приветствие'), 'старая инструкция приветствия удалена');
+  assert.ok(!SYSTEM_PROMPT.includes('приветствие в ответ ("'), 'старая инструкция ответного приветствия удалена');
+  assert.ok(SYSTEM_PROMPT.includes('без приветствий и представлений'), 'есть запрет приветствий у host');
+  assert.ok(SYSTEM_PROMPT.includes('сразу переход к первой теме'), 'guest сразу переходит к теме');
+  assert.ok(SYSTEM_PROMPT.includes('Михаил') && SYSTEM_PROMPT.includes('Татьяна'), 'имена ведущих сохранены');
+});
+
+console.log(`[verify] radioPodcast: ${passed}/12 OK`);
