@@ -50,6 +50,7 @@ Finam: тикеры из активных тегов портфеля)** ✅.
 | ТЗ-258 warm-start прелоад стартовых сегментов эфира (≤ 4 mp3 в `mp3Cache` в idle до первого ▶; `openingBlock.ts`, `getMinimaxVoiceParams`) | ✅ на проде | 2026-12-11 |
 | ТЗ-261 одно приветствие на эфир: диалог сводки (`radioPodcast.ts`) и персональное саммари (`summary.ts`) начинаются сразу с темы, без `helloWord` | ✅ на проде | 2026-12-13 |
 | ТЗ-259 качество речи гостя: свои формулировки состояния/счётчика в `buildGreeting`, новый CTA с `<#0.5#>`, гостевые котировки, кнопка «◉ моё саммари» открыта гостю (`buildGuestPersonalSummary`, без 401 `/user/summary`) | ✅ на проде | 2026-12-13 |
+| ТЗ-260 (2026-12-11, гостевой эфир) новости гостя из публичного `GET /api/news/global` (`['radio','feed','global']`), реальный счётчик N в приветствии, очередь по score/кластерам; гостю не шлются `POST /news/:id/read` и `GET /user/summary-global` | ✅ на проде | 2026-12-13 |
 
 ## Матрица переключателей (ТЗ-46)
 
@@ -557,21 +558,27 @@ fallback). Payload:
 
 ### Страница (`src/pages/RadioPage.tsx`)
 
-- **Гость (ТЗ-64, ТЗ-259)** → полноценный общий эфир без login-gate: приветствие
-  (`buildGreeting` без «у вас N непрочитанных»: «Смотрю без персонализации…» при N=0 или
-  «Собрал N новостей…» при N>0 + гостевой CTA с `<#0.5#>`), диалог сводки, календарь.
-  Feed/tags/SSE guarded по `isLoggedIn`, watchlist при `false` = INITIAL без запросов.
+- **Гость (ТЗ-64, ТЗ-259, ТЗ-260 от 2026-12-11)** → полноценный общий эфир без login-gate:
+  лента из публичного `GET /api/news/global`, приветствие (`buildGreeting` без «у вас N
+  непрочитанных»: «Смотрю без персонализации…» при N=0 или «Собрал N новостей…» при N>0 +
+  гостевой CTA с `<#0.5#>`), диалог сводки, виральность, топ глобальных новостей, календарь.
+  Tags/SSE guarded по `isLoggedIn`, watchlist при `false` = INITIAL без запросов.
   Кнопка «◉ моё саммари» видна гостю (`SummaryBar`): `/user/summary` не вызывается —
   `buildGuestPersonalSummary` даёт общую картину при непустой ленте или CTA «Персональное
-  саммари доступно после входа…» при пустой. Пустые котировки (`buildQuotesSegments(…, false)`)
-  озвучивают CTA «Наблюдение за активами — после входа…». Кнопка «Войти» — в шапке (не блок).
+  саммари доступно после входа…» при пустой. Свежий обзор рынка для гостя строится локально
+  (`/user/summary-global` не вызывается — роут под `authMiddleware`). Пустые котировки
+  (`buildQuotesSegments(…, false)`) озвучивают CTA «Наблюдение за активами — после входа…».
+  Кнопка «Войти» — в шапке (не блок).
 - **Авторизован без тегов** → заглушка «Радио молчит» + CTA в `/portfolio`
   (настройки тегов) + «послушать общее саммари» (`GET /api/user/summary-global`).
-- **Лента:** baseFeed = `GET /api/news` (`useQuery(['radio','feed'])`, staleTime 30 с)
-  + liveItems из SSE; из того же ответа читается `buckets` для шага «Пока вас не было»
-  (ТЗ-256/257). Склейка: live сверху, дедуп по id через `seenIdsRef`,
-  лимит 40 (`MAX_FEED`). Свежая SSE-новость подсвечивается 4 с (`FRESH_HIGHLIGHT_MS`,
-  периодическая чистка setInterval 1 с).
+- **Лента:** baseFeed для авторизованного = `GET /api/news` (`useQuery(['radio','feed'])`,
+  `enabled: isLoggedIn && userTags.length > 0`, staleTime 30 с) + liveItems из SSE; из того же
+  ответа читается `buckets` для шага «Пока вас не было» (ТЗ-256/257). Для гостя (ТЗ-260) —
+  `GET /api/news/global` (`useQuery(['radio','feed','global'])`, `enabled: !isLoggedIn`,
+  staleTime 30 с, `buckets` отсутствуют), маппинг тем же `adaptPulseToNewsItem` с пустым
+  `userTagIds` → score = `|sentiment_score|`, кластеры `cluster_*` сворачиваются штатно.
+  Склейка: live сверху, дедуп по id через `seenIdsRef`, лимит 40 (`MAX_FEED`). Свежая
+  SSE-новость подсвечивается 4 с (`FRESH_HIGHLIGHT_MS`, периодическая чистка setInterval 1 с).
 - **Карточка** (`RadioCard`): score-чип цветом — ≥8.5 красный, ≥7 жёлтый, иначе серый;
   при score = 0 чипа нет. Чип «ПЕРЕПЕЧАТКА ×N» при `source_count > 1`. Блок
   «Что это значит»: абзацы `sentiment_reasoning` + строки `buildImpactLines()`,
@@ -583,19 +590,21 @@ fallback). Payload:
   не помечает; отклонённый `play()` ставит паузу без пометки. `handleEntryStart(id)`
   собирает `idsToMark` — саму новость + все новости того же `clusterId` из ленты
   (свёрнутый каскад не оставляет перепечатки непрочитанными), оптимистично пишет в
-  `readIds` + `POST /api/news/:id/read` для каждого id, при ошибке — revert.
+  `readIds`; для гостя (`!isLoggedIn`) на этом выход — `POST /api/news/:id/read` не
+  отправляется (ТЗ-260, нет 401-шторма). Авторизованному — `POST /api/news/:id/read`
+  для каждого id, при ошибке — revert.
   После успешного POST — дебаунс-инвалидация `['radio','feed']` и `['tagUnreadCounts']`
-  (1 с, ТЗ-50/ТЗ-260), плюс рефетч ленты по focus окна и `staleTime` 30 с.
+  (1 с, ТЗ-50 и ТЗ-260 от 2026-12-07), плюс рефетч ленты по focus окна и `staleTime` 30 с.
   Прочитанные выпадают из ленты мгновенно.
 - **`scorePhrase(score)`** (экспорт) — «Оценка N из десяти», `null` при 0;
   переиспользует голосовой движок ТЗ-44.
 
 ### Гейты и деплой фронта
 
-Перед коммитом: `npx tsc --noEmit` + `npx vitest run src/` (на 2026-12-13 — **876 тестов
-в 107 файлах**, из них **158** в `src/lib/radio/`, `useSpeech.marking.tz254.test.ts`,
-`radioWarmStart.tz258.test.tsx` и `summaryBar.tz259.test.tsx`; тест `radioTz256.test.ts`
-детерминирован по дате/TZ).
+Перед коммитом: `npx tsc --noEmit` + `npx vitest run src/` (на 2026-12-13 — **879 тестов
+в 108 файлах**, из них **161** в `src/lib/radio/`, `useSpeech.marking.tz254.test.ts`,
+`radioWarmStart.tz258.test.tsx`, `summaryBar.tz259.test.tsx` и `radioGuestFeed.tz260.test.tsx`;
+тест `radioTz256.test.ts` детерминирован по дате/TZ).
 Прод-деплой на VPS — скриптом `/opt/pulse/update-frontend.sh` по `DEPLOYMENT.md`:
 сборка в Docker `node:20` (`tsc && vite build && patch-build-meta && seo-prerender`
 с `VITE_TOPICS_ENABLED=true`), rsync в `/opt/pulse/frontend/dist`, маркер
@@ -1442,8 +1451,10 @@ Fetch mp3 жеста не требует (жест нужен только дл�
   - `openingSessionRef = { date, built, consumed }` — единый снэпшот времени на визит;
     первая сборка ждёт settle `fetchTodayCascadesGreeting()` (чтобы не менять MOOD
     на сводку каскадов после прелоада) и `openingReady`:
-    `radio_service_enabled && (!isLoggedIn || (tagsLoaded && userTags.length > 0 && feedResponse !== undefined))`
-    (на заглушках «Радио молчит» / kill-switch и при `provider === 'browser'` TTS не вызывается);
+    `radio_service_enabled && (isLoggedIn ? (tagsLoaded && userTags.length > 0 && feedResponse !== undefined) : (feedResponse !== undefined || guestFeedError))`
+    (на заглушках «Радио молчит» / kill-switch и при `provider === 'browser'` TTS не вызывается;
+    с ТЗ-260 гость дожидается `/news/global`, чтобы в прогретом приветствии был реальный N,
+    но при ошибке публичной ленты не зависает);
   - прелоад выполняется только в idle до первого ▶ (`!consumed && !isSpeaking && !paused`);
     новых запросов к данным нет — только уже загруженные react-query/props-данные и `loadMp3`
     (single-flight по `sanitizeForTts(text)\0voice\0rate\0pitch`);
@@ -1455,3 +1466,26 @@ Fetch mp3 жеста не требует (жест нужен только дл�
 Тесты: `src/lib/radio/__tests__/openingBlock.tz258.test.ts` (7 кейсов) и
 `src/pages/__tests__/radioWarmStart.tz258.test.tsx` (6 интеграционных кейсов,
 включая регрессию на смену `Math.random()` при позднем IMOEX и гейты заглушек).
+
+## Гостевой эфир из `/news/global` — ТЗ-260 (2026-12-11, фронт)
+
+До ТЗ-260 гость слышал только приветствие с CTA, сводку, виральность и календарь — без единой
+новости (`GET /api/news` выключен для гостя). Теперь гость получает демо-эфир с реальными новостями.
+
+- **Источник:** `useQuery(['radio', 'feed', 'global'])` → публичный `GET /api/news/global`
+  (`news.ts:78`, без `authMiddleware`, те же поля `NewsArticle`, включая `tag_impact`,
+  `sentiment_score` и `cluster_*`, без `buckets`). Ключ `['radio', 'feed']` авторизованного
+  не изменён — на него опираются `useRadioSse`, `scheduleFeedInvalidate` и warm-start тесты.
+- **Маппинг и очередь:** общий `adaptPulseToNewsItem(a, userTagIds, tagMap)` с пустым
+  `userTagIds` → `score = |sentiment_score|`; свёртка кластеров и сортировка `pickBroadcastNews`
+  работают без изменений. Бакеты у гостя пусты — шаг «Пока вас не было» молчит штатно.
+- **Warm-start (ТЗ-258):** `openingReady` гостя ждёт `feedResponse !== undefined || guestFeedError`,
+  поэтому прогретое приветствие содержит реальное «Собрал N новостей…», а при сбое `/news/global`
+  не блокирует эфир.
+- **Защита от 401:** `handleEntryStart` при `!isLoggedIn` помечает новость (и кластер) только
+  локально в `readIds` на сессию, `POST /news/:id/read` не вызывается; `readMarketSummary`
+  при `!isLoggedIn` сразу уходит в клиентский `buildMarketSummary` без `GET /user/summary-global`.
+  Шаг 3 (персональное саммари) пропускается (`userTagNames` пуст), SSE выключен.
+- **Тесты:** `src/pages/__tests__/radioGuestFeed.tz260.test.tsx` (3 кейса: гостевая лента +
+  кластеры + очередь + ноль POST/401, ошибка `/news/global` без зависания, регрессия
+  авторизованного `/news` + `POST /news/:id/read`).
