@@ -44,13 +44,14 @@ Finam: тикеры из активных тегов портфеля)** ✅.
 | ТЗ-61 TTS `speech-02-hd` → `speech-2.8-hd` через env `MINIMAX_TTS_MODEL` | ✅ на проде (backend `77bc128`) | 2026-09-25 |
 | ТЗ-61.5 sound tags `<#N#>` паузы (`<#0.5#>` в гостевом CTA `greeting.ts`; защищены от санитайзера в ТЗ-256) | ✅ на проде | 2026-12-11 |
 | ТЗ-251/ТЗ-253 виральность и каскады в эфире (`viralAdapter.ts`, сворачивание кластеров, `cascade-chart`) | ✅ на проде | 2026-12-04…06 |
-| ТЗ-254 пометка «прочитано» по факту старта звука (`audio.play()` / `utterance.onstart`), `isCustom` не помечает | ✅ на проде | 2026-12-06 |
+| ТЗ-254 пометка «прочитано» (введена по старту звука; с ТЗ-262 — по завершении карточки), `isCustom` не помечает | ✅ на проде (обновлено ТЗ-262) | 2026-12-06 |
 | ТЗ-256 живое открытие эфира: IMOEX (`/api/market/index-quote`), сводки каскадов в приветствии, бакеты, санитайзер чисел/ссылок (`ttsSanitizer.ts`), `plural.ts`, TLS Минцифры для MOEX ISS | ✅ на проде (backend `be71f18`, frontend `7a4c8f6`) | 2026-12-11 |
 | ТЗ-257 sentinel-бакет «Вчера» (`older`) исключён из шага «Пока вас не было» | ✅ на проде (frontend `99de7d8`) | 2026-12-11 |
 | ТЗ-258 warm-start прелоад стартовых сегментов эфира (≤ 4 mp3 в `mp3Cache` в idle до первого ▶; `openingBlock.ts`, `getMinimaxVoiceParams`) | ✅ на проде | 2026-12-11 |
 | ТЗ-261 одно приветствие на эфир: диалог сводки (`radioPodcast.ts`) и персональное саммари (`summary.ts`) начинаются сразу с темы, без `helloWord` | ✅ на проде | 2026-12-13 |
 | ТЗ-259 качество речи гостя: свои формулировки состояния/счётчика в `buildGreeting`, новый CTA с `<#0.5#>`, гостевые котировки, кнопка «◉ моё саммари» открыта гостю (`buildGuestPersonalSummary`, без 401 `/user/summary`) | ✅ на проде | 2026-12-13 |
 | ТЗ-260 (2026-12-11, гостевой эфир) новости гостя из публичного `GET /api/news/global` (`['radio','feed','global']`), реальный счётчик N в приветствии, очередь по score/кластерам; гостю не шлются `POST /news/:id/read` и `GET /user/summary-global` | ✅ на проде | 2026-12-13 |
+| ТЗ-262 автопоток SSE только в активном эфире (`started && !userStopped && current !== null`); пометка «прочитано» по натуральному завершении карточки (`useSpeech.onEntryEnd`), пауза/резюм/скип/стоп не помечают | ✅ на проде | 2026-12-13 |
 
 ## Матрица переключателей (ТЗ-46)
 
@@ -161,10 +162,10 @@ pulse-backend
       (MINIMAX_TTS_MODEL, дефолт speech-2.8-hd, env — ТЗ-61)
    4. Blob mp3 → Audio.play(); guest = presenter_female (+2 полутона
       если голоса совпадают), host = presenter_male
-   5. Пометка «прочитано» (ТЗ-254): только по факту старта звука
-      (play() resolved / utterance.onstart) и только для новостей
-      (!entry.isCustom); после последнего сегмента записи — entry.onComplete?.()
-      (архивация озвученных бакетов, ТЗ-256)
+   5. После последнего сегмента записи (натуральное завершение): entry.onComplete?.()
+      (архивация озвученных бакетов, ТЗ-256); пометка «прочитано» (ТЗ-262) —
+      onEntryEnd(entry.item) только для новостей (!entry.isCustom). Пауза,
+      резюм, скип и stopAll пометку не вызывают
    6. Ошибки: 503 radio_service_disabled → стоп эфира + заглушка;
       503 tts_not_configured → фолбэк на браузерный синтез;
       502 → сегмент пропускается, очередь идёт; reject play() → пауза без пометки
@@ -583,13 +584,21 @@ fallback). Payload:
   при score = 0 чипа нет. Чип «ПЕРЕПЕЧАТКА ×N» при `source_count > 1`. Блок
   «Что это значит»: абзацы `sentiment_reasoning` + строки `buildImpactLines()`,
   пустые поля не рендерятся. Кнопка «▶ слушать» ставит карточку в очередь.
-- **Прочитанность (ТЗ-254 + ТЗ-251):** пометка происходит **по факту старта звука**,
-  а не при входе в очередь: `useSpeech` вызывает `onEntryStart(item)` один раз на
-  запись после `audio.play()` resolved (Minimax) или `utterance.onstart` (browser).
-  `speakCustom` (`isCustom: true` — приветствие, саммари, бакеты, календарь) новости
-  не помечает; отклонённый `play()` ставит паузу без пометки. `handleEntryStart(id)`
-  собирает `idsToMark` — саму новость + все новости того же `clusterId` из ленты
-  (свёрнутый каскад не оставляет перепечатки непрочитанными), оптимистично пишет в
+- **Автопоток SSE (ТЗ-262):** `handleSseNews` всегда обновляет `liveItems`, `freshIds`,
+  `freshAcc` и beep, но в очередь озвучки (`enqueue(item, 'автоэфир', …)`) ставит новость
+  только при активном эфире: `startedRef.current && !speech.userStopped && speech.current !== null`
+  + `blocks.autoRead` + кулдаун ТЗ-47 (30 с после ▶). После ■ стопа или естественного
+  окончания очереди (`current === null`) звук сам не запускается и пометок нет. На паузе
+  внутри эфира (`current !== null`, `speakingRef === true`) `enqueue` лишь пополняет
+  очередь — звук стартует только по resume.
+- **Прочитанность (ТЗ-262 + ТЗ-251, заменила старт-семантику ТЗ-254):** пометка происходит
+  **по натуральному завершении карточки**: `useSpeech` вызывает `onEntryEnd(item)` один раз,
+  когда доиграл последний сегмент (`audio.onended` / `utterance.onend` → `!seg` в `speakSegment`).
+  Пауза, resume в `togglePause`, `skip()` и `stopAll()` пометку НЕ вызывают — недослушанная
+  карточка остаётся непрочитанной и вернётся в следующий эфир. `speakCustom`
+  (`isCustom: true` — приветствие, саммари, бакеты, календарь) новости не помечает.
+  `handleEntryEnd(id)` собирает `idsToMark` — саму новость + все новости того же `clusterId`
+  из ленты (дослушанный свёрнутый каскад закрывает все перепечатки), оптимистично пишет в
   `readIds`; для гостя (`!isLoggedIn`) на этом выход — `POST /api/news/:id/read` не
   отправляется (ТЗ-260, нет 401-шторма). Авторизованному — `POST /api/news/:id/read`
   для каждого id, при ошибке — revert.
@@ -601,10 +610,10 @@ fallback). Payload:
 
 ### Гейты и деплой фронта
 
-Перед коммитом: `npx tsc --noEmit` + `npx vitest run src/` (на 2026-12-13 — **879 тестов
-в 108 файлах**, из них **161** в `src/lib/radio/`, `useSpeech.marking.tz254.test.ts`,
-`radioWarmStart.tz258.test.tsx`, `summaryBar.tz259.test.tsx` и `radioGuestFeed.tz260.test.tsx`;
-тест `radioTz256.test.ts` детерминирован по дате/TZ).
+Перед коммитом: `npx tsc --noEmit` + `npx vitest run src/` (на 2026-12-13 — **885 тестов
+в 109 файлах**, из них **167** в `src/lib/radio/`, `useSpeech.marking.tz254.test.ts`,
+`radioWarmStart.tz258.test.tsx`, `summaryBar.tz259.test.tsx`, `radioGuestFeed.tz260.test.tsx`
+и `radioAutoplayGate.tz262.test.tsx`; тест `radioTz256.test.ts` детерминирован по дате/TZ).
 Прод-деплой на VPS — скриптом `/opt/pulse/update-frontend.sh` по `DEPLOYMENT.md`:
 сборка в Docker `node:20` (`tsc && vite build && patch-build-meta && seo-prerender`
 с `VITE_TOPICS_ENABLED=true`), rsync в `/opt/pulse/frontend/dist`, маркер
@@ -1000,7 +1009,7 @@ Minimax. Пять находок аудита и архитектурная пр
 Клик по плееру → навигация на `/radio`. Cyan-ребрендинг (рамка, эквалайзер,
 play/pause, hover крестика); legacy PlayerBar на `/radio` не тронут (red).
 
-- **Отступ от патча ТЗ:** опции useSpeech (onEntryStart, provider, голоса,
+- **Отступ от патча ТЗ:** опции useSpeech (onEntryEnd, provider, голоса,
   tagMap) живут в RadioPage — провайдер создаёт хук без опций, RadioPage
   прокидывает их через `speech.updateOptions()` (паттерн latest-ref, ТЗ-67
   это упустило — без правки сломалась бы отметка прочитанных).
@@ -1421,8 +1430,8 @@ useMusicOnIdle видел `!isSpeaking && queue.length === 0` = idle → зап�
     пробелы, срезаются висячие предлоги/союзы/тире (и запятая перед ними) в конце сегмента.
 
 Тесты: фронт `src/lib/radio/__tests__/radioTz256.test.ts` (22 кейса);
-бэк `src/tests/indexQuote.tz256.test.ts` (11 проверок). Механика ТЗ-254
-(пометка новостей по факту старта звука) не изменена.
+бэк `src/tests/indexQuote.tz256.test.ts` (11 проверок). Механика ТЗ-254 на тот момент
+не менялась (позже заменена на пометку по завершении карточки в ТЗ-262).
 
 ## Warm-start прелоад стартовых сегментов — ТЗ-258 (2026-12-11, фронт)
 
@@ -1482,10 +1491,40 @@ Fetch mp3 жеста не требует (жест нужен только дл�
 - **Warm-start (ТЗ-258):** `openingReady` гостя ждёт `feedResponse !== undefined || guestFeedError`,
   поэтому прогретое приветствие содержит реальное «Собрал N новостей…», а при сбое `/news/global`
   не блокирует эфир.
-- **Защита от 401:** `handleEntryStart` при `!isLoggedIn` помечает новость (и кластер) только
-  локально в `readIds` на сессию, `POST /news/:id/read` не вызывается; `readMarketSummary`
+- **Защита от 401:** обработчик завершения карточки (`handleEntryEnd`, до ТЗ-262 —
+  `handleEntryStart`) при `!isLoggedIn` помечает новость (и кластер) только локально в
+  `readIds` на сессию, `POST /news/:id/read` не вызывается; `readMarketSummary`
   при `!isLoggedIn` сразу уходит в клиентский `buildMarketSummary` без `GET /user/summary-global`.
   Шаг 3 (персональное саммари) пропускается (`userTagNames` пуст), SSE выключен.
 - **Тесты:** `src/pages/__tests__/radioGuestFeed.tz260.test.tsx` (3 кейса: гостевая лента +
   кластеры + очередь + ноль POST/401, ошибка `/news/global` без зависания, регрессия
   авторизованного `/news` + `POST /news/:id/read`).
+
+## Гейт автопотока SSE + пометка по завершении — ТЗ-262 (2026-12-13, фронт)
+
+Закрывает два дефекта одного сценария «поставил на паузу / ушёл — радио само включилось
+и пометило дневные новости прочитанными»:
+
+- **Гейт автопотока (`RadioPage.tsx` → `handleSseNews`):** визуальная часть (`liveItems`,
+  `freshIds`, `freshAcc`, beep) работает всегда. Постановка в очередь озвучки — только при
+  `startedRef.current && !speechRef.current.userStopped && speechRef.current.current !== null`
+  (плюс прежние `blocks.autoRead` и кулдаун 30 с ТЗ-47). Все флаги читаются из ref, без
+  stale-замыкания. После ■ (`userStopped = true`) и после доигрывания очереди (`current = null`)
+  новости остаются только в ленте — самозапуск невозможен до явного ▶. На паузе внутри эфира
+  `current !== null` и `speakingRef === true`, поэтому `enqueue` разрешён и только пополняет
+  очередь, не запуская `speakSegment()` до resume.
+- **End-семантика (`useSpeech.ts`):** `SpeechOptions.onEntryStart` заменён на `onEntryEnd`.
+  Колбэк вызывается один раз в ветке `!seg` функции `speakSegment()` (после `audio.onended`
+  или `utterance.onend` последнего сегмента) и только для `!entry.isCustom`. Удалены
+  `entryMarkedRef`, `markEntryIfNeeded`, пометка в `utterance.onstart`, `audio.play().then(...)`
+  и resume-ветке `togglePause`. `stopAll`, `skip` и смена `genRef` до ветки `!seg` не доходят —
+  недослушанная карточка остаётся непрочитанной. Архивация бакетов (`entry.onComplete`) не изменена.
+- **RadioPage:** `handleEntryStart` переименован в `handleEntryEnd` без изменения логики
+  (id карточки + все id её `clusterId` → локальный `readIds` → `POST /news/:id/read`
+  для авторизованного, revert при ошибке, дебаунс-инвалидация ленты и бейджей облака).
+- **Тесты:** `src/hooks/__tests__/useSpeech.marking.tz254.test.ts` переписан под end-семантику
+  (9 кейсов: Minimax и browser, многосегментная карточка, пауза/резюм, reject play, stopAll
+  с устаревшим onended, skip, isCustom). Новый `src/pages/__tests__/radioAutoplayGate.tz262.test.tsx`
+  (4 интеграционных кейса на реальном `SpeechProvider`: гейт при `!started`/`userStopped`,
+  сценарий владельца после окончания очереди, пауза внутри эфира + FIFO-дочитывание SSE,
+  отсутствие POST при паузе/резюме/скипе/стопе и пометка всей кластерной группы после дослушивания).
