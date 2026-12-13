@@ -6,8 +6,9 @@
  * Запуск: npx ts-node src/tests/proactiveEngine.tz256.test.ts
  */
 
+import http from 'http';
 import { buildProactiveQuery, isFreshEnough, parseEnrichedData } from '../services/proactiveEngine';
-import { isPrivateIp, isBlockedDomain } from '../services/safeFetch';
+import { isPrivateIp, isBlockedDomain, safeFetch, requestOnce, SafeFetchError } from '../services/safeFetch';
 import { isValidFeedXml } from '../services/rssFetcher';
 import { setProactiveSettings, ProactiveValidationError } from '../services/proactiveSettings';
 
@@ -120,6 +121,77 @@ async function main() {
       threw = err instanceof ProactiveValidationError;
     }
     check(name, threw);
+  }
+
+  // ─── 7. safeFetch / requestOnce: дедлайн, лимит тела, обходы IP ──────────
+  {
+    const expectSafeError = async (name: string, fn: () => Promise<unknown>, msgPart: string, maxMs = 1500) => {
+      const t0 = Date.now();
+      try {
+        await Promise.race([
+          fn(),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('TEST_HANG')), maxMs)),
+        ]);
+        bad(name, 'ожидалась ошибка, но промис resolve');
+      } catch (err: any) {
+        const elapsed = Date.now() - t0;
+        check(name, err instanceof SafeFetchError && String(err.message).includes(msgPart) && elapsed < maxMs,
+          { msg: err?.message, elapsed });
+      }
+    };
+
+    await expectSafeError('safeFetch блокирует decimal IPv4 (http://2130706433/)', () => safeFetch('http://2130706433/'), 'private host');
+    await expectSafeError('safeFetch блокирует [::ffff:127.0.0.1]', () => safeFetch('http://[::ffff:127.0.0.1]/'), 'private host');
+    await expectSafeError('safeFetch блокирует домен до сети', () => safeFetch('https://www.youtube.com/feed', { blockedDomains: ['youtube.com'] }), 'blocked domain');
+
+    const server = http.createServer((req, res) => {
+      if (req.url === '/ok') {
+        res.writeHead(200, { 'Content-Type': 'text/xml' });
+        res.end('<rss><channel><title>ok</title></channel></rss>');
+      } else if (req.url === '/drip') {
+        res.writeHead(200, { 'Content-Type': 'text/xml' });
+        const iv = setInterval(() => {
+          if (!res.writableEnded) res.write('<item>chunk</item>');
+        }, 40);
+        res.on('close', () => clearInterval(iv));
+      } else if (req.url === '/big') {
+        res.writeHead(200, { 'Content-Type': 'text/xml' });
+        const iv = setInterval(() => {
+          if (!res.writableEnded) res.write('x'.repeat(600));
+        }, 20);
+        res.on('close', () => clearInterval(iv));
+      } else {
+        res.writeHead(404).end();
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as any).port;
+    const resolved = { address: '127.0.0.1', family: 4 };
+
+    try {
+      const okRes = await requestOnce(new URL(`http://127.0.0.1:${port}/ok`), resolved, {
+        deadlineAt: Date.now() + 2000, readBody: true, maxBodyBytes: 10_000,
+      });
+      check('requestOnce читает валидное тело', okRes.status === 200 && (okRes.body || '').includes('<title>ok</title>'));
+
+      await expectSafeError(
+        'requestOnce обрывает slow-drip по общему дедлайну',
+        () => requestOnce(new URL(`http://127.0.0.1:${port}/drip`), resolved, {
+          deadlineAt: Date.now() + 250, readBody: true, maxBodyBytes: 100_000,
+        }),
+        'timeout',
+      );
+      await expectSafeError(
+        'requestOnce отклоняет промис при превышении maxBodyBytes (не висит)',
+        () => requestOnce(new URL(`http://127.0.0.1:${port}/big`), resolved, {
+          deadlineAt: Date.now() + 2000, readBody: true, maxBodyBytes: 1000,
+        }),
+        'body too large',
+      );
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   }
 
   console.log(`\nproactiveEngine.tz256: ${passed} passed, ${failed} failed`);

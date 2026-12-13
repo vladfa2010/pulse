@@ -86,6 +86,7 @@ interface FindingContext {
   runId: string;
   queryText: string;
   settings: ProactiveSettings;
+  shouldStop?: () => boolean;
 }
 
 let isRunning = false;
@@ -163,6 +164,7 @@ async function writeLog(entry: LogEntry): Promise<void> {
 
 async function searchForTag(queryText: string, count: number): Promise<SearchSource[]> {
   const errors: string[] = [];
+  let anyChannelOk = false;
   let usedFirstId = defaultAdapterId;
   try {
     const active = await resolveActiveAdapter();
@@ -173,6 +175,7 @@ async function searchForTag(queryText: string, count: number): Promise<SearchSou
 
   try {
     const res = await webSearch({ query: queryText, count, task: 'ProactiveSearch' });
+    anyChannelOk = true;
     if (res.length > 0) return res;
   } catch (err: any) {
     errors.push(`step1(${usedFirstId}): ${err?.message || err}`);
@@ -183,6 +186,7 @@ async function searchForTag(queryText: string, count: number): Promise<SearchSou
   if (other?.search) {
     try {
       const res = await other.search(queryText, count, 'ProactiveSearch');
+      anyChannelOk = true;
       const pricing = other.pricing();
       recordUsage({
         provider: other.id,
@@ -201,6 +205,7 @@ async function searchForTag(queryText: string, count: number): Promise<SearchSou
   }
 
   const yandex = await yandexSearch(queryText, 'SEARCH_TYPE_RU');
+  if (!yandex.error) anyChannelOk = true;
   if (yandex.sources.length > 0) {
     return yandex.sources.map((s) => ({
       title: s.title,
@@ -213,7 +218,8 @@ async function searchForTag(queryText: string, count: number): Promise<SearchSou
   if (yandex.error) {
     errors.push(`yandex: ${yandex.error}`);
   }
-  if (errors.length > 0 && (!yandex.error || errors.length > 1)) {
+  // Если ни один сконфигурированный канал не отработал штатно — это tag_error, а не «0 находок»
+  if (errors.length > 0 && !anyChannelOk) {
     throw new Error(`Search channels failed: ${errors.join('; ').slice(0, 400)}`);
   }
   return [];
@@ -299,7 +305,7 @@ async function insertProactiveNews(
 ): Promise<{ decision: 'accepted' | 'rejected_duplicate'; newsId: string }> {
   const domain = new URL(finding.url).hostname.replace(/^www\./, '').toLowerCase();
   const parsedDate = finding.date ? new Date(finding.date) : null;
-  const publishedAt = parsedDate && !Number.isNaN(parsedDate.getTime())
+  const publishedAt = parsedDate && !Number.isNaN(parsedDate.getTime()) && parsedDate.getTime() <= Date.now()
     ? parsedDate.toISOString()
     : new Date().toISOString();
   const isRu = /[а-яё]/i.test(`${finding.title} ${finding.snippet}`);
@@ -398,6 +404,7 @@ async function processFinding(
   };
 
   try {
+    if (ctx.shouldStop?.()) return 'rejected';
     if (!finding.url) {
       await writeLog({ ...baseLog, decision: 'rejected_unreachable', error: 'empty url' });
       return 'rejected';
@@ -409,6 +416,7 @@ async function processFinding(
       readBody: false,
     });
 
+    if (ctx.shouldStop?.()) return 'rejected';
     const urlNormalized = normalizeUrl(finding.url);
     const contentHash = crypto.createHash('sha256').update(`${finding.title}\n${finding.snippet}`).digest('hex');
     const existingId = await findExistingNews(finding.url, urlNormalized, contentHash);
@@ -498,6 +506,7 @@ async function processRssChannel(
 
     discovery:
     for (const site of websites) {
+      if (ctx.shouldStop?.()) break;
       let origin: URL;
       try {
         origin = new URL(/^https?:\/\//i.test(site) ? site : `https://${site}`);
@@ -505,6 +514,7 @@ async function processRssChannel(
         continue;
       }
       for (const path of RSS_DISCOVERY_PATHS) {
+        if (ctx.shouldStop?.()) break discovery;
         const candidate = new URL(path, origin).toString();
         const cached = await query(
           `SELECT 1 FROM proactive_log
@@ -535,13 +545,16 @@ async function processRssChannel(
           });
           continue discovery;
         }
+        // Негатив-кэш 7 дней — только для точного отсутствия фида (404/410 или не-XML);
+        // временные 5xx не баним, чтобы не терять фид на неделю из-за краткого сбоя сайта.
+        const isDefinitiveMiss = res.status === 'not_xml' || res.httpStatus === 404 || res.httpStatus === 410;
         await writeLog({
           run_id: ctx.runId,
           tag_id: ctx.tagId,
           provider: 'rss',
           query: candidate,
           found_url: candidate,
-          decision: 'rss_not_found',
+          decision: isDefinitiveMiss ? 'rss_not_found' : 'rss_fetch_fail',
           error: res.status === 'http_error' ? `HTTP ${res.httpStatus}` : 'not_xml',
         });
       }
@@ -553,6 +566,7 @@ async function processRssChannel(
   let accepted = 0;
   let rejected = 0;
   for (const a of articles) {
+    if (ctx.shouldStop?.()) break;
     const finding: SearchSource = {
       title: a.title,
       url: a.url,
@@ -572,6 +586,7 @@ async function processTag(
   tag: ProactiveTagRow,
   runId: string,
   settings: ProactiveSettings,
+  shouldStop?: () => boolean,
 ): Promise<{ accepted: number; rejected: number }> {
   const ed = parseEnrichedData(tag.enriched_data);
   const tagContext = (tag.proactive_prompt && tag.proactive_prompt.trim())
@@ -593,14 +608,16 @@ async function processTag(
   } else {
     const findings = await searchForTag(queryText, settings.resultsPerQuery);
     for (const f of findings) {
+      if (shouldStop?.()) break;
       if (!isFreshEnough(f.date, settings.maxResultAgeDays)) continue;
-      const outcome = await processFinding(f, { tagId: tag.tag_id, tagContext, runId, queryText, settings });
+      const outcome = await processFinding(f, { tagId: tag.tag_id, tagContext, runId, queryText, settings, shouldStop });
       if (outcome === 'accepted') accepted++;
       else rejected++;
     }
   }
 
-  const rss = await processRssChannel(tag, { tagId: tag.tag_id, tagContext, runId, queryText, settings });
+  if (shouldStop?.()) return { accepted, rejected };
+  const rss = await processRssChannel(tag, { tagId: tag.tag_id, tagContext, runId, queryText, settings, shouldStop });
   accepted += rss.accepted;
   rejected += rss.rejected;
   return { accepted, rejected };
@@ -615,7 +632,9 @@ export async function runProactiveCycle(): Promise<ProactiveCycleResult> {
   currentRunId = runId;
   currentStartedAt = new Date().toISOString();
   lastError = null;
+  lastResult = null;
   const startedAt = Date.now();
+  const shouldStop = () => Date.now() - startedAt > CYCLE_BUDGET_MS;
   const totals: ProactiveCycleResult = { scanned: 0, accepted: 0, rejected: 0 };
 
   try {
@@ -637,12 +656,12 @@ export async function runProactiveCycle(): Promise<ProactiveCycleResult> {
     console.log(`[Proactive] cycle ${runId.slice(0, 8)} started: ${queue.rows.length} tags`);
 
     for (const tag of queue.rows as ProactiveTagRow[]) {
-      if (Date.now() - startedAt > CYCLE_BUDGET_MS) {
+      if (shouldStop()) {
         console.warn(`[Proactive] cycle budget exceeded, stopping after ${totals.scanned} tags`);
         break;
       }
       try {
-        const res = await processTag(tag, runId, settings);
+        const res = await processTag(tag, runId, settings, shouldStop);
         totals.accepted += res.accepted;
         totals.rejected += res.rejected;
       } catch (err: any) {

@@ -19,24 +19,24 @@
 
 ## 2. Конвейер одного забега (`runProactiveCycle`)
 
-1. **Очередь:** `proactive_enabled = TRUE` и `proactive_last_run_at IS NULL OR < NOW() - interval_min`, сортировка `last_run_at ASC NULLS FIRST` (форма `IS NOT NULL` едина для PG/SQLite), `LIMIT tags_per_run`. Module-level `isRunning` + распределённый `cron_locks('proactive-engine')` (TTL 10 мин). Дедлайн цикла — 8 минут.
+1. **Очередь:** `proactive_enabled = TRUE` и `proactive_last_run_at IS NULL OR < NOW() - interval_min`, сортировка `last_run_at ASC NULLS FIRST` (форма `IS NOT NULL` едина для PG/SQLite), `LIMIT tags_per_run`. Module-level `isRunning` + распределённый `cron_locks('proactive-engine')` (TTL 10 мин). Дедлайн цикла — 8 минут (проверяется и между тегами, и внутри циклов находок/RSS через `shouldStop`). В начале забега `lastResult` и `lastError` сбрасываются.
 2. **Запрос (`buildProactiveQuery`):** шаблон `query_template` с плейсхолдерами `{tag_name} {ticker} {synonyms} {prompt}` (`synonyms` — первые 3 из `synonyms_ru`), схлопывание пробелов, cap **500 символов**. Пустой запрос → служебная запись `skipped_empty_query` (`provider='-'`).
 3. **Каскад поиска** (остановка на первой непустой выдаче; ошибка канала логируется и переключает на следующий):
    - Шаг 1: `webSearch({ task: 'ProactiveSearch' })` (активный адаптер, usage автоматически).
    - Шаг 2: другой сконфигурированный search-адаптер (`adapter.search` + ручной `recordUsage` с `searchCalls=1`).
-   - Шаг 3: `yandexSearch(query, 'SEARCH_TYPE_RU')` (`engine='yandex_ru'`, `date` из XML при наличии). Если все сконфигурированные каналы упали → `tag_error` для тега.
+   - Шаг 3: `yandexSearch(query, 'SEARCH_TYPE_RU')` (`engine='yandex_ru'`, `date` из XML при наличии). Если ни один сконфигурированный канал не завершился штатно (`anyChannelOk === false`) → `tag_error` для тега.
 4. **Свежесть (линия 1):** `max_result_age_days > 0` и валидная `date` старше порога → молча пропускается. `date = null` / NaN → идёт к гейту.
 5. **Проверка находки (последовательно):**
    - `blocked_domains` (строковая проверка `host === d || host.endsWith('.'+d)`) **до сети** → `rejected_unreachable` (`blocked domain`).
-   - `safeFetch` (SSRF): схема `http/https`, DNS-резолв всех адресов + проверка приватных/служебных CIDR (включая `0.0.0.0/8`, CGNAT, IPv4-mapped IPv6 `::ffff:`), проверенный IP передаётся в сокет через кастомный `lookup` (анти-TOCTOU), ручные редиректы ≤ 5 (каждый хоп проверяется), таймаут 10 с, тело не скачивается (`res.destroy()` после заголовков).
+   - `safeFetch` (SSRF): схема `http/https`, DNS-резолв всех адресов + проверка приватных/служебных CIDR (включая `0.0.0.0/8`, CGNAT, IPv4-mapped IPv6 `::ffff:`), проверенный IP передаётся в сокет через кастомный `lookup` (анти-TOCTOU), ручные редиректы ≤ 5 (каждый хоп проверяется). Общий дедлайн (`deadlineAt`) действует на всю цепочку запрос + чтение тела + редиректы (защита от slow-drip), а при превышении `maxBodyBytes` промис явно отклоняется (`body too large`), не зависая. Для проверки находок тело не скачивается (`res.destroy()` после заголовков).
    - **Дедуп до платного гейта:** три индексных запроса (`url`, `content_hash = sha256(title+'\n'+snippet)`, `url_normalized`). При совпадении → `rejected_duplicate` (`score = NULL`, гейт не вызывается), `all_sources` не трогаем, но тег привязываем (`matched_tags` + `news_tag_links`).
    - **LLM-гейт (`ProactiveGate`):** `chat({ json: true, timeoutMs: 20000, maxRetries: 0 })`, контекст = `proactive_prompt || description_ru || tag_name`, вход = заголовок + сниппет + дата. Строгий JSON `{score, reason}`, валидация `Number.isFinite` + clamp `0..100`, один повтор при невалидном JSON. Ниже `score_threshold` или `score = NULL` → `rejected_low_score`.
-   - **Вставка:** `title_original`, `summary_original (≤2000)`, `all_sources=[domain]`, `published_at = date ?? NOW()`, `needs_translation = TRUE`, `sentiment_source = NULL`. Язык по кириллице: RU → `title_ru/summary_ru` заполнены, `lang_original='ru'`; иначе `lang_original='en'`, `title_ru=NULL`. Это гарантирует, что `NewsProcessor` (`newsProcessor.ts:249`) возьмёт статью, посчитает сентимент, `tag_impact`, `slug` и отправит пуш.
+   - **Вставка:** `title_original`, `summary_original (≤2000)`, `all_sources=[domain]`, `published_at = min(date, NOW())` (даты из будущего клампятся), `needs_translation = TRUE`, `sentiment_source = NULL`. Язык по кириллице: RU → `title_ru/summary_ru` заполнены, `lang_original='ru'`; иначе `lang_original='en'`, `title_ru=NULL`. Это гарантирует, что `NewsProcessor` (`newsProcessor.ts:249`) возьмёт статью, посчитает сентимент, `tag_impact`, `slug` и отправит пуш.
    - **Гонки:** `ON CONFLICT (url)` мёржит `EXCLUDED.all_sources` и `matched_tags` (не перезаписывая `source` и `fetched_at`); `xmax <> 0` и catch `23505` → повторный SELECT → `rejected_duplicate` с привязкой тега.
 6. **RSS-канал:** explicit `proactive_rss` или автообнаружение `/feed`, `/rss`, `/news/rss`, `/rss.xml` по всем `websites[]` через `fetchSingleRSS` + `safeFetch` (без записи в `rss_source_meta`).
    - Победивший URL сохраняется в `proactive_rss` движком напрямую.
    - Валидный фид без новых статей → 0 находок, без лога.
-   - 404 / не-XML при автообнаружении → `rss_not_found` + негатив-кэш 7 дней в `proactive_log`.
+   - Только 404/410 или не-XML при автообнаружении → `rss_not_found` + негатив-кэш 7 дней в `proactive_log`; временные 5xx и сетевые сбои → `rss_fetch_fail` без 7-дневного бана.
    - Сбой explicit-фида → служебный `rss_fetch_fail`, поле не очищается.
 7. **Финал тега:** `proactive_last_run_at = NOW()` обновляется всегда (включая `skipped_empty_query` и `tag_error`). При `accepted > 0` → `broadcastRefresh()`.
 
@@ -72,12 +72,12 @@
 ## 5. Cron и эксплуатация
 
 - Крон `startProactiveCron` (`*/30 * * * *`) регистрируется только при `PROACTIVE_ENABLED=true` (по умолчанию выключен). Ручной запуск из админки работает независимо от рубильника.
-- Вкладка админки `/admin?tab=radar`: настройки, запуск с polling, добавление любого тега через поиск, предупреждение при `subscribers_count = 0` (в `/feed` новость видна только подписчикам тега), журнал с локальным открытием `NewsDetailModal`.
-- В пользовательской ленте `/feed` чип «Радар» фильтрует все три ветки загрузки; при текстовом поиске чип переходит в «приостановленное» состояние (поиск идёт по всем источникам).
-- На карточках и в модалке новости вместо технического `proactive` выводится «Радар · {домен}» (`displayNewsSource`).
+- Вкладка админки `/admin?tab=radar`: настройки с клиентской и серверной валидацией, запуск с polling 5 с (`last_error` имеет приоритет над `last_result`), добавление любого тега через поиск (outside-click/Escape), предупреждение при `subscribers_count = 0` (в `/feed` новость видна только подписчикам тега), журнал с раскрытием текста ошибки по тапу на бейдж и локальным открытием `NewsDetailModal`. После закрытия карточки тега таблица перечитывается (`refreshKey`).
+- В пользовательской ленте `/feed` чип «Радар» (`focusable`, доступен с пульта Android TV) фильтрует все три ветки загрузки; при текстовом поиске чип переходит в «приостановленное» состояние (поиск идёт по всем источникам, повторный клик снимает чип).
+- На карточках (`max-w-[130px]` + `title`) и в модалке новости вместо технического `proactive` выводится «Радар · {домен}» (`displayNewsSource`).
 
 ## 6. Проверки
 
-- Backend: `npx tsc --noEmit`, `USE_SQLITE=true npx ts-node --transpile-only src/tests/proactiveEngine.tz256.test.ts` (52 кейса), `npm run verify:db:schema`.
+- Backend: `npx tsc --noEmit`, `USE_SQLITE=true npx ts-node --transpile-only src/tests/proactiveEngine.tz256.test.ts` (58 кейсов, включая slow-drip дедлайн, лимит тела и SSRF-обходы на локальном HTTP-сервере), `npm run verify:db:schema`.
 - Frontend: `npx tsc --noEmit`, `npx vitest run src/` (`feedParams.test.ts`, `newsSource.test.ts`, `newsfeedRadar.tz256.test.tsx`, `radartab.tz256.test.tsx`).
 - Прод: `POST /migrate-proactive` (идемпотентен) → `probe_tz256.sql` (7 KV-ключей, accept rate совпадает с `/stats`).

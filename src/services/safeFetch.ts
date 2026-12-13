@@ -132,13 +132,37 @@ async function resolveAndValidate(hostname: string, blockedDomains: string[]): P
   return addresses[0];
 }
 
-function requestOnce(
+// Экспортирован для изолированных unit-тестов таймаутов/лимита тела (в проде вызывается только из safeFetch).
+export function requestOnce(
   target: URL,
   resolved: { address: string; family: number },
-  opts: Required<Pick<SafeFetchOptions, 'timeoutMs' | 'readBody' | 'maxBodyBytes'>> & Pick<SafeFetchOptions, 'headers'>,
+  opts: Required<Pick<SafeFetchOptions, 'readBody' | 'maxBodyBytes'>> & Pick<SafeFetchOptions, 'headers'> & { deadlineAt: number },
 ): Promise<{ status: number; location?: string; body?: string }> {
   return new Promise((resolve, reject) => {
     const lib = target.protocol === 'https:' ? https : http;
+    let settled = false;
+    let req: http.ClientRequest;
+
+    const succeed = (val: { status: number; location?: string; body?: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadlineTimer);
+      resolve(val);
+    };
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadlineTimer);
+      req?.destroy();
+      reject(err);
+    };
+
+    // Общий дедлайн на запрос + чтение тела (req.setTimeout ловит только простой сокета)
+    const remainingMs = Math.max(1, opts.deadlineAt - Date.now());
+    const deadlineTimer = setTimeout(() => {
+      fail(new SafeFetchError('network_error', 'timeout'));
+    }, remainingMs);
+
     const lookup = (_hostname: string, _options: any, callback: any) => {
       if (_options?.all) {
         callback(null, [resolved]);
@@ -147,7 +171,7 @@ function requestOnce(
       }
     };
 
-    const req = lib.request(
+    req = lib.request(
       {
         protocol: target.protocol,
         hostname: target.hostname,
@@ -167,36 +191,39 @@ function requestOnce(
         const status = res.statusCode || 0;
         if (status >= 300 && status < 400 && res.headers.location) {
           res.resume();
-          resolve({ status, location: res.headers.location });
+          succeed({ status, location: res.headers.location });
           return;
         }
         if (!opts.readBody) {
           res.destroy();
-          resolve({ status });
+          succeed({ status });
           return;
         }
         const chunks: Buffer[] = [];
         let total = 0;
         res.on('data', (chunk: Buffer) => {
+          if (settled) return;
           total += chunk.length;
           if (total > opts.maxBodyBytes) {
+            res.removeAllListeners('data');
             res.destroy();
+            fail(new SafeFetchError('network_error', 'body too large'));
             return;
           }
           chunks.push(chunk);
         });
         res.on('end', () => {
-          resolve({ status, body: Buffer.concat(chunks).toString('utf-8') });
+          succeed({ status, body: Buffer.concat(chunks).toString('utf-8') });
         });
-        res.on('error', (err) => reject(new SafeFetchError('network_error', err.message)));
+        res.on('error', (err) => fail(new SafeFetchError('network_error', err.message)));
       },
     );
 
-    req.setTimeout(opts.timeoutMs, () => {
-      req.destroy(new SafeFetchError('network_error', 'timeout'));
+    req.setTimeout(remainingMs, () => {
+      fail(new SafeFetchError('network_error', 'timeout'));
     });
     req.on('error', (err: any) => {
-      reject(err instanceof SafeFetchError ? err : new SafeFetchError('network_error', err?.message || 'request failed'));
+      fail(err instanceof SafeFetchError ? err : new SafeFetchError('network_error', err?.message || 'request failed'));
     });
     req.end();
   });
@@ -205,6 +232,7 @@ function requestOnce(
 export async function safeFetch(rawUrl: string, options: SafeFetchOptions = {}): Promise<SafeFetchResult> {
   const blockedDomains = options.blockedDomains || [];
   const timeoutMs = options.timeoutMs ?? 10_000;
+  const deadlineAt = Date.now() + timeoutMs;
   const maxRedirects = options.maxRedirects ?? 5;
   const readBody = options.readBody ?? false;
   const maxBodyBytes = options.maxBodyBytes ?? 2_000_000;
@@ -221,7 +249,7 @@ export async function safeFetch(rawUrl: string, options: SafeFetchOptions = {}):
       throw new SafeFetchError('invalid_url', 'invalid protocol');
     }
     const resolved = await resolveAndValidate(current.hostname, blockedDomains);
-    const res = await requestOnce(current, resolved, { timeoutMs, readBody, maxBodyBytes, headers: options.headers });
+    const res = await requestOnce(current, resolved, { deadlineAt, readBody, maxBodyBytes, headers: options.headers });
     if (res.location !== undefined) {
       try {
         current = new URL(res.location, current);
