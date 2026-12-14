@@ -1,4 +1,4 @@
-# Proactive engine — проактивный поиск новостей по тегам (ТЗ-256 v12)
+# Proactive engine — проактивный поиск новостей по тегам (ТЗ-264, ранее ТЗ-256 v12)
 
 > Дата: 2026-12-12
 > Бэкенд: `src/services/proactiveEngine.ts`, `src/services/proactiveSettings.ts`, `src/services/safeFetch.ts`
