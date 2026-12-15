@@ -66,7 +66,7 @@
 | `slugify.ts` | `src/utils/slugify.ts` | Транслитерация, cleanup, UUID-suffix (8 символов) |
 | Генерация slug | `src/services/newsProcessor.ts` | `COALESCE(news.slug, $18)` — существующий slug не перезаписывается |
 | Backfill | `index.ts` startup | `autoBackfillSlugs()` — заполняет пустые slug при старте (`LIMIT 5000`) |
-| Backfill тегов | `index.ts` `GET /backfill-tags` | ТЗ-274: проставляет `slug = COALESCE(news.slug, slugify(title_original \|\| title_ru, id))` атомарно с `matched_tags`, чтобы новость не попадала в ленту с `slug = NULL` |
+| Backfill тегов | `index.ts` `GET /backfill-tags` | ТЗ-274: проставляет `slug = COALESCE(news.slug, slugify(title_original \|\| title_ru, id))` атомарно с `matched_tags`, чтобы новость не попадала в ленту с `slug = NULL`. В `smartMatchTags` передаётся `title_ru \|\| title_original` / `summary_ru \|\| summary_original` (защита от `NULL` до перевода) |
 | Ленты | `src/routes/news.ts` | `slug` добавлен во все SELECT: `/global`, `/`, `/tags/:tagId`, `/search` |
 | Загрузка по slug | `GET /api/news/by-slug/:slugOrId` | Публичный; ищет по `slug`, fallback по UUID `id` (`::uuid`) |
 | Tag enrichments | `GET /api/news/by-slug/:slugOrId/tag-enrichments` | То же + `matched_tags`/`tag_impact` |

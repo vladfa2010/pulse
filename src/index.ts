@@ -3984,14 +3984,17 @@ app.get('/backfill-tags', async (req, res) => {
 
     // Find articles without matched_tags
     const articles = await query(
-      `SELECT id, title_ru, title_original, summary_ru FROM news
+      `SELECT id, title_ru, title_original, summary_ru, summary_original FROM news
        WHERE matched_tags IS NULL OR array_length(matched_tags, 1) IS NULL
        LIMIT 200`
     );
 
     let updated = 0;
     for (const row of articles.rows) {
-      const tags = await smartMatchTags(row.title_ru, row.summary_ru);
+      // ТЗ-274: до перевода title_ru/summary_ru = NULL (smartMatchTags падает на .slice) — берём оригинал
+      const matchTitle = row.title_ru || row.title_original || ''
+      const matchSummary = row.summary_ru || row.summary_original || ''
+      const tags = matchTitle ? await smartMatchTags(matchTitle, matchSummary) : []
       if (tags.length > 0) {
         // ТЗ-274: slug атомарно с тегами (как в News Processor), существующий slug не перезаписываем
         await query(
