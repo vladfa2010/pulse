@@ -66,8 +66,9 @@
 | `slugify.ts` | `src/utils/slugify.ts` | Транслитерация, cleanup, UUID-suffix (8 символов) |
 | Генерация slug | `src/services/newsProcessor.ts` | `COALESCE(news.slug, $18)` — существующий slug не перезаписывается |
 | Backfill | `index.ts` startup | `autoBackfillSlugs()` — заполняет пустые slug при старте (`LIMIT 5000`) |
+| Backfill тегов | `index.ts` `GET /backfill-tags` | ТЗ-274: проставляет `slug = COALESCE(news.slug, slugify(title_original \|\| title_ru, id))` атомарно с `matched_tags`, чтобы новость не попадала в ленту с `slug = NULL` |
 | Ленты | `src/routes/news.ts` | `slug` добавлен во все SELECT: `/global`, `/`, `/tags/:tagId`, `/search` |
-| Загрузка по slug | `GET /api/news/by-slug/:slugOrId` | Ищет по `slug`, fallback по UUID `id` (`::uuid`) |
+| Загрузка по slug | `GET /api/news/by-slug/:slugOrId` | Публичный; ищет по `slug`, fallback по UUID `id` (`::uuid`) |
 | Tag enrichments | `GET /api/news/by-slug/:slugOrId/tag-enrichments` | То же + `matched_tags`/`tag_impact` |
 | OG endpoint | `GET /n/:slug` | HTML без JS-редиректа, с `og:*`, `twitter:*`, JSON-LD Article, canonical |
 | Sitemap | `GET /sitemap.xml` | XML с 5000 URL за 30 дней |
@@ -81,11 +82,11 @@
 | Hash migration | `src/App.tsx` | Переадресует старые `/#/news/slug` → `/news/slug` |
 | Dual Routes | `src/App.tsx` | Первый `<Routes>` на `state?.background \|\| location`, второй — модалка (без условия) |
 | Close behavior | `src/App.tsx` | `handleClose` выбирает `navigate(-1)` для overlay или `navigate('/')` для standalone |
-| Модалка | `src/components/NewsDetailModal.tsx` | Загружает по `slugOrId`, шарит `/news/{slug}` через `BASE_URL` |
-| SEO title/canonical | `src/components/NewsDetailModal.tsx` | Меняет `document.title` и `<link rel="canonical">` при открытии |
+| Модалка | `src/components/NewsDetailModal.tsx` | Загружает по `slugOrId`, шарит `/news/{slug \|\| id}` через `BASE_URL`. При 404 (ТЗ-274) показывает «Новость недоступна — удалена или объединена с дубликатом» и инвалидирует `['unreadNews']`, `['historyNews']`, `['globalNews']`, `['demoFeed']` |
+| SEO title/canonical | `src/components/NewsDetailModal.tsx` | Меняет `document.title` и `<link rel="canonical">` (`/news/{slug \|\| id}`) при открытии |
 | Нативный шеринг | `src/components/NewsDetailModal.tsx` + `@capacitor/share` | Android Sharesheet / iOS Share Sheet; web fallback на Telegram |
 | Мобильные ссылки | `.env.production`/`.env.development` | `VITE_FRONTEND_URL` — в Capacitor ссылки с продового домена |
-| Карусели / лента | `UnreadNewsCarousel`, `AllNewsCarousel`, `NewsFeed` | `navigate(/news/${slug}, { state: { background: location } })` |
+| Карусели / лента | `UnreadNewsCarousel`, `AllNewsCarousel`, `GlobalNewsCarousel`, `DemoFeedCarousel`, `NewsFeed`, `BucketDigestBlock`, `AdviserClientPage` | ТЗ-274: `navigate(/news/${slug \|\| id}, { state: { background: location } })` — карточка без slug открывается по UUID, а не ведёт на `/news/null` |
 | OG-изображение | `public/og-default.png` | 1200×630 px |
 | Android intent-filter | `android/app/src/main/AndroidManifest.xml` | `com.pulse.app` + `pulse.inside-trade.ru/news/` |
 
