@@ -85,7 +85,7 @@
 | Модалка | `src/components/NewsDetailModal.tsx` | Загружает по `slugOrId`, шарит `/news/{slug \|\| id}` через `BASE_URL`. При 404 (ТЗ-274) показывает «Новость недоступна — удалена или объединена с дубликатом» и инвалидирует `['unreadNews']`, `['historyNews']`, `['globalNews']`, `['demoFeed']` |
 | SEO title/canonical | `src/components/NewsDetailModal.tsx` | Меняет `document.title` и `<link rel="canonical">` (`/news/{slug \|\| id}`) при открытии |
 | Нативный шеринг | `src/components/NewsDetailModal.tsx` + `@capacitor/share` | Android Sharesheet / iOS Share Sheet; web fallback на Telegram |
-| Мобильные ссылки | `.env.production`/`.env.development` | `VITE_FRONTEND_URL` — в Capacitor ссылки с продового домена |
+| Мобильные ссылки | `src/components/NewsDetailModal.tsx` | Константа `BASE_URL = 'https://pulse.inside-trade.ru'` — единый домен для web и Capacitor (в WebView `window.location.origin` = `https://localhost`, а `VITE_FRONTEND_URL` из `.env.production` содержал устаревший `sslip.io`) |
 | Карусели / лента | `UnreadNewsCarousel`, `AllNewsCarousel`, `GlobalNewsCarousel`, `DemoFeedCarousel`, `NewsFeed`, `BucketDigestBlock`, `AdviserClientPage` | ТЗ-274: `navigate(/news/${slug \|\| id}, { state: { background: location } })` — карточка без slug открывается по UUID, а не ведёт на `/news/null` |
 | OG-изображение | `public/og-default.png` | 1200×630 px |
 | Android intent-filter | `android/app/src/main/AndroidManifest.xml` | `com.pulse.app` + `pulse.inside-trade.ru/news/` |
