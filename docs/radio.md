@@ -532,14 +532,21 @@ fallback). Payload:
   пустые reasoning пропускаются, теги юзера идут первыми по |score|.
   После `stripHtml` `title`/`text` проходят `cleanRadioText()` (ТЗ-264, задача 5) —
   чистый текст и в `QueuePanel`, и в озвучке.
-- **`textClean.ts` (ТЗ-264, задачи 3 и 5):**
+- **`textClean.ts` (ТЗ-264, задачи 3 и 5, с правками ревью):**
   - `cleanRadioText(s)` — снимает эмодзи/ZWJ/Variation Selectors и markdown-разметку
-    (`**bold**`, `*italic*`, `[text](url)` → `text`, `# Заголовок` → `Заголовок`),
-    схлопывает двойные пробелы; хэштеги `#тег` и подчёркивания внутри слов/тегов сохраняет;
-  - `stripTitlePrefix(title, text)` — если нормализованный текст начинается с нормализованного
-    заголовка, срезает префикс от исходного текста до конца первого предложения/абзаца
-    (обрезанный посреди слова заголовок Telegram не даёт «в Е. вропе»); используется
-    в `buildSegments` (`core`) и `titleWithText` (`buildPersonalSummary`/`buildMarketSummary`).
+    (`**bold**`, в т.ч. TG-вариант с пробелами `**Резаи: **`, `*italic*`, `[text](url)` → `text`,
+    `# Заголовок` → `Заголовок`), схлопывает двойные пробелы; хэштеги `#тег` и подчёркивания
+    внутри слов/тегов сохраняет. `stripHtml` в `newsAdapter.ts` декодирует и HTML-сущности
+    (`&#xA0;`, `&amp;`) даже при отсутствии тегов `<`;
+  - `formatTitleWithBody(title, text)` — собирает `core` в `buildSegments` и `titleWithText`
+    (`buildPersonalSummary`/`buildMarketSummary`). Заголовок и текст нормализуются **одним**
+    посимвольным проходом `toNormChars` (дефисы/пунктуация/эмодзи не дают расхождения).
+    Если текст начинается с заголовка на границе предложения/абзаца — повтор первого
+    предложения срезается (текст без финальной точки и `.Текст` без пробела сохраняются);
+    если заголовок перетекает в то же предложение (обрезан посреди слова/фразы или короткая
+    тема) — снимается только повторённый префикс, продолжение склеивается без потери слов.
+    Короткие заголовки (< 4 букв/цифр) и mid-word совпадения коротких слов («Сбер»/«Сбербанк»)
+    не дедуплицируются; двойная точка «..» не ставится.
 - **`calendarAdapter.ts`** — `adaptCalendarToday()`: события дня `date === server_date`
   из ответа `GET /api/calendar`, плоский список, время из заголовка regex
   `/(\d{1,2})[:.](\d{2})/` → `HH:MM`, без времени — в конец сортировки.
@@ -627,8 +634,8 @@ fallback). Payload:
 
 ### Гейты и деплой фронта
 
-Перед коммитом: `npx tsc --noEmit` + `npx vitest run src/` (на 2026-12-16 — **912 тестов
-в 111 файлах**, из них **184** в `src/lib/radio/`, `useSpeech.marking.tz254.test.ts`,
+Перед коммитом: `npx tsc --noEmit` + `npx vitest run src/` (на 2026-12-16 — **918 тестов
+в 111 файлах**, из них **190** в `src/lib/radio/`, `useSpeech.marking.tz254.test.ts`,
 `radioWarmStart.tz258.test.tsx`, `summaryBar.tz259.test.tsx`, `radioGuestFeed.tz260.test.tsx`,
 `radioAutoplayGate.tz262.test.tsx` и `speechQuality.tz264.test.tsx`; тест `radioTz256.test.ts`
 детерминирован по дате/TZ).
@@ -684,15 +691,17 @@ onend/onerror) с устаревшей генерацией выходят мо�
 
 - `plural.ts` (ТЗ-256) — единая русская плюрализация (`pluralRu`, `pluralSources`,
   `unreadWord`, `percentWordForIndex` и др.); `scripts.ts` реэкспортирует `pluralSources`.
-- `ttsSanitizer.ts` (ТЗ-256) — текстовый санитайзер чисел/годов/дробных и ссылок
-  перед TTS (без SSML).
+- `ttsSanitizer.ts` (ТЗ-256, ТЗ-264) — текстовый санитайзер чисел/годов/дробных и ссылок
+  перед TTS (без SSML); годы со словом «год» — порядковые со склонением.
 - `scripts.ts` — `buildSegments(item, mode, reflectReasoning)`:
   text (1 сегмент) / reflect (новость + reasoning) / podcast (5 сегментов,
   host+guest; открывающая реплика по bucket-у score ≥8.5/≥7/иное; «Размышление. »
   срезается из реплики аналитика). `scorePhrase` — «Оценка N и N из десяти»
-  (8.5 → «8 и 5»), score = 0 → фразы нет. При `text === title` или пустом `text`
-  заголовок читается один раз (ТЗ-256); при `clusterGrowing` — префикс
-  «Сюжет развивается прямо сейчас: ».
+  (8.5 → «8 и 5»), score = 0 → фразы нет. Сборка заголовка и тела — через
+  `formatTitleWithBody` (ТЗ-264): при `text === title`, пустом `text` или префиксе
+  заголовка повтор убирается без потери продолжения и без двойной точки; при
+  `clusterSize = 2` глагол в ед.ч. («Сюжет подал ещё один источник.»); при
+  `clusterGrowing` — префикс «Сюжет развивается прямо сейчас: ».
 - `greeting.ts` — `buildGreeting(unreadCount, pickedCount, d, isLoggedIn, moodOverride?)`
   (ТЗ-256: плюрализация, связка «P главных из U», сводка каскадов вместо MOOD
   утром/вечером), `sound.ts`, `share.ts`.
