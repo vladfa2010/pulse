@@ -53,6 +53,7 @@ Finam: тикеры из активных тегов портфеля)** ✅.
 | ТЗ-260 (2026-12-11, гостевой эфир) новости гостя из публичного `GET /api/news/global` (`['radio','feed','global']`), реальный счётчик N в приветствии, очередь по score/кластерам; гостю не шлются `POST /news/:id/read` и `GET /user/summary-global` | ✅ на проде | 2026-12-13 |
 | ТЗ-262 автопоток SSE только в активном эфире (`started && !userStopped && current !== null`); пометка «прочитано» по натуральному завершении карточки (`useSpeech.onEntryEnd`), пауза/резюм/скип/стоп не помечают | ✅ на проде | 2026-12-13 |
 | ТЗ-263 рамка шага «Пока вас не было»: вводный сегмент «Пока вас не было — пройдусь по времени, что накопилось.» + «<Слот>, пока вас не было, — N …» в каждом слоте (`bucketsAdapter.ts`) | ✅ на проде | 2026-12-14 |
+| ТЗ-264 качество речи эфира: ординальные годы со склонением (`yearToOrdinalWords`), ед.ч. каскада при 1 доп. источнике, дедуп префикса заголовка (`textClean.ts` `stripTitlePrefix`), префикс «По вашей теме …» один раз на серию (`getTopUserTheme` + `lastUserThemeRef`), чистка эмодзи/markdown карточек (`cleanRadioText`) | ✅ на проде | 2026-12-16 |
 
 ## Матрица переключателей (ТЗ-46)
 
@@ -529,13 +530,26 @@ fallback). Payload:
      выглядел бы как реальная оценка).
   `reprint = source_count > 1`. `buildImpactLines()` — строки «<тег>: +N — reasoning»:
   пустые reasoning пропускаются, теги юзера идут первыми по |score|.
+  После `stripHtml` `title`/`text` проходят `cleanRadioText()` (ТЗ-264, задача 5) —
+  чистый текст и в `QueuePanel`, и в озвучке.
+- **`textClean.ts` (ТЗ-264, задачи 3 и 5):**
+  - `cleanRadioText(s)` — снимает эмодзи/ZWJ/Variation Selectors и markdown-разметку
+    (`**bold**`, `*italic*`, `[text](url)` → `text`, `# Заголовок` → `Заголовок`),
+    схлопывает двойные пробелы; хэштеги `#тег` и подчёркивания внутри слов/тегов сохраняет;
+  - `stripTitlePrefix(title, text)` — если нормализованный текст начинается с нормализованного
+    заголовка, срезает префикс от исходного текста до конца первого предложения/абзаца
+    (обрезанный посреди слова заголовок Telegram не даёт «в Е. вропе»); используется
+    в `buildSegments` (`core`) и `titleWithText` (`buildPersonalSummary`/`buildMarketSummary`).
 - **`calendarAdapter.ts`** — `adaptCalendarToday()`: события дня `date === server_date`
   из ответа `GET /api/calendar`, плоский список, время из заголовка regex
   `/(\d{1,2})[:.](\d{2})/` → `HH:MM`, без времени — в конец сортировки.
 - **`buildReflectReasoning.ts`** — цепочка фразы «Что это значит»: ① reasoning по тегу
   юзера (с префиксом «По вашей теме <name>: ») → ② чужой тег с max |score| →
   ③ второй абзац `sentiment_reasoning` (сплит по `\n\n`) → ④ детерминированный
-  дефолт (хэш от id, фразы из прототипа `scripts.ts`).
+  дефолт (хэш от id, фразы из прототипа `scripts.ts`). ТЗ-264 (задача 4):
+  `getTopUserTheme(item, userTagIds)` + 4-й параметр `prevUserTheme` — в серии новостей
+  одной темы префикс звучит только на первой (`lastUserThemeRef` в `useSpeech`,
+  сбрасывается в `stopAll`).
 - **`adapters/indexAdapter.ts` (ТЗ-256)** — `fetchIndexQuote()` (`GET /api/market/index-quote`,
   кэш 60 с, ошибка → `null`) и `buildIndexSegments()`.
 - **`adapters/bucketsAdapter.ts` (ТЗ-256/ТЗ-257)** — `buildBucketStep(buckets)` из поля `buckets`
@@ -613,10 +627,11 @@ fallback). Payload:
 
 ### Гейты и деплой фронта
 
-Перед коммитом: `npx tsc --noEmit` + `npx vitest run src/` (на 2026-12-13 — **887 тестов
-в 109 файлах**, из них **169** в `src/lib/radio/`, `useSpeech.marking.tz254.test.ts`,
-`radioWarmStart.tz258.test.tsx`, `summaryBar.tz259.test.tsx`, `radioGuestFeed.tz260.test.tsx`
-и `radioAutoplayGate.tz262.test.tsx`; тест `radioTz256.test.ts` детерминирован по дате/TZ).
+Перед коммитом: `npx tsc --noEmit` + `npx vitest run src/` (на 2026-12-16 — **912 тестов
+в 111 файлах**, из них **184** в `src/lib/radio/`, `useSpeech.marking.tz254.test.ts`,
+`radioWarmStart.tz258.test.tsx`, `summaryBar.tz259.test.tsx`, `radioGuestFeed.tz260.test.tsx`,
+`radioAutoplayGate.tz262.test.tsx` и `speechQuality.tz264.test.tsx`; тест `radioTz256.test.ts`
+детерминирован по дате/TZ).
 Прод-деплой на VPS — скриптом `/opt/pulse/update-frontend.sh` по `DEPLOYMENT.md`:
 сборка в Docker `node:20` (`tsc && vite build && patch-build-meta && seo-prerender`
 с `VITE_TOPICS_ENABLED=true`), rsync в `/opt/pulse/frontend/dist`, маркер
@@ -1414,9 +1429,12 @@ useMusicOnIdle видел `!isSpeaking && queue.length === 0` = idle → зап�
 - Прогноз саммари (`buildMarketSummary(..., accumulatedMs)`): при известном темпе
   «Следующее саммари — примерно через H час/часа/часов при текущем темпе ленты.»
   (`H = max(1, round(threshold / (freshCount / hours)))`), иначе прежний текст.
-- Новость с `text === title` или пустым `text` читается один раз во всех режимах
+- Новость с `text === title`, пустым `text` или текстом, начинающимся с заголовка
+  (`stripTitlePrefix`, ТЗ-264), читается один раз во всех режимах
   (`text`, `reflect`, `podcast`, саммари). При `clusterGrowing === true` каскадная
-  реплика начинается с «Сюжет развивается прямо сейчас: ».
+  реплика начинается с «Сюжет развивается прямо сейчас: ». При одном дополнительном
+  источнике каскада (`clusterSize = 2`) глагол в ед.ч.: «Сюжет подал ещё один источник.» /
+  «…перепечатал ещё один источник.» (ТЗ-264).
 
 ### Санитайзер речи (`ttsSanitizer.ts`) и плюрализация (`plural.ts`)
 
@@ -1425,8 +1443,13 @@ useMusicOnIdle видел `!isSpeaking && queue.length === 0` = idle → зап�
 - `sanitizeForTts` вызывается на входе сегментов в `useSpeech` (`enqueue`/`speakCustom`)
   и в префетче диалога — то есть **до** `makeKey` в `mp3Cache`, одинаково для Minimax
   и браузерного фолбэка:
-  - годы `19xx/20xx` и целые ≥ 100 (включая `3 152` с NBSP/пробелом) — прописью
-    (`2026` → «две тысячи двадцать шесть», `1998` → «тысяча девятьсот девяносто восемь»);
+  - годы со словом `год/года/году/годе` — порядковые со склонением (`yearToOrdinalWords`,
+    ТЗ-264): «в 2027 году» → «в две тысячи двадцать седьмом году», «к 2026 году» →
+    «к две тысячи двадцать шестому году», «2026 года» → «две тысячи двадцать шестого года»,
+    «в 2000 году» → «в двухтысячном году», «к 2100 году» → «к две тысячи сотому году»;
+    без слова «год» — кардинальные, как раньше (`2026` → «две тысячи двадцать шесть»,
+    `1998` → «тысяча девятьсот девяносто восемь»); прочие целые ≥ 100 (включая `3 152`
+    с NBSP/пробелом) — тоже кардинальные прописью;
   - дробные — прописью в женском роде (`152,7` → «сто пятьдесят две целых семь десятых»,
     `0,54` → «ноль целых пятьдесят четыре сотых»);
   - счётчики 1–99 остаются цифрами; не трогаем `<#0.5#>`, токены с латиницей
