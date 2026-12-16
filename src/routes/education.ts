@@ -25,6 +25,7 @@ import { optionalAuth } from '../middleware/optionalAuth';
 import { checkRateLimit, lmsCalendarMatchLimiter, lmsFreeDownloadLimiter, lmsSubmissionLimiter, ogRenderLimiter } from '../middleware/rateLimit'; // ТЗ-205 ogRenderLimiter
 import { getActivePlans, getUserSubscription, parseDbJson } from '../services/subscription';
 import { getCached } from '../services/education/cache';
+import { loadClubFlags, hasActiveClubSubscription, CLUB_PLAN_ID } from '../services/education/club'; // ТЗ-277
 import { getGraphCached, invalidateGraphCache } from '../services/education/knowledgeGraph'; // ТЗ-107 v3: кэш графа
 import { isEducationGraphEnabled } from '../config/knowledgeGraph'; // ТЗ-107 v3: фичефлаг графа
 import { isEducationMatchEnabled } from '../services/education/match'; // ТЗ-103 Задача 6: фичефлаг мэтчинга
@@ -122,6 +123,7 @@ interface PublicCourse {
   students_count: number;
   visibility: string; // 'public' | 'hidden' — для пилюли «Скрытый курс» (mine-выборка)
   tariff_name: string | null; // самый дешёвый активный тариф, включающий курс
+  in_club: boolean; // ТЗ-277: входит в активный клубный план 'club' (безликий, входит в кэш)
 }
 
 function isExpiredCourse(row: any, now: number): boolean {
@@ -176,7 +178,7 @@ async function courseIdsByTopic(topic: string): Promise<Set<string> | null> {
   return new Set(rows.rows.map((r: any) => r.course_id));
 }
 
-function toPublicCourse(row: any, tags: { id: string; label: string }[], now: number, tariffName: string | null = null): PublicCourse {
+function toPublicCourse(row: any, tags: { id: string; label: string }[], now: number, tariffName: string | null = null, inClub = false): PublicCourse {
   return {
     id: row.id,
     slug: row.slug,
@@ -202,6 +204,7 @@ function toPublicCourse(row: any, tags: { id: string; label: string }[], now: nu
     students_count: Number(row.students_count) || 0,
     visibility: row.visibility ?? 'public',
     tariff_name: tariffName,
+    in_club: inClub,
   };
 }
 
@@ -245,8 +248,8 @@ async function loadCheapestTariffNames(courseIds: string[]): Promise<Map<string,
 // ═══════════════════════════════════════════════════════════════════════════
 router.get('/courses', optionalAuth, h(async (req, res) => {
   const filter = String(req.query.filter || 'all');
-  if (!['all', 'free', 'paid', 'hot', 'mine'].includes(filter)) {
-    return fail(res, 400, "filter — только all|free|paid|hot|mine");
+  if (!['all', 'free', 'paid', 'hot', 'club', 'mine'].includes(filter)) {
+    return fail(res, 400, "filter — только all|free|paid|hot|club|mine");
   }
   const topic = String(req.query.topic || '').trim();
   const category = String(req.query.category || '').trim();
@@ -283,9 +286,19 @@ router.get('/courses', optionalAuth, h(async (req, res) => {
           AND NOT (c.source_type IS NOT NULL AND c.source_news_id IS NULL)`;
       }
       params.push(category);
+      // ТЗ-277: фильтр «Клуб» — курсы с привязкой к активному плану 'club' (любая цена)
+      let clubClause = '';
+      if (filter === 'club') {
+        params.push(CLUB_PLAN_ID);
+        clubClause = `AND EXISTS (
+          SELECT 1 FROM course_tariffs t
+          JOIN subscription_plans sp ON sp.id = t.plan_id
+          WHERE t.course_id = c.id AND sp.id = $2 AND sp.is_active = TRUE AND sp.deleted_at IS NULL
+        )`;
+      }
       where = `c.status = 'published' AND c.deleted_at IS NULL AND c.visibility = 'public'
                AND ($1 = '' OR c.category_id = $1)
-               ${priceClause} ${typeClause}`;
+               ${priceClause} ${typeClause} ${clubClause}`;
     }
 
     const rows = await query(
@@ -308,10 +321,12 @@ router.get('/courses', optionalAuth, h(async (req, res) => {
       list = list.filter((r: any) => topicIds?.has(r.id));
     }
 
-    const tagMap = await loadCourseTags(list.map((r: any) => r.id));
-    const tariffMap = await loadCheapestTariffNames(list.map((r: any) => r.id));
+    const ids = list.map((r: any) => r.id);
+    const tagMap = await loadCourseTags(ids);
+    const tariffMap = await loadCheapestTariffNames(ids);
+    const clubSet = await loadClubFlags(ids); // ТЗ-277
     const courses = list.map((r: any) =>
-      toPublicCourse(r, tagMap.get(r.id) || [], now, tariffMap.get(r.id) ?? null),
+      toPublicCourse(r, tagMap.get(r.id) || [], now, tariffMap.get(r.id) ?? null, clubSet.has(r.id)),
     );
 
     if (filter === 'mine') {
@@ -348,11 +363,24 @@ router.get('/courses', optionalAuth, h(async (req, res) => {
       [userId],
     );
     const enrollMap = new Map(enrollR.rows.map((r: any) => [r.course_id, r.source]));
-    const mark = (c: PublicCourse) => ({ ...c, my_enrollment: enrollMap.has(c.id), enrollment_source: enrollMap.get(c.id) ?? null });
-    result.shelves.hot = result.shelves.hot.map(mark);
-    result.shelves.recommended = result.shelves.recommended.map(mark);
-    result.shelves.fresh = result.shelves.fresh.map(mark);
-    result.catalog = result.catalog.map(mark);
+    // ТЗ-277: персональный флаг «Открыто по клубу» — только активному клубнику на клубном курсе
+    const clubUnlocked = await hasActiveClubSubscription(userId);
+    const mark = (c: PublicCourse) => ({
+      ...c,
+      my_enrollment: enrollMap.has(c.id),
+      enrollment_source: enrollMap.get(c.id) ?? null,
+      club_unlocked: clubUnlocked && c.in_club,
+    });
+    // Не мутируем объект из getCached: иначе персональные club_unlocked/my_enrollment
+    // оставались бы в кэше и утекали гостю следующего запроса (ТЗ-277).
+    return res.json({
+      shelves: {
+        hot: result.shelves.hot.map(mark),
+        recommended: result.shelves.recommended.map(mark),
+        fresh: result.shelves.fresh.map(mark),
+      },
+      catalog: result.catalog.map(mark),
+    });
   }
 
   res.json(result);

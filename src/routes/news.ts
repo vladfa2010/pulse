@@ -39,6 +39,7 @@ import { SEARCH_COURSES_ENABLED, SEARCH_LESSONS_ENABLED } from '../config/course
 import { NEWS_MATERIALS_ENABLED } from '../config/newsMaterials'; // ТЗ-229
 import { checkRateLimit, newsMaterialsLimiter } from '../middleware/rateLimit'; // ТЗ-229: лимит тяжёлого батч-lookup
 import { materialsForVector, materialsCountsForNews, parseVectorText } from '../services/education/newsMaterials'; // ТЗ-229
+import { loadClubFlags, hasActiveClubSubscription } from '../services/education/club'; // ТЗ-277
 import { nowSql } from '../utils/nowSql';
 import { bufferToVector, cosine } from '../services/education/knowledgeGraph';
 
@@ -832,7 +833,7 @@ router.get('/search', authMiddleware, async (req: AuthRequest, res) => {
         const vecLiteral = vectorLiteral(vectors[0]);
         semantic = await semanticNewsSearch(articles, vecLiteral);
         if (SEARCH_COURSES_ENABLED) {
-          courses = await searchCoursesByVector(vecLiteral);
+          courses = await searchCoursesByVector(vecLiteral, req.user!.userId); // ТЗ-277: клубные флаги
         }
         // ТЗ-215: уроки делят тот же query-вектор (number[] — косинус считаем
         // в Node, т.к. lesson_embeddings.vector — BYTEA, не pgvector).
@@ -944,7 +945,7 @@ async function semanticNewsSearch(
 // перебор дёшев (курсов десятки, индекс не нужен — прецедент embeddings.md:91).
 // Фильтры: published + не удалён + public + эмбеддинг есть — иначе hidden/
 // draft курсы утекают в публичную выдачу (анти-энумерация, как в графе знаний).
-async function searchCoursesByVector(vecLiteral: string): Promise<any[] | null> {
+async function searchCoursesByVector(vecLiteral: string, userId: string): Promise<any[] | null> {
   const res = await query(
     `SELECT c.id, c.slug, c.title, c.cover_url, c.type, c.size, c.price, c.badges,
             cc.id AS category_id, cc.name AS category_name,
@@ -971,7 +972,20 @@ async function searchCoursesByVector(vecLiteral: string): Promise<any[] | null> 
       ...r,
       category: category_id ? { id: category_id, name: category_name } : null,
     }));
-  return matched.length > 0 ? matched : null;
+  if (matched.length === 0) return null;
+
+  // ТЗ-277: паритет карточки с витриной — плашка «Клуб» и «Открыто по клубу» для клубника
+  const ids = matched.map((r: any) => r.id);
+  const [clubSet, clubUnlocked] = await Promise.all([
+    loadClubFlags(ids),
+    hasActiveClubSubscription(userId),
+  ]);
+  return matched.map((r: any) => ({
+    ...r,
+    price: Number(r.price),
+    in_club: clubSet.has(r.id),
+    club_unlocked: clubUnlocked && clubSet.has(r.id),
+  }));
 }
 
 // ТЗ-215: подбор уроков по смыслу для раздела «Уроки по теме» — тот же
