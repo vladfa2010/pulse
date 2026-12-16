@@ -5,7 +5,7 @@
  * конвейер М3 знает адаптер и проставляет source при записи в raw.
  */
 
-export type EventKind = 'МСФО' | 'РСБУ' | 'СД' | 'СА' | 'Дивиденды' | 'Другое'
+export type EventKind = 'МСФО' | 'РСБУ' | 'СД' | 'СА' | 'Дивиденды' | 'Облигации' | 'Другое'
 export type EventStatus = 'confirmed' | 'expected'
 
 export interface NormalizedCompany {

@@ -172,7 +172,7 @@ async function main() {
 
     sockets[0].emit('open');
     const subs = sockets[0].sent.map((b) => unpack(b));
-    check('open → две MessagePack-подписки с op=sub', client.getStatus().status === 'online' && subs.length === 2 && subs.every((s: any) => s.op === 'sub' && s.version === 1 && s.partition === 'all'), subs);
+    check('open → три MessagePack-подписки с op=sub (monsters, leaders, calendar)', client.getStatus().status === 'online' && subs.length === 3 && subs.every((s: any) => s.op === 'sub' && s.version === 1 && s.partition === 'all') && subs[2].product === 'calendar', subs);
 
     sockets[0].emit('close');
     const st = client.getStatus();

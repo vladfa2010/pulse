@@ -495,7 +495,7 @@ Query-параметры:
 | `date` | DATE NOT NULL | Дата события. |
 | `weekday` | VARCHAR(2) NOT NULL | День недели. |
 | `title` | TEXT NOT NULL | Название события. |
-| `kind` | VARCHAR(10) NOT NULL | `МСФО` \| `РСБУ` \| `СД` \| `СА` \| `Дивиденды` \| `Другое`. |
+| `kind` | VARCHAR(10) NOT NULL | `МСФО` \| `РСБУ` \| `СД` \| `СА` \| `Дивиденды` \| `Облигации` (ТЗ-279) \| `Другое`. |
 | `status` | VARCHAR(10) NOT NULL | `confirmed` \| `expected`. |
 | `company` | VARCHAR(100) NOT NULL | Название компании. |
 | `ticker` | VARCHAR(10) NOT NULL | Тикер. |
@@ -947,6 +947,46 @@ data: {}
 ```
 
 Фронтенд в `useSseNews` ловит его и инвалидирует `queryKey: ['calendar']`.
+
+---
+
+## Автозаполнение из TimeMachine (ТЗ-279)
+
+Поток `calendar` фабрики данных (`wss://159.194.201.43.sslip.io/stream`, см. [`docs/timemachine.md`](timemachine.md)) автоматически наполняет календарь дивидендами и событиями по облигациям.
+
+### Таблица `corp_events`
+
+Отдельный слой рядом с каноном (`rewriteCanonical()` его не перезаписывает):
+
+| Поле | Назначение |
+|------|------------|
+| `symbol` | Символ фабрики (`SBER@MISX`) — часть UNIQUE `(symbol, event_date, label)` |
+| `ticker` | Короткий тикер (`SBER`, часть до `@`, upper) — для матчинга с тегами/портфелем |
+| `name` | Название от фабрики (fallback, если эмитента нет в нашем справочнике) |
+| `event_date` | Дата события (`YYYY-MM-DD`) |
+| `title` | Вид события для группировки (`Дивиденд`, `Купон`, `Амортизация`, `Оферта`, …) |
+| `label` | Полный `label` фабрики с суммой (`Дивиденд 37,64 RUB`, `Купон 82,72₽`) |
+| `kind` | `Дивиденды` или `Облигации` (новый сквозной `EventKind`, цвет `#60A5FA`) |
+| `past` | Нормализованный флаг фабрики: `past = (e.past === true)` — у будущих событий поле в потоке отсутствует |
+| `source` | `'timemachine'` |
+| `updated_at` | Время последнего resync |
+
+Индексы: `corp_events_uq (symbol, event_date, label)`, `corp_events_date_idx (event_date)`, `corp_events_ticker_idx (ticker)`. Создаётся из `schema.sql` и идемпотентно в `ensureCorpEventsTable()` перед первым resync.
+
+### Конвейер записи (`services/timemachine/`)
+
+1. `calendarStream` (`streams.ts`) принимает `snapshot` / `delta { action: 'replace' }` и применяет guards **до записи**: ≤ 2000 инструментов; ≤ 20 событий на инструмент — **все будущие (`!past`) + последние прошедшие** (фабрика отдаёт историю с 2008 г., поэтому `slice(0, 20)` отрезал бы будущее). Дедуп батча по `(symbol, event_date, label)`.
+2. После успешно применённого кадра `client.ts` вызывает `scheduleCorpEventsResync(events)` — fire-and-forget с коалесцингом (`pendingEvents`: повторный срез во время записи не теряется).
+3. `resyncCorpEventsNow` в `withCalendarTransaction`: `DELETE FROM corp_events WHERE source = 'timemachine'` + пакетный `INSERT … FROM unnest(...)` в PG (чанки `VALUES` в SQLite) + `ON CONFLICT DO UPDATE`.
+4. После коммита: `invalidateCalendarCache()` + `broadcastCalendarRefresh()` (SSE `calendar:refresh`) + info-лог `[TimeMachine] corp_events resync: N строк`. Первый `snapshot` при старте бэкенда заполняет таблицу сразу после деплоя.
+
+### Чтение в `GET /api/calendar`
+
+- `getCalendarData()` читает `calendar_events` и `corp_events` (`source = 'timemachine' AND past = FALSE`) за то же окно `server_date − 2 … +120` дней.
+- В `buildDays` канонические группы дня идут **первыми** (по алфавиту), corp-группы (`source: 'timemachine'`) — **после них**. В `CalendarCompany` аддитивно передаются `label` и `source`.
+- **Названия компаний:** `user_defined_tags` (`COALESCE(enriched_data->>'ticker', tag_id)` → `tag_name`) → справочник Finam `getAssets()` (`ticker@mic` / `ticker` → `name`, кэш 10 мин) → `corp_events.name`.
+- Если `calendar_events` пуст, но в `corp_events` есть данные — возвращается `200` (не `503 calendar_not_loaded`). Если пусты обе — прежний `503`.
+- При `reconnecting`/`auth_error` фабрики календарь продолжает отдавать последние записанные события из БД.
 
 ---
 

@@ -48,7 +48,7 @@ export interface LeadersState {
   updated_at: string | null;
 }
 
-export type TimeMachineState = MonsterState | LeadersState;
+export type TimeMachineState = MonsterState | LeadersState | CalendarStreamState;
 
 export interface StreamDefinition<S = any> {
   product: string;
@@ -263,4 +263,153 @@ export const leadersStream: StreamDefinition<LeadersState> = {
   describe: () => ({ product: 'leaders', version: 1, partition: 'all', mode: 'snapshot + replace / 10 min' }),
 };
 
-export const STREAMS: StreamDefinition[] = [monstersStream, leadersStream];
+// ─── Поток calendar → БД corp_events (ТЗ-279) ────────────────────────────────
+
+export const CALENDAR_MAX_INSTRUMENTS = 2000;
+export const CALENDAR_MAX_EVENTS_PER_INSTRUMENT = 20;
+
+export type CorpEventKind = 'Дивиденды' | 'Облигации' | 'Другое';
+
+export interface CorpEventRow {
+  symbol: string;
+  ticker: string;
+  name: string;
+  event_date: string;
+  title: string;
+  label: string;
+  kind: CorpEventKind;
+  past: boolean;
+}
+
+export interface CalendarInstrument {
+  symbol: string;
+  name: string;
+  events: Array<{ date: string; label: string; past: boolean }>;
+}
+
+export interface CalendarStreamState {
+  instruments: CalendarInstrument[];
+  events: CorpEventRow[];
+  updated_at: string | null;
+}
+
+export function classifyCorpLabel(label: string): { title: string; kind: CorpEventKind } {
+  const l = label.toLowerCase();
+  if (l.includes('дивиденд')) return { title: 'Дивиденд', kind: 'Дивиденды' };
+  if (l.includes('купон')) return { title: 'Купон', kind: 'Облигации' };
+  if (l.includes('амортизац')) return { title: 'Амортизация', kind: 'Облигации' };
+  if (l.includes('оферта')) return { title: 'Оферта', kind: 'Облигации' };
+  return { title: label.trim().split(/\s+/)[0] || 'Событие', kind: 'Другое' };
+}
+
+function isValidIsoDate(s: unknown): s is string {
+  if (typeof s !== 'string') return false;
+  const day = s.slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
+  const d = new Date(`${day}T00:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === day;
+}
+
+/**
+ * Нормализация среза calendar + guards ДО записи в БД:
+ *  - ≤ 2000 инструментов;
+ *  - ≤ 20 событий на инструмент: ВСЕ будущие (!past) + последние прошедшие.
+ *    Фабрика отдаёт события от старых к новым (с 2008 г.), поэтому slice(0, 20)
+ *    отрезал бы будущие события — берём хвост по дате.
+ *  - past нормализуется строго: у будущих событий поле отсутствует (undefined).
+ *  - Дедуп по (symbol, event_date, label) внутри батча перед unnest-INSERT.
+ */
+export function normalizeCalendarRows(
+  rows: unknown,
+  onAnomaly?: AnomalyHandler
+): { instruments: CalendarInstrument[]; events: CorpEventRow[] } {
+  if (!Array.isArray(rows)) return { instruments: [], events: [] };
+  if (rows.length > CALENDAR_MAX_INSTRUMENTS) {
+    onAnomaly?.('over_guard', `calendar instruments=${rows.length} > ${CALENDAR_MAX_INSTRUMENTS}`);
+  }
+
+  const instruments: CalendarInstrument[] = [];
+  const events: CorpEventRow[] = [];
+  const seenEvents = new Set<string>();
+
+  for (const raw of rows.slice(0, CALENDAR_MAX_INSTRUMENTS)) {
+    if (!raw || typeof raw !== 'object' || typeof raw.symbol !== 'string' || !raw.symbol.trim()) {
+      onAnomaly?.('bad_row', 'invalid calendar instrument');
+      continue;
+    }
+    const symbol = raw.symbol.trim();
+    const ticker = symbol.split('@')[0].toUpperCase();
+    const name = typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : ticker;
+    const rawEvents: unknown[] = Array.isArray(raw.events) ? raw.events : [];
+
+    const valid: Array<{ date: string; label: string; past: boolean }> = [];
+    for (const e of rawEvents) {
+      if (!e || typeof e !== 'object') {
+        onAnomaly?.('bad_row', `invalid calendar event ${symbol}`);
+        continue;
+      }
+      const ev = e as { date?: unknown; label?: unknown; past?: unknown };
+      if (!isValidIsoDate(ev.date) || typeof ev.label !== 'string' || !ev.label.trim()) {
+        onAnomaly?.('bad_row', `invalid calendar event ${symbol}`);
+        continue;
+      }
+      valid.push({ date: ev.date.slice(0, 10), label: ev.label.trim(), past: ev.past === true });
+    }
+    valid.sort((a, b) => a.date.localeCompare(b.date));
+
+    const future = valid.filter((e) => !e.past);
+    const past = valid.filter((e) => e.past);
+    const keptPast = future.length >= CALENDAR_MAX_EVENTS_PER_INSTRUMENT
+      ? []
+      : past.slice(-(CALENDAR_MAX_EVENTS_PER_INSTRUMENT - future.length));
+    const kept = [...keptPast, ...future];
+    if (rawEvents.length > kept.length) {
+      onAnomaly?.('over_guard', `${symbol}: events=${rawEvents.length} capped to ${kept.length}`);
+    }
+
+    instruments.push({ symbol, name, events: kept });
+    for (const e of kept) {
+      const dedupKey = `${symbol}|${e.date}|${e.label}`;
+      if (seenEvents.has(dedupKey)) continue;
+      seenEvents.add(dedupKey);
+      const { title, kind } = classifyCorpLabel(e.label);
+      events.push({ symbol, ticker, name, event_date: e.date, title, label: e.label, kind, past: e.past });
+    }
+  }
+
+  return { instruments, events };
+}
+
+export const calendarStream: StreamDefinition<CalendarStreamState> = {
+  product: 'calendar',
+  version: 1,
+  partition: 'all',
+  createState: () => ({ instruments: [], events: [], updated_at: null }),
+  onSnapshot: (payload: any, state, onAnomaly) => {
+    if (!payload || !Array.isArray(payload.rows)) {
+      onAnomaly?.('bad_snapshot', 'calendar payload.rows is not an array');
+      return false;
+    }
+    const norm = normalizeCalendarRows(payload.rows, onAnomaly);
+    state.instruments = norm.instruments;
+    state.events = norm.events;
+    state.updated_at = new Date().toISOString();
+    return true;
+  },
+  onDelta: (payload: any, state, onAnomaly) => {
+    if (payload?.action !== 'replace' || !Array.isArray(payload.rows)) {
+      onAnomaly?.('bad_action', `unknown calendar action ${String(payload?.action)}`);
+      return false;
+    }
+    const norm = normalizeCalendarRows(payload.rows, onAnomaly);
+    state.instruments = norm.instruments;
+    state.events = norm.events;
+    state.updated_at = new Date().toISOString();
+    return true;
+  },
+  getRows: (state) => ({ rows: state.instruments, updated_at: state.updated_at, row_count: state.instruments.length }),
+  getMeta: (state) => ({ updated_at: state.updated_at, row_count: state.instruments.length }),
+  describe: () => ({ product: 'calendar', version: 1, partition: 'all', mode: 'snapshot + replace / 24h → corp_events' }),
+};
+
+export const STREAMS: StreamDefinition[] = [monstersStream, leadersStream, calendarStream];

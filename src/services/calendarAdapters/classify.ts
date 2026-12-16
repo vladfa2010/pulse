@@ -28,6 +28,8 @@ export function detectKind(title: string): EventKind {
   if (t.includes('рсбу')) return 'РСБУ'
   // Дивиденды — после СД, чтобы «СД по дивидендам» шло в СД
   if (t.includes('дивиденд')) return 'Дивиденды'
+  // Облигации (ТЗ-279): купоны, амортизация, оферты
+  if (t.includes('купон') || t.includes('амортизац') || t.includes('оферта') || t.includes('облигац')) return 'Облигации'
   return 'Другое'
 }
 

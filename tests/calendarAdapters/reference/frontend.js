@@ -82,6 +82,8 @@ function detectKind(title) {
   if (t.includes('мсфо')) return 'МСФО'
   if (t.includes('рсбу')) return 'РСБУ'
   if (t.includes('дивиденд')) return 'Дивиденды'
+  // ТЗ-279: облигации — отдельный тип события (синхронно с calendarAdapters/classify.ts)
+  if (t.includes('купон') || t.includes('амортизац') || t.includes('оферта') || t.includes('облигац')) return 'Облигации'
   return 'Другое'
 }
 

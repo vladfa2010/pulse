@@ -22,6 +22,7 @@
 import WebSocket from 'ws';
 import { pack, unpack } from 'msgpackr';
 import { STREAMS, StreamDefinition, AnomalyHandler } from './streams';
+import { scheduleCorpEventsResync } from './corpEventsSync';
 
 export const TIMEMACHINE_ENDPOINT = 'wss://159.194.201.43.sslip.io/stream';
 const MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
@@ -359,8 +360,13 @@ export class TimeMachineClient {
       const applied = entry.def.onSnapshot(msg.payload, entry.state, onAnomaly);
       // Битый снапшот lastSeq не трогает; снапшот без конечного seq применяем,
       // но счётчик не сбрасываем (консервативно против старых дельт).
-      if (applied && hasFiniteSeq) entry.lastSeq = msg.seq;
-      else if (!hasFiniteSeq) this.warnThrottled('bad_seq', `snapshot ${entry.def.product} without finite seq`);
+      if (applied) {
+        if (hasFiniteSeq) entry.lastSeq = msg.seq;
+        // ТЗ-279: поток calendar персистится в БД (fire-and-forget с коалесцингом)
+        if (entry.def.product === 'calendar') scheduleCorpEventsResync(entry.state.events);
+      } else if (!hasFiniteSeq) {
+        this.warnThrottled('bad_seq', `snapshot ${entry.def.product} without finite seq`);
+      }
       return;
     }
 
@@ -379,6 +385,7 @@ export class TimeMachineClient {
       if (applied) {
         entry.lastSeq = msg.seq;
         this.deltasApplied += 1;
+        if (entry.def.product === 'calendar') scheduleCorpEventsResync(entry.state.events);
       } else {
         this.deltasDroppedStale += 1;
       }

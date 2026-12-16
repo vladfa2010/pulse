@@ -22,7 +22,7 @@ import { getAllTagNames } from './tagManager';
 // Types
 // ═══════════════════════════════════════════════════════════════════════════
 
-export type EventKind = 'МСФО' | 'РСБУ' | 'СД' | 'СА' | 'Дивиденды' | 'Другое';
+export type EventKind = 'МСФО' | 'РСБУ' | 'СД' | 'СА' | 'Дивиденды' | 'Облигации' | 'Другое';
 export type EventStatus = 'confirmed' | 'expected';
 
 export interface CalendarCompany {
@@ -31,6 +31,10 @@ export interface CalendarCompany {
   sources?: string[];
   tag_ids?: string[];
   matched_via?: string | null;
+  /** ТЗ-279: полный label события TimeMachine с суммой (напр. «Дивиденд 37,64 RUB»). */
+  label?: string;
+  /** ТЗ-279: источник автозаполнения (канонические события поле не имеют). */
+  source?: 'timemachine';
 }
 
 export interface CalendarEventGroup {
@@ -38,6 +42,8 @@ export interface CalendarEventGroup {
   kind: EventKind;
   status: EventStatus;
   companies: CalendarCompany[];
+  /** ТЗ-279: группа из слоя TimeMachine (идёт после канонических групп дня). */
+  source?: 'timemachine';
 }
 
 export interface CalendarDay {
@@ -75,7 +81,7 @@ export interface CalendarAdminEvent {
 // Constants
 // ═══════════════════════════════════════════════════════════════════════════
 
-const VALID_KINDS: EventKind[] = ['МСФО', 'РСБУ', 'СД', 'СА', 'Дивиденды', 'Другое'];
+const VALID_KINDS: EventKind[] = ['МСФО', 'РСБУ', 'СД', 'СА', 'Дивиденды', 'Облигации', 'Другое'];
 const VALID_STATUSES: EventStatus[] = ['confirmed', 'expected'];
 
 const MSK_OFFSET_MS = 3 * 60 * 60 * 1000;
@@ -245,16 +251,27 @@ interface CalendarRow {
   status: EventStatus;
   company: string;
   ticker: string;
+  label?: string;
+  source?: 'timemachine';
 }
 
 async function getGeneratedAt(): Promise<string | null> {
+  let ts = 0;
   try {
     const result = await query(`SELECT MAX(uploaded_at) as generated_at FROM calendar_sources`);
     const generatedAt = result.rows[0]?.generated_at;
-    return generatedAt ? new Date(generatedAt).toISOString() : null;
+    if (generatedAt) ts = new Date(generatedAt).getTime();
   } catch {
-    return null;
+    /* источников ещё нет */
   }
+  try {
+    const corp = await query(`SELECT MAX(updated_at) AS ts FROM corp_events WHERE source = 'timemachine'`);
+    const corpTs = corp.rows[0]?.ts ? new Date(corp.rows[0].ts).getTime() : 0;
+    if (corpTs > ts) ts = corpTs;
+  } catch {
+    /* corp_events ещё не создана */
+  }
+  return ts > 0 ? new Date(ts).toISOString() : null;
 }
 
 export async function isCalendarEmpty(): Promise<boolean> {
@@ -264,6 +281,49 @@ export async function isCalendarEmpty(): Promise<boolean> {
   } catch {
     return true;
   }
+}
+
+// ─── ТЗ-279: резолвер названий компаний для corp_events (теги → Finam → фабрика) ──
+let corpNamesCache: { at: number; map: Map<string, string> } | null = null;
+const CORP_NAMES_TTL_MS = 10 * 60 * 1000;
+
+async function getCorpCompanyNames(): Promise<Map<string, string>> {
+  if (corpNamesCache && Date.now() - corpNamesCache.at < CORP_NAMES_TTL_MS) {
+    return corpNamesCache.map;
+  }
+  const map = new Map<string, string>();
+  try {
+    const tags = await query(
+      `SELECT tag_id, tag_name, enriched_data->>'ticker' AS ticker
+       FROM user_defined_tags
+       WHERE tag_type = 'company'`
+    );
+    for (const r of tags.rows) {
+      const t = String(r.ticker || r.tag_id || '').toUpperCase();
+      if (t && r.tag_name && !map.has(t)) map.set(t, r.tag_name);
+    }
+  } catch {
+    /* теги недоступны — fallback на фабрику */
+  }
+
+  if (process.env.FINAM_MARKET_SECRET) {
+    try {
+      const { getAssets } = await import('./market/finamMarketAdapter');
+      const assets = await getAssets();
+      for (const a of assets) {
+        if (!a?.ticker || !a?.name || a.is_archived) continue;
+        const t = String(a.ticker).toUpperCase();
+        const sym = a.mic ? `${t}@${String(a.mic).toUpperCase()}` : t;
+        if (!map.has(sym)) map.set(sym, String(a.name));
+        if (!map.has(t)) map.set(t, String(a.name));
+      }
+    } catch {
+      /* Finam недоступен — используем название фабрики */
+    }
+  }
+
+  corpNamesCache = { at: Date.now(), map };
+  return map;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -282,22 +342,35 @@ export async function getCalendarData(): Promise<CalendarResponse> {
   const gen = calendarCacheGeneration;
 
   calendarCachePromise = (async (): Promise<CalendarResponse> => {
-    if (await isCalendarEmpty()) {
-      throw new CalendarNotLoadedError();
-    }
-
     const serverDate = await getMskDateString();
     const generatedAt = await getGeneratedAt();
     const windowStart = addDays(serverDate, -2);
     const windowEnd = addDays(serverDate, 120);
 
-    const result = await query(
-      `SELECT date, weekday, title, kind, status, company, ticker
-       FROM calendar_events
-       WHERE date >= $1 AND date <= $2
-       ORDER BY date, title`,
-      [windowStart, windowEnd]
-    );
+    // ТЗ-279: канонические события + слой corp_events (только будущие по флагу фабрики)
+    const [result, corpResult] = await Promise.all([
+      query(
+        `SELECT date, weekday, title, kind, status, company, ticker
+         FROM calendar_events
+         WHERE date >= $1 AND date <= $2
+         ORDER BY date, title`,
+        [windowStart, windowEnd]
+      ),
+      query(
+        `SELECT symbol, ticker, name, event_date, title, label, kind
+         FROM corp_events
+         WHERE source = 'timemachine' AND past = FALSE AND event_date >= $1 AND event_date <= $2
+         ORDER BY event_date, title, ticker`,
+        [windowStart, windowEnd]
+      ).catch(() => ({ rows: [] as any[] })),
+    ]);
+
+    if (result.rows.length === 0 && corpResult.rows.length === 0 && (await isCalendarEmpty())) {
+      const corpAny = await query(`SELECT 1 FROM corp_events WHERE source = 'timemachine' LIMIT 1`).catch(() => ({ rows: [] as any[] }));
+      if (corpAny.rows.length === 0) {
+        throw new CalendarNotLoadedError();
+      }
+    }
 
     const rows: CalendarRow[] = result.rows.map((r: any) => ({
       date: normalizeDbDate(r.date),
@@ -308,6 +381,25 @@ export async function getCalendarData(): Promise<CalendarResponse> {
       company: r.company,
       ticker: r.ticker,
     }));
+
+    if (corpResult.rows.length > 0) {
+      const names = await getCorpCompanyNames();
+      for (const r of corpResult.rows) {
+        const ticker = String(r.ticker || '').toUpperCase();
+        const symbol = String(r.symbol || '');
+        rows.push({
+          date: normalizeDbDate(r.event_date),
+          weekday: getWeekday(normalizeDbDate(r.event_date)),
+          title: r.title,
+          kind: r.kind,
+          status: 'confirmed',
+          company: names.get(symbol) || names.get(ticker) || r.name,
+          ticker,
+          label: r.label,
+          source: 'timemachine',
+        });
+      }
+    }
 
     const days = buildDays(rows);
     const stale = days.length === 0 || days[days.length - 1].date < windowStart;
@@ -351,26 +443,34 @@ function buildDays(rows: CalendarRow[]): CalendarDay[] {
     }
     const day = dayMap.get(row.date)!;
 
-    const groupKey = `${row.title}|${row.kind}`;
+    const groupKey = `${row.title}|${row.kind}|${row.source || ''}`;
     if (!day.groups.has(groupKey)) {
       day.groups.set(groupKey, {
         title: row.title,
         kind: row.kind,
         status: row.status,
         companies: [],
+        ...(row.source ? { source: row.source } : {}),
       });
     }
     const group = day.groups.get(groupKey)!;
-    group.companies.push({ name: row.company, ticker: row.ticker });
+    group.companies.push({
+      name: row.company,
+      ticker: row.ticker,
+      ...(row.label ? { label: row.label } : {}),
+      ...(row.source ? { source: row.source } : {}),
+    });
   }
 
   const days: CalendarDay[] = [];
   const sortedDates = Array.from(dayMap.keys()).sort();
   for (const date of sortedDates) {
     const day = dayMap.get(date)!;
-    const sortedGroups = Array.from(day.groups.values()).sort((a, b) =>
-      a.title.localeCompare(b.title, 'ru')
-    );
+    // Канонические группы — первыми (по алфавиту), corp-слой TimeMachine — после них
+    const sortedGroups = Array.from(day.groups.values()).sort((a, b) => {
+      if (a.source !== b.source) return a.source ? 1 : -1;
+      return a.title.localeCompare(b.title, 'ru');
+    });
     days.push({ date, weekday: day.weekday, groups: sortedGroups });
   }
 
