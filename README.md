@@ -147,6 +147,11 @@ Push-канал реализован через Firebase Cloud Messaging (FCM) �
 |--------|----------|----------|
 | GET | `/api/admin/stats` | Статистика |
 | GET | `/api/admin/users` | Список пользователей |
+| GET | `/api/admin/timemachine/status` | TimeMachine: статус WSS-фабрики данных (ТЗ-278) |
+| GET | `/api/admin/timemachine/monsters` | TimeMachine: крупные заявки стакана (mult desc) |
+| GET | `/api/admin/timemachine/leaders` | TimeMachine: лидеры роста/падения |
+
+Подробнее о TimeMachine (WSS + MessagePack, in-memory, ротация ключа): [`docs/timemachine.md`](./docs/timemachine.md)
 
 ### MCP (Model Context Protocol) — ТЗ-183/ТЗ-185
 | Method | Endpoint | Описание |

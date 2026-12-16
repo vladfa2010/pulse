@@ -314,6 +314,8 @@ Flow табы построен на resolve-first:
 - `pulse-frontend/src/components/CandleChart.tsx`
 - `pulse-frontend/src/pages/admin/MarketDataTab.tsx`
 
+> Смежный контур: **TimeMachine (ТЗ-278)** — потоковая WSS-фабрика данных (крупные заявки стакана `level2monsters` и лидеры `leaders`), admin-only, in-memory без записи в БД. Документация — [`docs/timemachine.md`](timemachine.md).
+
 ## Smoke-тест
 
 ```bash

@@ -1,81 +1,195 @@
 # TimeMachine — подключение фабрики данных (WSS) + вкладка в админке (ТЗ-278)
 
-> Дата: 2026-12-16
-> Бэкенд: `src/services/timemachine/{client,streams}.ts`, `src/routes/adminTimemachine.ts`, `timemachineLimiter` в `src/middleware/rateLimit.ts`
-> Фронтенд: `src/pages/admin/TimeMachineTab.tsx`, 19-я вкладка в `src/pages/Admin.tsx` (`?tab=timemachine`)
-> Зависимости: `ws@8.23.3`, `msgpackr@2.1.4` (`@types/ws@8.18.1`)
+> **Дата:** 2026-12-16 · **Статус:** ✅ реализовано и проверено на проде
+> **Коммиты:** backend `2e165ce`, frontend `2968525`
+> **Бэкенд:** `src/services/timemachine/{client,streams}.ts`, `src/routes/adminTimemachine.ts`, `timemachineLimiter` в `src/middleware/rateLimit.ts`
+> **Фронтенд:** `src/pages/admin/TimeMachineTab.tsx`, 19-я вкладка в `src/pages/Admin.tsx` (`/admin?tab=timemachine`)
+> **Зависимости:** `ws@8.23.3`, `msgpackr@2.1.4` (`@types/ws@8.18.1` в devDependencies)
+
+---
 
 ## 1. Назначение и границы
 
-TimeMachine — admin-only наблюдение за внешней «фабрикой данных» (WSS + MessagePack).
-По концепции PULSE относится к контуру маркет-даты (`docs/market-data.md`), а не к новостному конвейеру:
+TimeMachine — admin-only наблюдение за внешней «фабрикой данных» (постоянный WSS-поток, MessagePack). Сейчас подключены два потока: крупные заявки в стакане (`level2monsters`) и лидеры роста/падения (`leaders`).
+
+По концепции PULSE модуль относится к контуру **маркет-даты** (`docs/market-data.md`), а не к новостному конвейеру (`ARCHITECTURE.md`):
 
 - **Только смотрим:** в пользовательский контур данные не отдаются, в БД не персистятся, миграций нет.
-- Состояние живёт в памяти процесса бэкенда (cap 1000 строк монстров, guard 500 строк лидеров). При рестарте — переподписка и свежий снапшот.
-- **Одно WSS-подключение на развёртывание:** backend на VPS работает в одном контейнере (`# backend: replicas = 1` в `docker-compose.yml`). **Нельзя** запускать локальный `npm run dev` с продовым `TIMEMACHINE_KEY` — два клиента с одним ключом устроят reconnect-войну.
+- Состояние живёт в памяти процесса бэкенда (cap 1000 строк монстров, guard 500 строк лидеров). При рестарте — переподписка и свежий снапшот, потери данных нет.
+- **Одно WSS-подключение на развёртывание:** backend на VPS работает в одном контейнере (`# backend: replicas = 1 (timemachine WSS — один инстанс)` в `docker-compose.yml`).
+  **Важно:** не запускать локальный `npm run dev` с продовым `TIMEMACHINE_KEY` — два клиента с одним ключом устроят reconnect-войну с продом. Локально ключ не задаётся (`disabled`).
+- **REST-polling в админке, а не SSE:** пользовательский SSE в PULSE авторизуется через `?token=` в URL (`EventSource` не умеет заголовки). Для админского JWT это неприемлемо; `adminRequest` передаёт Bearer и корректно различает 401/403/429.
+
+```
+фабрика данных ──WSS/MessagePack──► TimeMachineClient (в процессе pulse-backend, 1 контейнер)
+                                          │  in-memory Map/массивы + метаданные (0 запросов в БД)
+                                          ▼  HTTP, adminMiddleware + timemachineLimiter (200/мин)
+                              GET /api/admin/timemachine/* ──► вкладка TimeMachine (polling 2с/5с/10с)
+```
 
 ## 2. Протокол фабрики (подтверждён живым probe 2026-12-16)
 
-- **URL:** `wss://159.194.201.43.sslip.io/stream`, заголовок `Authorization: Bearer <TIMEMACHINE_KEY>`.
+- **URL:** `wss://159.194.201.43.sslip.io/stream`, заголовок `Authorization: Bearer <TIMEMACHINE_KEY>` на WS-upgrade.
 - **TLS:** строгий (`rejectUnauthorized: true`), цепочка валидна из контейнера `pulse-backend` без дополнительных CA (`socket.authorized === true`). Без ключа сервер отвечает HTTP `401`.
-- **Кадры:** MessagePack в обе стороны (`pack`/`unpack`). JSON-текст отклоняется `{"type":"error","code":"bad_message"}`.
-- **Подписка:** `pack({ op: 'sub', product, version: 1, partition: 'all' })` — поле именно `op: 'sub'` (не `type: 'sub'`).
-- **Ответы:**
-  - `{ type: 'ack', op: 'sub', product, version, partition }`
-  - `{ type: 'error', code }`
-  - `{ type: 'snapshot', product, seq, ts, payload: { rows } }`
-  - `{ type: 'delta', product: 'level2monsters', seq, ts, payload: { action: 'add'|'update'|'remove', row } }`
-  - `{ type: 'delta', product: 'leaders', seq, ts, payload: { action: 'replace', rows } }`
-- **`seq` — per-product** (не общий на соединение!): у монстров и лидеров независимые шкалы `seq`. Дедуп хранится в `Map<product, seq>`, сбрасывается при каждом reconnect; `snapshot` перезаписывает `lastSeq` своего потока, `delta` применяется только при `seq > lastSeq`.
+- **Кадры:** MessagePack в обе стороны (`pack`/`unpack` из `msgpackr`). JSON-текст в запросе отклоняется `{"type":"error","code":"bad_message"}`.
+- **Подписка (клиент → фабрика):**
+  ```js
+  pack({ op: 'sub', product: 'level2monsters' | 'leaders', version: 1, partition: 'all' })
+  ```
+  Поле именно **`op: 'sub'`** — на `type: 'sub'` фабрика отвечает `bad_message`.
+- **Ответы (фабрика → клиент):**
+  - `ack`: `{ type: 'ack', op: 'sub', product, version: 1, partition: 'all' }` (без `seq`/`ts`).
+  - `error`: `{ type: 'error', code: 'bad_message' | ... }`.
+  - `snapshot`: `{ type: 'snapshot', product, version: 1, partition: 'all', seq, ts, payload: { rows } }` (`payload` — объект с полем `rows`, не массив).
+  - `delta` монстров: `{ type: 'delta', product: 'level2monsters', seq, ts, payload: { action: 'add'|'update'|'remove', row } }` (`row` — полная строка).
+  - `delta` лидеров: `{ type: 'delta', product: 'leaders', seq, ts, payload: { action: 'replace', rows } }` (раз в 10 минут).
+- **`seq` — PER-PRODUCT, не общий на соединение!** У монстров и лидеров независимые шкалы `seq` (в проде: монстры `…495083`, лидеры `…495071`). Дедуп хранится в `Map<product, seq>`, сбрасывается при каждом reconnect; `snapshot` перезаписывает `lastSeq` своего потока, `delta` применяется только при `seq > lastSeq`, иначе `deltas_dropped_stale++`.
 - **Схемы строк:**
-  - `level2monsters`: `{ symbol: 'GTRK@MISX', side: 'bid'|'ask', price: '38.2', size: '8886', mult: 15.92 }` — `price` и `size` приходят **строками**, `mult` — числом. Ключ Map — `symbol:side:price` (один тикер бывает на нескольких ценах и сторонах).
-  - `leaders`: `{ symbol, pct, last, change, turnover, volume }` — числа.
-- **Латентность:** `ws.ping()` каждые 30 с → `pong` (RTT ~40 мс на проде) → `latency_ms`.
+  - `level2monsters`:
+    ```json
+    { "symbol": "GTRK@MISX", "side": "bid", "price": "38.2", "size": "8886", "mult": 15.9275855888152 }
+    ```
+    `price` и `size` приходят **строками**, `mult` — числом. Ключ хранилища — **`symbol:side:price`** (один тикер бывает на нескольких ценах и на обеих сторонах).
+  - `leaders`:
+    ```json
+    { "symbol": "GTRK@MISX", "pct": 9.770114942528735, "last": 38.2, "change": 3.4, "turnover": 12118098, "volume": 323510 }
+    ```
+    Все числовые поля — числа.
+- **Латентность:** `ws.ping()` каждые 30 с → `pong` (RTT **2 мс** с VPS, ~42 мс из внешней сети) → `latency_ms`. До первого `pong` поле отсутствует.
 
 ## 3. Жизненный цикл и устойчивость
 
 - **Старт:** `startTimeMachine()` вызывается без `await` в колбэке `app.listen` (`src/index.ts`, канон TZ-20 — порт и `/health` открываются сразу, фабрика подключается в фоне). Заход в админку соединение не инициирует.
 - **Без ключа:** статус `disabled`, одна info-строка `[TimeMachine] TIMEMACHINE_KEY not set — disabled`, сокет не создаётся.
-- **Reconnect:** backoff 1 → 2 → 4 → … с cap 30 с + jitter 0…500 мс. В лог пишутся только смены стадий (первый обрыв, достижение cap 30 с, восстановление `online`), без спама на каждую попытку.
-- **401/403 на upgrade:** событие `unexpected-response` → `status = 'auth_error'`, сокет терминируется, ретраи прекращаются до рестарта с новым ключом.
-- **Лимиты и мусор:** `maxPayload` 8 МБ, `handshakeTimeout` 10 с. `update` несуществующей строки монстров трактуется как `add` (с тем же cap 1000 и вытеснением min `mult`), `remove` несуществующей — no-op; если в `remove` нет `price`, удаляются все уровни `symbol:side`. Все warn'ы аномалий троттлируются (не чаще 1 раза в 60 с на тип + счётчик подавленных).
+- **Reconnect:** backoff 1 → 2 → 4 → … с cap 30 с + jitter 0…500 мс. В лог пишутся только смены стадий (первый обрыв, достижение cap 30 с, восстановление `online`), без спама на каждую попытку. При `open` `lastSeq` всех потоков сбрасывается и отправляются свежие `sub`.
+- **401/403 на upgrade:** событие `unexpected-response` → `status = 'auth_error'`, сокет терминируется, ретраи прекращаются до рестарта бэкенда с новым ключом.
+- **Лимиты и мусорные дельты:**
+  - `maxPayload` 8 МБ, `handshakeTimeout` 10 с.
+  - `update` несуществующей строки монстров трактуется как `add` (с тем же cap 1000 и вытеснением строки с минимальным `mult`, `evictions_total++`).
+  - `remove` несуществующей — no-op; если в `remove.row` нет `price`, удаляются все уровни с префиксом `symbol:side:`.
+  - `leaders` с `rows.length > 500` сохраняется как есть + warn в обработчике `replace` (не в HTTP GET).
+  - Все warn'ы аномалий троттлируются: не чаще 1 раза в 60 с на тип + число подавленных повторов.
 - **Остановка:** `stopTimeMachine()` вызывается в `SIGTERM` — снимает таймеры реконнекта/ping и закрывает сокет.
 
 ## 4. API админки и rate-limit
 
 Монтирование: `app.use('/api/admin/timemachine', timemachineLimiter, adminTimemachineRoutes)` (`src/index.ts`).
-Все три эндпоинта за `adminMiddleware` (свежие `is_admin` + `is_blocked` из БД на каждый запрос; заблокированный админ получает 403 сразу).
+Все три эндпоинта за `adminMiddleware` (свежие `is_admin` + `is_blocked` из БД на каждый запрос; заблокированный админ получает 403 сразу, без перелогина).
 
 | Метод/путь | Ответ |
 |---|---|
-| `GET /api/admin/timemachine/status` | статус, `key_configured`, `key_mask` (`первые 6 + … + последние 4`), `latency_ms?`, аптайм/reconnect/backoff, счётчики (`messages_total`, `deltas_applied`, `deltas_dropped_stale`, `evictions_total`), реестр `streams` с `last_seq`/`updated_at`/`row_count` |
+| `GET /api/admin/timemachine/status` | метаданные соединения + реестр потоков (пример ниже) |
 | `GET /api/admin/timemachine/monsters` | `{ rows, updated_at }`, сортировка по `mult` desc |
 | `GET /api/admin/timemachine/leaders` | `{ rows, updated_at }`, порядок фабрики |
 
-До первого снапшота / при `disabled` / `auth_error` — `200 { rows: [], updated_at: null }`.
-Полный ключ не возвращается никогда.
+До первого снапшота / при `disabled` / `auth_error` — `200 { rows: [], updated_at: null }`. Без JWT — `401`, не-админ или заблокированный админ — `403`. Полный ключ не возвращается никогда.
 
-**Почему отдельный `timemachineLimiter` (200 запросов/мин на IP):** общий `adminLimiter` ограничивает 900 запросами / 15 мин по IP. Polling вкладки (status 5 с + monsters 2 с / leaders 10 с ≈ 0,8 rps) съедал бы до 720 запросов за 15 мин одной вкладкой и вызывал 429 во всей админке. В `adminLimiter.skip` путь `/api/admin/timemachine` исключён из двойного учёта.
+### Пример `GET /api/admin/timemachine/status` (прод, 2026-12-16)
+
+```json
+{
+  "status": "online",
+  "key_configured": true,
+  "key_mask": "wp9xud…26-g",
+  "endpoint": "wss://159.194.201.43.sslip.io/stream",
+  "transport": "MessagePack · TLS",
+  "latency_ms": 2,
+  "connected_at": "2026-12-16T18:41:35.083Z",
+  "last_reconnect_at": null,
+  "reconnect_count": 0,
+  "backoff_ms": 0,
+  "last_message_at": "2026-12-16T18:45:06.816Z",
+  "messages_total": 8,
+  "deltas_applied": 2,
+  "deltas_dropped_stale": 0,
+  "evictions_total": 0,
+  "streams": [
+    {
+      "product": "level2monsters",
+      "version": 1,
+      "partition": "all",
+      "mode": "snapshot + add/update/remove",
+      "last_seq": 1797446495083,
+      "updated_at": "2026-12-16T18:41:35.100Z",
+      "row_count": 11
+    },
+    {
+      "product": "leaders",
+      "version": 1,
+      "partition": "all",
+      "mode": "snapshot + replace / 10 min",
+      "last_seq": 1797446495071,
+      "updated_at": "2026-12-16T18:41:35.102Z",
+      "row_count": 113
+    }
+  ]
+}
+```
+
+### Пример `GET /api/admin/timemachine/monsters`
+
+```json
+{
+  "updated_at": "2026-12-16T18:41:35.100Z",
+  "rows": [
+    { "symbol": "TSLA-RM@MISX", "side": "bid", "price": "11500.0", "size": "700", "mult": 19.099590723055936 }
+  ]
+}
+```
+
+### Почему отдельный `timemachineLimiter` (200 запросов/мин на IP)
+
+Общий `adminLimiter` (`src/middleware/rateLimit.ts`) ограничивает **900 запросами / 15 мин по IP** (он висит до `adminMiddleware`, поэтому `req.user` недоступен). Polling вкладки TimeMachine (status 5 с + monsters 2 с / leaders 10 с ≈ 0,8 rps) съедал бы до 720 запросов за 15 мин одной вкладкой и вызывал 429 во всей админке. Выделенный `timemachineLimiter` (200/мин, read-only из памяти) решает это; в `adminLimiter.skip` путь `/api/admin/timemachine` исключён из двойного учёта.
 
 ## 5. Фронтенд — вкладка TimeMachine
 
-- 19-я вкладка в `TAB_ORDER` (`src/pages/Admin.tsx`, `?tab=timemachine`), иконка `Waves`, временный бейдж `new`.
-- Суб-табы: **«Обзор и ключи»** (пилюля статуса, соединение, маска ключа с копированием маски, подписанные потоки), **«Монстры стакана»** (BID `#34D399` / ASK `#F87171`, `× к среднему` `#FBBF24`, мягкая вспышка add/update/remove на 1,5 с), **«Лидеры рынка»** (секции «Победители» `pct >= 0` / «Проигравшие» `pct < 0`).
-- **Опрос:** `/status` каждые 5 с; данные — только на активном суб-табе (монстры 2 с, лидеры 10 с). Цепочка `setTimeout` (без наложения запросов), пауза при `document.visibilityState === 'hidden'`, возобновление при возврате на вкладку, очистка при размонтировании. При `auth_error`/`disabled` запросы данных не отправляются.
-- **Состояния:** «Ожидание первого снапшота…», «Нет доступа» (403, без разлогина), плашка 429, красный баннер 401 без таблиц, «данные на момент обрыва» при `reconnecting`, «Не настроен» при `disabled`.
+- 19-я вкладка в `TAB_ORDER` (`src/pages/Admin.tsx`, `?tab=timemachine`), иконка `Waves`, временный бейдж `new` (снимается отдельной правкой).
+- **Суб-табы:**
+  1. **«Обзор и ключи»:** пилюля статуса, карточка «Соединение» (эндпоинт, транспорт, задержка — только при наличии `latency_ms`, аптайм, последний reconnect, счётчики), карточка «Ключ доступа» (маска + копирование маски; кнопки показа полного ключа нет), «Подписанные потоки» (`row_count`, «обновлено X назад»).
+  2. **«Монстры стакана»:** тикер + MIC, BID `#34D399` / ASK `#F87171`, цена/объём (форматирование строк через `Number`), `× к среднему` `#FBBF24`; мягкая вспышка add/update (`#34D399`) и remove (`#F87171`, 1,5 с, удалённые строки показываются приглушённо внизу).
+  3. **«Лидеры рынка»:** секции «Победители» (`pct >= 0`) и «Проигравшие» (`pct < 0`), цена, изменение, %, объём, оборот.
+- **Опрос:** `/status` каждые 5 с; данные — только на активном суб-табе (монстры 2 с, лидеры 10 с). Цепочка `setTimeout` (без наложения запросов), пауза при `document.visibilityState === 'hidden'`, немедленный refresh при возврате на вкладку, очистка при размонтировании. При `auth_error`/`disabled` запросы данных не отправляются.
+- **Состояния:** «Ожидание первого снапшота…», «Нет доступа» (403, без разлогина), плашка 429, красный баннер «Ключ фабрики отклонён (401)» без таблиц, «данные на момент обрыва» при `reconnecting`, «TimeMachine не настроен» при `disabled`.
 
-## 6. Эксплуатация и ротация ключа
+## 6. Как добавить новый поток фабрики
+
+1. В `src/services/timemachine/streams.ts` описать тип строки, `createState()`, чистые `onSnapshot`/`onDelta`/`getRows` и добавить `StreamDefinition` в массив `STREAMS` (`describe()` — для вкладки «Обзор»).
+2. Подписка, дедуп `lastSeq`, reconnect и метрики подхватятся автоматически — `client.ts` менять не нужно.
+3. Если потоку нужна отдельная таблица: добавить read-only роут `GET /api/admin/timemachine/<name>` в `src/routes/adminTimemachine.ts` через `timeMachineClient.getRows('<product>')` и суб-таб в `TimeMachineTab.tsx`.
+4. Добавить unit-тест редьюсера в `src/tests/timemachine.tz278.test.ts`.
+
+## 7. Эксплуатация и ротация ключа
 
 - Ключ хранится только в `/opt/pulse/.env` на VPS (chmod 600, бэкап `.env.bak-timemachine`) и проброшен в `docker-compose.yml` (`TIMEMACHINE_KEY: ${TIMEMACHINE_KEY:-}`). В `.env.example` — пустое значение.
-- **Ротация:** обновить строку `TIMEMACHINE_KEY=` в `/opt/pulse/.env` и выполнить:
+- **Ротация:**
   ```bash
+  # обновить TIMEMACHINE_KEY=... в /opt/pulse/.env, затем:
   cd /opt/pulse && docker compose up -d backend
   ```
   (`update-backend.sh` без новых коммитов завершается сразу и контейнер не пересоздаёт.)
 - `/health` содержит поле `"timemachine": "online" | "connecting" | "reconnecting" | "auth_error" | "disabled"`. Контракт `/api/health` не изменён.
-- Ключ передавался в переписке — по политике проекта перед выводом данных TimeMachine пользователям ключ следует ротировать у фабрики.
+- Ключ передавался в переписке — по политике проекта (`docs/radio.md`, «ключи в чате = скомпрометированы») перед выводом данных TimeMachine пользователям ключ следует ротировать у фабрики.
 
-## 7. Тесты
+### Диагностика неисправностей
 
-- Бэкенд: `npx ts-node src/tests/timemachine.tz278.test.ts` — 33 проверки (редьюсеры, cap 1000, мусорные дельты, per-product дедуп, маскирование ключа, MessagePack-подписка, 401 без ретраев, backoff, stop).
-- Фронтенд: `npx vitest run src/pages/admin/__tests__/timemachine.tz278.test.tsx` — 9 кейсов (статусы, отсутствие полного ключа в DOM, скрытие задержки до pong, ожидание снапшота, вспышки, секции лидеров, 401/403, пауза polling на скрытой вкладке).
+| Симптом | Причина | Действие |
+|---|---|---|
+| `/health` → `timemachine: disabled` | Нет `TIMEMACHINE_KEY` в env контейнера | Проверить `/opt/pulse/.env`, выполнить `docker compose up -d backend` |
+| `auth_error`, баннер 401 в админке | Ключ отозван/неверен; ретраи остановлены | Ротировать ключ у фабрики, обновить `.env`, `docker compose up -d backend` |
+| `reconnecting`, растёт `backoff_ms` | Сеть/DNS/недоступность фабрики | Проверить `curl -v https://159.194.201.43.sslip.io/` с VPS; после восстановления клиент сам вернётся в `online` |
+| `online`, но `row_count = 0` | Рынок закрыт / нет крупных заявок, либо ещё не было снапшота | Смотреть `updated_at` и `messages_total`: если `messages_total` не растёт — проверить логи `[TimeMachine]` |
+| Растёт `deltas_dropped_stale` | Повторы/переупорядочивание кадров или рассинхрон `seq` | Проверить, не подключён ли второй клиент с тем же ключом (локальный dev) |
+| Растёт `evictions_total` | Фабрика прислала > 1000 активных монстров | Штатная защита памяти (вытесняются строки с min `mult`); проверить аномалию источника |
+| 429 в админке | Путь не попал под `timemachineLimiter` или > 200 запр./мин | Проверить монтирование роута в `src/index.ts` (до `adminRoutes`) |
+
+## 8. Тесты и фактическая приёмка на проде (2026-12-16)
+
+- **Автотесты:**
+  - Бэкенд: `npx ts-node src/tests/timemachine.tz278.test.ts` — **33 проверки** (редьюсеры, cap 1000, мусорные дельты, per-product дедуп, маскирование ключа, MessagePack-подписка, 401 без ретраев, backoff, stop). Сборка `npm run build` зелёная.
+  - Фронтенд: `npx vitest run src/pages/admin/__tests__/timemachine.tz278.test.tsx` — **9 кейсов**; полный прогон **116 файлов / 952 теста** + `vite build` зелёные.
+- **Живой прод:**
+  - Boot-лог: `[TimeMachine] online, subscribed: level2monsters, leaders`; `/health` → `"timemachine": "online"`.
+  - `/status` → HTTP 200, `online`, `latency_ms = 2`, маска `wp9xud…26-g`; `/monsters` → 11 строк (сортировка `mult` desc, топ `TSLA-RM@MISX` ×19,1); `/leaders` → 113 строк (65 победителей, топ `GTRK@MISX` +9,77%).
+  - Без JWT → 401; обычный пользователь → 403 на всех трёх эндпоинтах.
+  - Полный ключ отсутствует в ответах API, `docker logs`, исходниках/git и живом чанке `Admin-*.js` (0 совпадений grep).
+  - Память `pulse-backend` после подключения — **178 МБ из 448 МБ (40%)**.
