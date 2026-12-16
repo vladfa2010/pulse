@@ -9,15 +9,14 @@
  */
 
 import { query } from '../../config/db';
-import { getActivePlans, getUserSubscription } from '../subscription';
+import { getPlanById, getUserSubscription } from '../subscription';
 
 export const CLUB_PLAN_ID = 'club';
 
-/** id клубного плана, если он активен на момент запроса; иначе null. */
+/** id клубного плана, если он активен на момент запроса (кэш планов 60 с); иначе null. */
 export async function getActiveClubPlanId(): Promise<string | null> {
-  const plans = await getActivePlans();
-  const club = plans.find((p: any) => p.id === CLUB_PLAN_ID);
-  return club ? club.id : null;
+  const plan = await getPlanById(CLUB_PLAN_ID);
+  return plan && !!plan.is_active && !plan.deleted_at ? plan.id : null;
 }
 
 /** Множество id курсов из courseIds, привязанных к активному плану 'club'. Кросс-диалектно (SQLite/PG). */

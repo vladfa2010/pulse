@@ -199,7 +199,7 @@ https-only ссылки, img только /media/*, SVG/script вырезают�
 инвалидирует кэш витрины (`services/education/cache.ts`, in-memory, TTL 5 мин).
 
 **Публичный контур** (`src/routes/education.ts`, `/api/education`): витрина
-(полки hot/recommended/fresh + каталог, фильтры all/free/paid/hot/mine, topic,
+(полки hot/recommended/fresh + каталог, фильтры all/free/paid/club/hot/mine, topic,
 category с анти-энумерацией hidden), категории, карточка курса (публичная
 титульная, draft по `?preview_token=` админа, hidden → 404 чужим), урок
 (enrollment или is_free_preview; тест без correct; subscription_expired /
@@ -1767,3 +1767,49 @@ backend `mdTodoImport.tz251` + смоуки; фронт 38 тестов (5 фа�
   открытии «Смотреть» или «Править» (оптимистично, best-effort).
 - **Тест:** `USE_SQLITE=true npx ts-node --transpile-only src/tests/expansionAdminSeen.tz269.test.ts`
   (12 проверок: per-admin изоляция, идемпотентный upsert, курсовой фильтр, soft-delete).
+
+---
+
+## ТЗ-277 — Клубная витрина LMS (2026-12-16, v2 + правки ревью)
+
+Фильтр-пилюля «Клуб», плашка «Клуб» на карточке вместо строки дешёвого тарифа и
+персональное «Открыто по клубу» для активного клубника (витрина + поиск «Курсы по теме»).
+
+- **Общий хелпер `src/services/education/club.ts`:**
+  - `CLUB_PLAN_ID = 'club'`; `getActiveClubPlanId()` читает `getPlanById('club')`
+    (общий кэш планов 60 с) и проверяет `is_active` и `deleted_at IS NULL`;
+  - `loadClubFlags(courseIds)` — кросс-диалектно (SQLite `IN ($1,…,$N)` + `plan_id = $N+1`,
+    PG `= ANY($1)` + `plan_id = $2`) возвращает `Set<course_id>` с привязкой к активному `club`;
+  - `hasActiveClubSubscription(userId)` — `getUserSubscription`: `active && plan === 'club'`
+    и план `club` активен (совпадает с гейтом доступа LMS для клубников).
+- **Витрина `GET /api/education/courses`:**
+  - Безликий `in_club: boolean` в `PublicCourse` / `toPublicCourse` входит в кэш каталога
+    (`getCached`, TTL 5 мин); `filter=club` отбирает курсы через `EXISTS` по активному
+    `club` (любая цена, включая бесплатные; полки строятся так же, как при `free`/`paid`).
+  - Персональный `club_unlocked = hasActiveClubSubscription(userId) && c.in_club`
+    дочисляется **после** `getCached`. Блок `mark` возвращает **новый** объект
+    `{ shelves, catalog }` и не мутирует кэшированный `result` — иначе `club_unlocked`
+    (и `my_enrollment`) утекали гостю следующего запроса (поймано тестом).
+- **Поиск `GET /api/news/search` (ТЗ-214):** `searchCoursesByVector(vecLiteral, userId)`
+  пробрасывает `req.user.userId` (роут под `authMiddleware`) и дочисляет `in_club`,
+  `club_unlocked` и `price: Number(r.price)`; сбой уходит в штатный exact-only фолбэк ТЗ-161.
+- **Фронтенд:**
+  - Типы `VitrineCourse` (`in_club`, `club_unlocked?`), `VitrineFilter` (`'club'`),
+    `CourseCardData`; маппер `mapSearchCourses` в `NewsFeed.tsx` пробрасывает оба флага.
+  - `CourseCard.tsx`: `club_unlocked` → `.card-price.club` «Открыто по клубу» (без плашки
+    и без строки тарифа, прогресс сохраняется); иначе `in_club && !my_enrollment` →
+    `.card-club > .badge.club` «Клуб» (приоритет над `.card-tariff`); остальные состояния прежние.
+  - Витрина `Education.tsx`: пилюля «Клуб» между «Платные» и «По горячим следам», видна гостю,
+    URL `?filter=club`; активная пилюля прокручивается в видимую зону на мобильном
+    (`scrollIntoView({ block: 'nearest', inline: 'center' })`).
+  - Стили `index.css` (UX-ревью): `.card-price` — `white-space: nowrap; flex-shrink: 0`
+    («Открыто по клубу» не рвётся на две строки при двух бейджах); `.card-club` без лишнего
+    `margin-top` (ритм `gap: 8px` `.card-body`); карточки в рельсе равной высоты
+    (`.row-scroll > div:has(> .edu-card) { display: flex }`, `.edu-card { height: 100% }`).
+- **Тесты:**
+  - `pulse-backend`: `npx ts-node --transpile-only src/tests/clubShowcase.tz277.test.ts`
+    (18 проверок на временной SQLite: гость/клубник/Premium, `filter=club`, изоляция кэша,
+    деактивация и soft-delete плана `club`).
+  - `pulse-frontend`: `npx vitest run src/components/__tests__/courseclub.tz277.test.tsx`
+    (7 кейсов: состояния карточки, порядок пилюль, `?filter=club`, автоскролл активной пилюли);
+    полный прогон — 931 тест в 113 файлах.

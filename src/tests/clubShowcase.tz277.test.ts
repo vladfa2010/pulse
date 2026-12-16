@@ -29,6 +29,7 @@ async function main(): Promise<void> {
   const jwt = (await import('jsonwebtoken')).default;
   const { initSQLite, query } = await import('../config/db-sqlite');
   const { invalidateEducationCache } = await import('../services/education/cache');
+  const { invalidatePlansCache } = await import('../services/subscription');
   const { loadClubFlags, hasActiveClubSubscription } = await import('../services/education/club');
   const educationRouter = (await import('../routes/education')).default;
 
@@ -118,8 +119,9 @@ async function main(): Promise<void> {
     check('неактивный клубник: hasActiveClubSubscription=false', (await hasActiveClubSubscription('u-expired-club')) === false);
 
     // 4. Деактивация и soft-delete плана club
+    const resetCaches = () => { invalidateEducationCache(); invalidatePlansCache(); };
     await query(`UPDATE subscription_plans SET is_active = 0 WHERE id = 'club'`);
-    invalidateEducationCache();
+    resetCaches();
     const inactiveGuest = await get('all');
     check('план club неактивен → in_club=false у всех', allCards(inactiveGuest.data).every((c: any) => c.in_club === false));
     const inactiveFilter = await get('club');
@@ -128,10 +130,10 @@ async function main(): Promise<void> {
     check('план club неактивен → club_unlocked=false даже у клубника', allCards(inactiveClubUser.data).every((c: any) => c.club_unlocked === false));
 
     await query(`UPDATE subscription_plans SET is_active = 1, deleted_at = '2026-12-16' WHERE id = 'club'`);
-    invalidateEducationCache();
+    resetCaches();
     check('план club в soft-delete → loadClubFlags пуст', (await loadClubFlags(['c-club', 'c-both'])).size === 0);
     await query(`UPDATE subscription_plans SET deleted_at = NULL WHERE id = 'club'`);
-    invalidateEducationCache();
+    resetCaches();
     check('план club восстановлен → loadClubFlags снова находит 2 курса', (await loadClubFlags(['c-club', 'c-both', 'c-plain'])).size === 2);
   } finally {
     server.close();
