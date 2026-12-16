@@ -412,4 +412,7 @@ export const calendarStream: StreamDefinition<CalendarStreamState> = {
   describe: () => ({ product: 'calendar', version: 1, partition: 'all', mode: 'snapshot + replace / 24h → corp_events' }),
 };
 
-export const STREAMS: StreamDefinition[] = [monstersStream, leadersStream, calendarStream];
+// В общий WSS-сокет входят только real-time потоки. calendarStream вынесен в
+// calendarFetcher.ts: фабрика закрывает сокет кодом 1013 через ~15 мс после
+// тяжёлого снапшота calendar, что роняло бы monsters/leaders (ТЗ-279).
+export const STREAMS: StreamDefinition[] = [monstersStream, leadersStream];

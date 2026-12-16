@@ -976,9 +976,9 @@ data: {}
 ### Конвейер записи (`services/timemachine/`)
 
 1. `calendarStream` (`streams.ts`) принимает `snapshot` / `delta { action: 'replace' }` и применяет guards **до записи**: ≤ 2000 инструментов; ≤ 20 событий на инструмент — **все будущие (`!past`) + последние прошедшие** (фабрика отдаёт историю с 2008 г., поэтому `slice(0, 20)` отрезал бы будущее). Дедуп батча по `(symbol, event_date, label)`.
-2. После успешно применённого кадра `client.ts` вызывает `scheduleCorpEventsResync(events)` — fire-and-forget с коалесцингом (`pendingEvents`: повторный срез во время записи не теряется).
-3. `resyncCorpEventsNow` в `withCalendarTransaction`: `DELETE FROM corp_events WHERE source = 'timemachine'` + пакетный `INSERT … FROM unnest(...)` в PG (чанки `VALUES` в SQLite) + `ON CONFLICT DO UPDATE`.
-4. После коммита: `invalidateCalendarCache()` + `broadcastCalendarRefresh()` (SSE `calendar:refresh`) + info-лог `[TimeMachine] corp_events resync: N строк`. Первый `snapshot` при старте бэкенда заполняет таблицу сразу после деплоя.
+2. `calendar` живёт в **изолированном загрузчике `calendarFetcher.ts`** (а не на общем real-time сокете): фабрика закрывает соединение кодом **1013** через ~15 мс после тяжёлого снапшота `calendar` (~1,75 МБ, >2000 инструментов). Общий сокет (`level2monsters` + `leaders`) остаётся стабильным, а `CalendarFetcher` применяет бережный backoff 60 с → 120 с → 300 с → 600 с → 900 с (+ jitter ≤ 2 с) и страховочное обновление раз в 6 ч.
+3. `CalendarFetcher` считает **SHA-256 нормализованных событий** и вызывает `resyncCorpEventsNow` только при изменении хэша (повторные снапшоты после `1013` БД не трогают). В транзакции `withCalendarTransaction`: `DELETE FROM corp_events WHERE source = 'timemachine'` + пакетный `INSERT … FROM unnest(...)` в PG (чанки `VALUES` в SQLite) + `ON CONFLICT DO UPDATE`.
+4. После коммита: `invalidateCalendarCache()` + `broadcastCalendarRefresh()` (SSE `calendar:refresh`) + info-лог `[TimeMachine] corp_events resync: N строк`. Первый `snapshot` через ~3 с после старта бэкенда заполняет таблицу сразу после деплоя. Статус `calendar` проксируется в `/api/admin/timemachine/status`.
 
 ### Чтение в `GET /api/calendar`
 

@@ -38,7 +38,7 @@ async function main() {
     CALENDAR_MAX_INSTRUMENTS,
     CALENDAR_MAX_EVENTS_PER_INSTRUMENT,
   } = require('../services/timemachine/streams');
-  const { resyncCorpEventsNow, scheduleCorpEventsResync } = require('../services/timemachine/corpEventsSync');
+  const { resyncCorpEventsNow } = require('../services/timemachine/corpEventsSync');
   const { getCalendarData, invalidateCalendarCache, addDays, getMskDateString } = require('../services/calendar');
 
   await initSQLite();
@@ -136,22 +136,6 @@ async function main() {
   const cnt2 = await query(`SELECT COUNT(*) AS c FROM corp_events`);
   check('идемпотентность: повторный resync не создаёт дублей', Number(cnt2.rows[0].c) === 3);
 
-  // Коалесцинг scheduleCorpEventsResync
-  const logs: string[] = [];
-  const origLog = console.log;
-  console.log = (...args: any[]) => { logs.push(args.join(' ')); };
-  try {
-    scheduleCorpEventsResync(events);
-    scheduleCorpEventsResync(events.slice(0, 2));
-    scheduleCorpEventsResync(events);
-    await new Promise((r) => setTimeout(r, 300));
-  } finally {
-    console.log = origLog;
-  }
-  const resyncLogs = logs.filter((l) => l.includes('corp_events resync:'));
-  check('коалесцинг: 3 быстрых триггера → 1–2 прохода, финальный срез записан, info-лог есть',
-    resyncLogs.length >= 1 && resyncLogs.length <= 2 && resyncLogs[resyncLogs.length - 1].includes('3 строк'), resyncLogs);
-
   console.log('── 3. Выдача /api/calendar: слияние, названия, past, пустой канон ─');
   // Ручное событие на ту же дату и тикер SBER + тег PULSE для переопределения имени
   await query(
@@ -195,6 +179,70 @@ async function main() {
     threw503 = e?.message === 'calendar_not_loaded';
   }
   check('обе таблицы пусты → прежний 503 calendar_not_loaded сохранён', threw503);
+
+  console.log('── 4. CalendarFetcher: SHA-256 дедуп при 1013 и backoff 60 с ──────');
+  {
+    const { EventEmitter } = require('events');
+    const { CalendarFetcher } = require('../services/timemachine/calendarFetcher');
+    const prevKey = process.env.TIMEMACHINE_KEY;
+    process.env.TIMEMACHINE_KEY = 'fake-test-key-000000000000000000000';
+    const origWarn = console.warn;
+    const origLog = console.log;
+    const warns: string[] = [];
+    console.warn = (m: string) => { warns.push(String(m)); };
+    console.log = () => {};
+
+    class FakeWs extends EventEmitter {
+      sent: Buffer[] = [];
+      send(d: Buffer) { this.sent.push(d); }
+      close() {}
+      terminate() {}
+    }
+
+    const sockets: FakeWs[] = [];
+    const resyncCalls: number[] = [];
+    try {
+      const fetcher = new CalendarFetcher({
+        random: () => 0,
+        wsFactory: () => { const s = new FakeWs(); sockets.push(s); return s as any; },
+        resync: async (evs: any[]) => { resyncCalls.push(evs.length); return evs.length; },
+      });
+      (fetcher as any).connect();
+      sockets[0].emit('open');
+      const snap = (label: string, seq: number) => ({
+        type: 'snapshot', product: 'calendar', seq,
+        payload: { rows: [{ symbol: 'SBER@MISX', name: 'Сбер', events: [{ date: '2027-01-01', label }] }] },
+      });
+      const { pack } = require('msgpackr');
+      sockets[0].emit('message', pack(snap('Дивиденд 10 RUB', 1)), true);
+      await new Promise((r) => setTimeout(r, 20));
+      check('первый снапшот calendar → 1 запись в БД', resyncCalls.length === 1 && fetcher.getStatus().row_count === 1);
+
+      // Фабрика закрывает 1013 → retry через 60 с (а не 1 с!)
+      sockets[0].emit('close', 1013);
+      check('после 1013 статус reconnecting, первый retry через 60 000 мс', (fetcher as any).status === 'reconnecting' && warns.some((w) => w.includes('code 1013') && w.includes('next sync in 60s')), warns);
+
+      // Повторный снапшот с тем же содержимым → БД НЕ дёргаем
+      (fetcher as any).connect();
+      sockets[1].emit('open');
+      sockets[1].emit('message', pack(snap('Дивиденд 10 RUB', 2)), true);
+      await new Promise((r) => setTimeout(r, 20));
+      check('повторный снапшот с тем же SHA-256 → повторной записи в БД нет', resyncCalls.length === 1);
+
+      sockets[1].emit('close', 1013);
+      (fetcher as any).connect();
+      sockets[2].emit('open');
+      sockets[2].emit('message', pack(snap('Дивиденд 11 RUB', 3)), true);
+      await new Promise((r) => setTimeout(r, 20));
+      check('изменённый снапшот (новый SHA-256) → вторая запись в БД', resyncCalls.length === 2);
+      fetcher.stop();
+    } finally {
+      console.warn = origWarn;
+      console.log = origLog;
+      if (prevKey === undefined) delete process.env.TIMEMACHINE_KEY;
+      else process.env.TIMEMACHINE_KEY = prevKey;
+    }
+  }
 
   try { fs.unlinkSync(tmpDb); } catch { /* noop */ }
   console.log(`\nИтого: ${passed} passed, ${failed} failed`);

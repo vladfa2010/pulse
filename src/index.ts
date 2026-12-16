@@ -73,6 +73,7 @@ import adminEducationRoutes from './routes/adminEducation'; // ТЗ-101: адм�
 import adminLlmRoutes from './routes/adminLlm'; // ТЗ-217: админка LLM-провайдеров
 import adminTimemachineRoutes from './routes/adminTimemachine'; // ТЗ-278: админка TimeMachine (WSS фабрики данных)
 import { startTimeMachine, stopTimeMachine, getTimeMachineStatus } from './services/timemachine/client'; // ТЗ-278
+import { startCalendarSync, stopCalendarSync } from './services/timemachine/calendarFetcher'; // ТЗ-279
 import educationRoutes from './routes/education';           // ТЗ-100 Задача 2: публичный API LMS
 import { authMiddleware, AuthRequest } from './middleware/auth';
 import { bootstrapStorage } from './services/storage/driver'; // ТЗ-100 v15: LMS storage bootstrap
@@ -4408,6 +4409,8 @@ async function start() {
     // ТЗ-278: WSS-клиент фабрики TimeMachine — fire-and-forget после открытия порта,
     // чтобы недоступная фабрика не задерживала /health и старт приложения.
     startTimeMachine();
+    // ТЗ-279: calendar → corp_events в изолированном загрузчике (фабрика шлёт 1013 после снапшота calendar)
+    startCalendarSync();
   });
 
   // Graceful shutdown: stop accepting new connections, close SSE streams, drain in-flight requests
@@ -4416,6 +4419,7 @@ async function start() {
     shuttingDown = true;
     markProcessorShutdown();
     stopTimeMachine();
+    stopCalendarSync();
     console.log('[Shutdown] SIGTERM received, draining…');
     closeAllSSE();
     server.close(() => process.exit(0));

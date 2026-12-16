@@ -22,7 +22,7 @@
 import WebSocket from 'ws';
 import { pack, unpack } from 'msgpackr';
 import { STREAMS, StreamDefinition, AnomalyHandler } from './streams';
-import { scheduleCorpEventsResync } from './corpEventsSync';
+import { getCalendarSyncStatus } from './calendarFetcher';
 
 export const TIMEMACHINE_ENDPOINT = 'wss://159.194.201.43.sslip.io/stream';
 const MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
@@ -245,17 +245,17 @@ export class TimeMachineClient {
       }
     });
 
-    socket.on('close', () => {
+    socket.on('close', (code: number) => {
       this.stopPing();
       this.latencyMs = undefined;
       this.pingSentAt = 0;
       if (!this.stopped && !authRejected && this.status !== 'auth_error') {
-        this.scheduleReconnect();
+        this.scheduleReconnect(code);
       }
     });
   }
 
-  private scheduleReconnect(): void {
+  private scheduleReconnect(closeCode?: number): void {
     if (this.stopped || this.status === 'auth_error' || this.reconnectTimer) return;
     this.status = 'reconnecting';
     this.disconnectedAt = new Date(this.now()).toISOString();
@@ -272,7 +272,7 @@ export class TimeMachineClient {
         console.warn(`[TimeMachine] reconnecting: backoff reached cap ${MAX_BACKOFF_MS}ms`);
       }
     } else if (this.reconnectAttempts === 1) {
-      console.warn(`[TimeMachine] reconnecting: connection lost, retry in ${this.currentBackoffMs}ms`);
+      console.warn(`[TimeMachine] reconnecting: connection lost${closeCode ? ` (code ${closeCode})` : ''}, retry in ${this.currentBackoffMs}ms`);
     }
 
     this.reconnectTimer = setTimeout(() => {
@@ -360,13 +360,8 @@ export class TimeMachineClient {
       const applied = entry.def.onSnapshot(msg.payload, entry.state, onAnomaly);
       // Битый снапшот lastSeq не трогает; снапшот без конечного seq применяем,
       // но счётчик не сбрасываем (консервативно против старых дельт).
-      if (applied) {
-        if (hasFiniteSeq) entry.lastSeq = msg.seq;
-        // ТЗ-279: поток calendar персистится в БД (fire-and-forget с коалесцингом)
-        if (entry.def.product === 'calendar') scheduleCorpEventsResync(entry.state.events);
-      } else if (!hasFiniteSeq) {
-        this.warnThrottled('bad_seq', `snapshot ${entry.def.product} without finite seq`);
-      }
+      if (applied && hasFiniteSeq) entry.lastSeq = msg.seq;
+      else if (!hasFiniteSeq) this.warnThrottled('bad_seq', `snapshot ${entry.def.product} without finite seq`);
       return;
     }
 
@@ -385,7 +380,6 @@ export class TimeMachineClient {
       if (applied) {
         entry.lastSeq = msg.seq;
         this.deltasApplied += 1;
-        if (entry.def.product === 'calendar') scheduleCorpEventsResync(entry.state.events);
       } else {
         this.deltasDroppedStale += 1;
       }
@@ -395,6 +389,15 @@ export class TimeMachineClient {
   getStatus(): TimeMachineStatus {
     const key = process.env.TIMEMACHINE_KEY;
     const monsters = this.entries.get('level2monsters')?.state;
+    const realtimeStreams = Array.from(this.entries.values()).map((entry) => {
+      const meta = entry.def.getMeta(entry.state);
+      return {
+        ...entry.def.describe(),
+        last_seq: entry.lastSeq,
+        updated_at: meta.updated_at,
+        row_count: meta.row_count,
+      };
+    });
     return {
       status: this.status,
       key_configured: Boolean(key && key.trim()),
@@ -412,15 +415,8 @@ export class TimeMachineClient {
       deltas_applied: this.deltasApplied,
       deltas_dropped_stale: this.deltasDroppedStale,
       evictions_total: monsters?.evictions_total ?? 0,
-      streams: Array.from(this.entries.values()).map((entry) => {
-        const meta = entry.def.getMeta(entry.state);
-        return {
-          ...entry.def.describe(),
-          last_seq: entry.lastSeq,
-          updated_at: meta.updated_at,
-          row_count: meta.row_count,
-        };
-      }),
+      // calendar живёт в отдельном загрузчике (calendarFetcher), но виден в админке
+      streams: [...realtimeStreams, getCalendarSyncStatus()],
     };
   }
 

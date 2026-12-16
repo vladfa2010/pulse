@@ -7,15 +7,12 @@
  * остаются in-memory). Полный resync слоя source='timemachine' в одной
  * транзакции: guards и дедуп батча уже выполнены в calendarStream.
  *
- * Запись асинхронна относительно WSS-обработчика (fire-and-forget с коалесцингом:
- * если resync идёт — запоминаем последний срез и делаем ещё один проход).
- * После коммита инвалидируем кэш /api/calendar и шлём SSE calendar:refresh.
+ * Вызывается из calendarFetcher.ts только когда SHA-256 нормализованного среза
+ * изменился. После коммита загрузчик инвалидирует кэш /api/calendar и шлёт SSE.
  */
 
-import { query } from '../../config/db';
 import { nowSql } from '../../utils/nowSql';
-import { withCalendarTransaction, invalidateCalendarCache } from '../calendar';
-import { broadcastCalendarRefresh } from '../sse';
+import { withCalendarTransaction } from '../calendar';
 import type { CorpEventRow } from './streams';
 
 type QueryFn = (text: string, params?: any[]) => Promise<{ rows: any[]; rowCount?: number }>;
@@ -104,32 +101,4 @@ export async function resyncCorpEventsNow(
     }
     return events.length;
   });
-}
-
-let resyncFlight: Promise<void> | null = null;
-let pendingEvents: CorpEventRow[] | null = null;
-
-/** Fire-and-forget resync с коалесцингом: повторный срез во время записи не теряется. */
-export function scheduleCorpEventsResync(events: CorpEventRow[]): void {
-  pendingEvents = events;
-  if (resyncFlight) return;
-
-  resyncFlight = (async () => {
-    try {
-      while (pendingEvents) {
-        const batch = pendingEvents;
-        pendingEvents = null;
-        try {
-          const count = await resyncCorpEventsNow(batch);
-          invalidateCalendarCache();
-          broadcastCalendarRefresh();
-          console.log(`[TimeMachine] corp_events resync: ${count} строк`);
-        } catch (err: any) {
-          console.error('[TimeMachine] corp_events resync failed:', err?.message || err);
-        }
-      }
-    } finally {
-      resyncFlight = null;
-    }
-  })();
 }
