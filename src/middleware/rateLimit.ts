@@ -108,6 +108,27 @@ export const adminLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   keyGenerator: (req) => (req as any).user?.userId || req.ip || 'unknown',
+  skip: (req) => {
+    // ТЗ-278: у TimeMachine свой лимитер (200/мин) — polling 2с/10с не должен
+    // вычитаться дважды и съедать пул 900/15мин всей админки.
+    return (req.path || '').startsWith('/api/admin/timemachine');
+  },
+  validate: { trustProxy: false },
+});
+
+// ─── TimeMachine — read-only polling из памяти (ТЗ-278) ─────────────────────
+// Вкладка TimeMachine опрашивает status (5с) + monsters (2с) / leaders (10с):
+// ~0.8 rps = ~720 запросов за 15 мин на одну открытую вкладку. Данные отдаются
+// из памяти без БД, поэтому выделенный лимит 200 запросов/мин на IP.
+export const timemachineLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 200,
+  message: {
+    error: 'Слишком много запросов TimeMachine. Попробуйте позже.',
+    retryAfter: '1 minute',
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
   validate: { trustProxy: false },
 });
 

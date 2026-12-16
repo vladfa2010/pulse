@@ -15,6 +15,7 @@
 - `YOOKASSA_SECRET_KEY`
 - `RESEND_API_KEY`, `EMAIL_PROVIDER`, `EMAIL_FROM`
 - `TRANSLATION_API_KEY`
+- `TIMEMACHINE_KEY` (ТЗ-278: только `/opt/pulse/.env`, в API отдаётся лишь маска `первые 6…последние 4`)
 - API-токены и приватные ключи
 - `.env`-файлы
 

@@ -71,13 +71,15 @@ import { ensureSfxDir } from './services/radioSfx'; // TZ71: папка SFX
 import appRoutes from './routes/app';
 import adminEducationRoutes from './routes/adminEducation'; // ТЗ-101: админка LMS «Образование»
 import adminLlmRoutes from './routes/adminLlm'; // ТЗ-217: админка LLM-провайдеров
+import adminTimemachineRoutes from './routes/adminTimemachine'; // ТЗ-278: админка TimeMachine (WSS фабрики данных)
+import { startTimeMachine, stopTimeMachine, getTimeMachineStatus } from './services/timemachine/client'; // ТЗ-278
 import educationRoutes from './routes/education';           // ТЗ-100 Задача 2: публичный API LMS
 import { authMiddleware, AuthRequest } from './middleware/auth';
 import { bootstrapStorage } from './services/storage/driver'; // ТЗ-100 v15: LMS storage bootstrap
 import { startVirusScanSweeper } from './services/education/virusScan'; // ТЗ-102 v2: sweeper перескана pending_scan
 import { initEducationSeoBootHeal } from './services/education/seoRebuild'; // ТЗ-164: heal пропавших SEO-файлов после ручной заливки dist
 import { mediaGuard } from './services/storage/media';       // ТЗ-100 v15: отдача файлов /media
-import { apiLimiter, authLimiter, webhookLimiter, forgotPasswordLimiter, passwordResetFlowLimiter, promoValidateLimiter, adminLimiter, checkRateLimit, ogRenderLimiter } from './middleware/rateLimit';
+import { apiLimiter, authLimiter, webhookLimiter, forgotPasswordLimiter, passwordResetFlowLimiter, promoValidateLimiter, adminLimiter, timemachineLimiter, checkRateLimit, ogRenderLimiter } from './middleware/rateLimit';
 import { startCron, startHeatmapFreezeCron, startClusteringCron, startTopicsNamingCron, startEducationMatchCron, startAnalyzeNewsCron, startKnowledgeGraphCron, startMcpCron, startViralityCron, startSourceStatsCron, startMcpSecurityCron, startClubAuditCron, startLessonReviewCron, startLessonTodoRemindersCron, startProactiveCron } from './services/cron';   // startCron (RSS) отключен (TZ_REMOVE_DUPLICATE_RSS_CRON); heatmap freeze — TZ-49; clustering — ТЗ-92 (флаг CLUSTERING_ENABLED); topics naming — ТЗ-115 (флаг TOPICS_ENABLED); education match catch-up — ТЗ-103 (флаг EDUCATION_MATCH_ENABLED); analyze news — ТЗ-150 задача 7 (без флага); knowledge graph — ТЗ-107 v3 (флаг EDUCATION_GRAPH_ENABLED); MCP-обслуживание — ТЗ-183 Задача 5; virality analytics — ТЗ-185; source stats daily — ТЗ-186; MCP security daily — ТЗ-190; club access audit — TZ-197-club; lesson todo reminders — ТЗ-251
 import { mountMcp } from './mcp/index'; // ТЗ-183 Задача 1: транспорт /mcp (streamable HTTP, токены)
 import { startMcpCounterFlush } from './mcp/counters'; // ТЗ-185 Задача 1: requests_count, flush раз в минуту
@@ -226,6 +228,7 @@ app.get('/health', async (req, res) => {
       valid: keyValid,
     },
     db: dbSignature,
+    timemachine: getTimeMachineStatus().status,
   });
 });
 
@@ -3625,6 +3628,7 @@ app.use('/api/advisor', authMiddleware, requireFeature('multi_portfolio'), advis
 app.use('/api/club', authMiddleware, clubRoutes); // TZ-197-club: закрытый TG-канал «Клуб» (статус/invite/leave)
 app.use('/api/translate', translateRoutes);
 app.use('/api/webhook', webhookLimiter, webhookRoutes); // Высокий лимит для YuKassa
+app.use('/api/admin/timemachine', timemachineLimiter, adminTimemachineRoutes); // ТЗ-278: TimeMachine (память, свой лимитер)
 app.use('/api/admin', adminLimiter, adminRoutes);     // GET /api/admin/users, /stats
 app.use('/api/admin', adminLimiter, adminMetricsRoutes); // GET /api/admin/metrics?section=...
 app.use('/api/admin/radio/mp3-cache', adminLimiter, adminRadioCacheRoutes); // ТЗ-65: dashboard MP3-кеша (stats/history/top-keys/clear/prewarm)
@@ -4400,6 +4404,10 @@ async function start() {
         m.warmPublicEfficiency().catch((e: any) => console.warn('[PublicStats] warm failed:', e.message))
       );
     }, 30 * 1000);
+
+    // ТЗ-278: WSS-клиент фабрики TimeMachine — fire-and-forget после открытия порта,
+    // чтобы недоступная фабрика не задерживала /health и старт приложения.
+    startTimeMachine();
   });
 
   // Graceful shutdown: stop accepting new connections, close SSE streams, drain in-flight requests
@@ -4407,6 +4415,7 @@ async function start() {
     if (shuttingDown) return;
     shuttingDown = true;
     markProcessorShutdown();
+    stopTimeMachine();
     console.log('[Shutdown] SIGTERM received, draining…');
     closeAllSSE();
     server.close(() => process.exit(0));

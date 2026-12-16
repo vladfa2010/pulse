@@ -119,6 +119,9 @@ services:
       # Без профиля каталог пуст — backend штатно деградирует: файлы висят в
       # pending_scan, в админке флаг «антивирус недоступен» (virusScan.ts).
       CLAMAV_SOCKET: /run/clamav/clamd.sock
+      # ТЗ-278: ключ WSS фабрики TimeMachine (пусто = disabled)
+      TIMEMACHINE_KEY: ${TIMEMACHINE_KEY:-}
+    # backend: replicas = 1 (timemachine WSS — один инстанс на развёртывание)
     volumes:
       - /opt/pulse/logs:/app/logs
       # TZ70: фоновая музыка радио + SFX (bind-mount, файлы живут на хосте)
