@@ -54,6 +54,7 @@ Finam: тикеры из активных тегов портфеля)** ✅.
 | ТЗ-262 автопоток SSE только в активном эфире (`started && !userStopped && current !== null`); пометка «прочитано» по натуральному завершении карточки (`useSpeech.onEntryEnd`), пауза/резюм/скип/стоп не помечают | ✅ на проде | 2026-12-13 |
 | ТЗ-263 рамка шага «Пока вас не было»: вводный сегмент «Пока вас не было — пройдусь по времени, что накопилось.» + «<Слот>, пока вас не было, — N …» в каждом слоте (`bucketsAdapter.ts`) | ✅ на проде | 2026-12-14 |
 | ТЗ-264 качество речи эфира: ординальные годы со склонением (`yearToOrdinalWords`), ед.ч. каскада при 1 доп. источнике, дедуп префикса заголовка (`textClean.ts` `stripTitlePrefix`), префикс «По вашей теме …» один раз на серию (`getTopUserTheme` + `lastUserThemeRef`), чистка эмодзи/markdown карточек (`cleanRadioText`) | ✅ на проде | 2026-12-16 |
+| ТЗ-266 единый статус мини-плеера: `GlobalPlayerBar` показывает и контролирует активный контур (речь → музыка → IDLE), метаданные `currentTrack`, `skip()` трека (fade-out 0,3 с), ♪ = пауза трека | ✅ на проде | 2026-12-16 |
 
 ## Матрица переключателей (ТЗ-46)
 
@@ -1214,10 +1215,10 @@ v1: без WebAudio API, без адаптивности (shuffle), файлы �
   destination. Персистентные `<audio>`-элементы каналов (`getMusicElement` /
   `getSfxElement` / `getTtsElement`) — по одному `MediaElementAudioSourceNode`
   на элемент (создавать source на каждый `new Audio()` утекало бы узлами).
-  `fadeOutMusic(onComplete?)` / `fadeInMusic(target)` — `linearRamp` на audio
-  thread (sample-precise вместо setInterval по volume), перед каждым fade —
-  `cancelScheduledValues` (иначе рампы суммировались бы). `stopMusicGain` —
-  мгновенный ноль (тумблер OFF).
+  `fadeOutMusic(onComplete?, durationMs = MUSIC_FADE_OUT_MS)` / `fadeInMusic(target)` —
+  `linearRamp` на audio thread (sample-precise вместо setInterval по volume),
+  перед каждым fade — `cancelScheduledValues` (иначе рампы суммировались бы).
+  `stopMusicGain` — мгновенный ноль (тумблер OFF / отмена skip).
 - **Жизненный цикл (`contexts/AudioContextContext.tsx`):** lazy init по первому
   user gesture (click/keydown/touchstart) + `resumeAudio()` на
   `visibilitychange` (Chrome суспендит контекст фоновых вкладок — без resume
@@ -1568,3 +1569,53 @@ Fetch mp3 жеста не требует (жест нужен только дл�
   сценарий владельца после окончания очереди, пауза внутри эфира + FIFO-дочитывание SSE,
   отсутствие POST при паузе/резюме/скипе/стопе и пометка всей кластерной группы после дослушивания,
   откат `readIds` при reject `POST /news/:id/read`).
+
+## Единый статус мини-плеера: речь + музыка — ТЗ-266 (2026-12-16, фронт)
+
+Два контура воспроизведения (`useSpeech` и `useMusicOnIdle`) остаются раздельными
+(вариант А, слияние очередей не делалось). До ТЗ-266 `GlobalPlayerBar` читал только
+`useSpeechContext()`: во время фоновой музыки показывал «IDLE / Эфир остановлен»
+с серым эквалайзером, ⏸ вёл на `/radio`, ⏭ и ■ были задизейблены, а ♪ переключала
+`localStorage`-флаг вместо паузы трека.
+
+- **Единый статус (`components/radio/GlobalPlayerBar.tsx`):** состояние музыки
+  приходит из `useMusic()` (оба экземпляра плеера — App-level и `radioMode` —
+  рендерятся под `MusicProvider`). Приоритет отображения:
+  1. Речь активна (`speech.isSpeaking || speech.paused || speech.current`) —
+     прежний вид: ON AIR / ПАУЗА, спикер-бейдж, заголовок карточки.
+  2. Музыка активна (`music.isPlaying || music.paused`) — красный ON AIR (или
+     жёлтый ПАУЗА на паузе), анимированный циановый эквалайзер, бейдж `♪ МУЗЫКА`,
+     в центре название трека; на ≥sm рядом «· жанр, год» (при наличии), на <sm —
+     только название.
+  3. Иначе — прежний IDLE («Эфир остановлен» / «Эфир свободен · непрочитано N»).
+- **Кнопки управляют активным контуром:**
+  - `⏸/▶`: речь → `speech.togglePause()`; музыка → `music.togglePause()`;
+    тишина → `handleLaunchFromIdle()`.
+  - `⏭`: речь → `speech.skip()`; музыка → `music.skip()`; в тишине disabled.
+  - `■`: `speech.stopAll()` (доступен и при игре музыки) — по TZ-75 ставит
+    `userStopped = true`, и `useMusicOnIdle` гасит трек без автовозобновления.
+  - `♪`: пауза/продолжение текущего трека (`music.togglePause()`), акцентная при
+    активной музыке/паузе, disabled в тишине. Тумблер включения фоновой музыки
+    (`pulse_music_enabled`) остался только в `SettingsPanel`.
+- **Метаданные трека (`hooks/useMusicOnIdle.ts`):** `currentTrackTitle: string | null`
+  заменён на `currentTrack: { title: string | null; year?: number; genre?: string;
+  tempo?: string } | null` (заполняется из `GET /api/radio/music/next`). При
+  прерывании новостью `currentTrack` сохраняется вместе с `src`/`currentTime`,
+  поэтому возврат в idle резюмит трек с названием. При ручном `■` (`userStopped`)
+  сессия музыки завершается полностью (`resumePendingRef = false`, `src` и
+  `currentTrack` сбрасываются) — старый трек не всплывёт после следующего эфира.
+- **Skip трека (`useMusicOnIdle.skip`):** быстрый `fadeOutMusic(cb, 300)` →
+  `audio.pause()`, `removeAttribute('src')`, `setCurrentTrack(null)` → fetch
+  `/radio/music/next` → старт следующего трека с обычным `fadeInMusic()`.
+  `introPlayedRef` не сбрасывается (интро-фраза звучит раз за idle-сессию).
+  Защита от гонок: `skipInFlightRef` блокирует параллельный fetch в idle-эффекте
+  и повторный `skip`/`togglePause`, а счётчик `skipGenRef` инвалидирует отложенный
+  fetch при `interrupt` / `■` / размонтировании. В тишине (нет загруженного трека)
+  `skip()` — no-op.
+- **Тесты (12 новых кейсов):** `src/hooks/__tests__/useMusicOnIdle.tz266.test.ts`
+  (7 кейсов: метаданные `currentTrack`, skip без повтора интро, no-op в тишине,
+  ручная пауза/продолжение, interrupt → resume с метаданными, `■` во время музыки,
+  `■` во время skip) и `src/components/radio/__tests__/globalPlayerBar.tz266.test.tsx`
+  (5 кейсов: ON AIR + `♪ МУЗЫКА` + эквалайзер, кнопки во время музыки, пауза музыки,
+  приоритет речи, IDLE с disabled-кнопками). Полный прогон фронтенда: 115 файлов,
+  943 теста — зелёные.
