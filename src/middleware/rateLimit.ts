@@ -93,6 +93,14 @@ export const apiLimiter = rateLimit({
   validate: { trustProxy: false },
 });
 
+/**
+ * ТЗ-278: путь TimeMachine внутри app.use('/api/admin', ...) имеет обрезанный
+ * req.path ('/timemachine/...'), поэтому проверяем originalUrl без query.
+ */
+export function isTimeMachineAdminPath(originalUrl: string): boolean {
+  return originalUrl.split('?')[0].startsWith('/api/admin/timemachine');
+}
+
 // ─── Admin API — отдельный лимит (3× от apiLimiter) ────────────────────────
 // Админка: табы дёргают списки/метрики, upload/progress-polling, превью
 // голосов — суммарно легко упирается в общие 300/15min. Просьба владельца:
@@ -108,11 +116,7 @@ export const adminLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   keyGenerator: (req) => (req as any).user?.userId || req.ip || 'unknown',
-  skip: (req) => {
-    // ТЗ-278: у TimeMachine свой лимитер (200/мин) — polling 2с/10с не должен
-    // вычитаться дважды и съедать пул 900/15мин всей админки.
-    return (req.path || '').startsWith('/api/admin/timemachine');
-  },
+  skip: (req) => isTimeMachineAdminPath(req.originalUrl || req.url || ''),
   validate: { trustProxy: false },
 });
 

@@ -11,9 +11,10 @@
  * Протокол (раздел 2.1 ТЗ-278, проверен живым probe):
  *   - кадры MessagePack в обе стороны;
  *   - подписка: pack({ op: 'sub', product, version, partition });
- *   - seq — PER-PRODUCT (не общий на соединение!), дедуп по Map<product, seq>;
+ *   - seq — PER-PRODUCT (не общий на соединение!), дедуп по Map<product, seq>,
+ *     принимаются только конечные числа (Number.isFinite);
  *   - 401/403 на upgrade (событие unexpected-response) → auth_error без ретраев;
- *   - ping/pong каждые 30 с → latency_ms.
+ *   - ping/pong каждые 30 с → latency_ms (при обрыве сбрасывается).
  *
  * Ключ только из env TIMEMACHINE_KEY. В логи и API попадает только маска.
  */
@@ -60,6 +61,7 @@ export interface TimeMachineStatus {
   transport: string;
   latency_ms?: number;
   connected_at: string | null;
+  disconnected_at: string | null;
   last_reconnect_at: string | null;
   reconnect_count: number;
   backoff_ms: number;
@@ -106,6 +108,7 @@ export class TimeMachineClient {
   private currentBackoffMs = 0;
   private capLogged = false;
   private connectedAt: string | null = null;
+  private disconnectedAt: string | null = null;
   private lastReconnectAt: string | null = null;
   private latencyMs: number | undefined;
   private pingSentAt = 0;
@@ -113,7 +116,8 @@ export class TimeMachineClient {
   private deltasApplied = 0;
   private deltasDroppedStale = 0;
   private lastMessageAt: string | null = null;
-  private warnState = new Map<string, { total: number; lastWarnAt: number }>();
+  /** suppressed — число подавленных повторов после последнего залогированного warn'а. */
+  private warnState = new Map<string, { suppressed: number; lastWarnAt: number }>();
 
   constructor(options: TimeMachineClientOptions = {}) {
     this.endpoint = options.endpoint || TIMEMACHINE_ENDPOINT;
@@ -180,6 +184,9 @@ export class TimeMachineClient {
       if (res?.statusCode === 401 || res?.statusCode === 403) {
         authRejected = true;
         this.status = 'auth_error';
+        this.disconnectedAt = new Date(this.now()).toISOString();
+        this.latencyMs = undefined;
+        this.pingSentAt = 0;
         this.stopPing();
         console.error(`[TimeMachine] auth_error: factory rejected TIMEMACHINE_KEY (HTTP ${res.statusCode})`);
       }
@@ -202,8 +209,9 @@ export class TimeMachineClient {
         this.lastReconnectAt = new Date(this.now()).toISOString();
       }
       this.connectedAt = new Date(this.now()).toISOString();
+      this.disconnectedAt = null;
       this.status = 'online';
-      this.warnState.clear();
+      this.flushSuppressedWarnings('reconnect');
 
       // Новое поколение соединения — свежие снапшоты, старые seq не действуют.
       for (const entry of this.entries.values()) entry.lastSeq = null;
@@ -219,10 +227,13 @@ export class TimeMachineClient {
     });
 
     socket.on('pong', () => {
-      if (this.pingSentAt > 0) this.latencyMs = this.now() - this.pingSentAt;
+      if (!this.stopped && this.status === 'online' && this.pingSentAt > 0) {
+        this.latencyMs = Math.max(0, this.now() - this.pingSentAt);
+      }
     });
 
     socket.on('message', (data: Buffer, isBinary: boolean) => {
+      if (this.stopped) return;
       this.handleRawMessage(data, isBinary);
     });
 
@@ -235,6 +246,8 @@ export class TimeMachineClient {
 
     socket.on('close', () => {
       this.stopPing();
+      this.latencyMs = undefined;
+      this.pingSentAt = 0;
       if (!this.stopped && !authRejected && this.status !== 'auth_error') {
         this.scheduleReconnect();
       }
@@ -244,6 +257,9 @@ export class TimeMachineClient {
   private scheduleReconnect(): void {
     if (this.stopped || this.status === 'auth_error' || this.reconnectTimer) return;
     this.status = 'reconnecting';
+    this.disconnectedAt = new Date(this.now()).toISOString();
+    this.latencyMs = undefined;
+    this.pingSentAt = 0;
     const base = Math.min(1000 * 2 ** this.reconnectAttempts, MAX_BACKOFF_MS);
     const jitter = Math.floor(this.random() * 500);
     this.currentBackoffMs = base + jitter;
@@ -286,20 +302,30 @@ export class TimeMachineClient {
     }
   }
 
+  private flushSuppressedWarnings(reason: string): void {
+    for (const [kind, w] of this.warnState) {
+      if (w.suppressed > 0) {
+        console.warn(`[TimeMachine] ${kind}: ${w.suppressed} suppressed repeat(s) (${reason})`);
+      }
+    }
+    this.warnState.clear();
+  }
+
   private warnThrottled = (kind: string, detail: string): void => {
     const now = this.now();
     const prev = this.warnState.get(kind);
     if (!prev) {
-      this.warnState.set(kind, { total: 1, lastWarnAt: now });
+      this.warnState.set(kind, { suppressed: 0, lastWarnAt: now });
       console.warn(`[TimeMachine] ${kind}: ${detail}`);
       return;
     }
-    prev.total += 1;
     if (now - prev.lastWarnAt >= WARN_THROTTLE_MS) {
-      const suppressed = prev.total - 1;
-      prev.total = 0;
+      const suppressed = prev.suppressed;
+      prev.suppressed = 0;
       prev.lastWarnAt = now;
       console.warn(`[TimeMachine] ${kind}: ${detail}${suppressed > 0 ? ` (suppressed ${suppressed} repeats)` : ''}`);
+    } else {
+      prev.suppressed += 1;
     }
   };
 
@@ -327,16 +353,25 @@ export class TimeMachineClient {
     if (!entry) return;
 
     const onAnomaly: AnomalyHandler = (kind, detail) => this.warnThrottled(kind, detail);
+    const hasFiniteSeq = Number.isFinite(msg.seq);
 
     if (msg.type === 'snapshot') {
-      entry.def.onSnapshot(msg.payload, entry.state, onAnomaly);
-      entry.lastSeq = typeof msg.seq === 'number' ? msg.seq : null;
+      const applied = entry.def.onSnapshot(msg.payload, entry.state, onAnomaly);
+      // Битый снапшот lastSeq не трогает; снапшот без конечного seq применяем,
+      // но счётчик не сбрасываем (консервативно против старых дельт).
+      if (applied && hasFiniteSeq) entry.lastSeq = msg.seq;
+      else if (!hasFiniteSeq) this.warnThrottled('bad_seq', `snapshot ${entry.def.product} without finite seq`);
       return;
     }
 
     if (msg.type === 'delta') {
+      if (!hasFiniteSeq) {
+        this.deltasDroppedStale += 1;
+        this.warnThrottled('bad_seq', `delta ${entry.def.product} without finite seq`);
+        return;
+      }
       const prevSeq = entry.lastSeq ?? -Infinity;
-      if (typeof msg.seq !== 'number' || msg.seq <= prevSeq) {
+      if (msg.seq <= prevSeq) {
         this.deltasDroppedStale += 1;
         return;
       }
@@ -361,6 +396,7 @@ export class TimeMachineClient {
       transport: 'MessagePack · TLS',
       ...(this.latencyMs !== undefined ? { latency_ms: this.latencyMs } : {}),
       connected_at: this.connectedAt,
+      disconnected_at: this.disconnectedAt,
       last_reconnect_at: this.lastReconnectAt,
       reconnect_count: this.reconnectCount,
       backoff_ms: this.currentBackoffMs,
@@ -370,12 +406,12 @@ export class TimeMachineClient {
       deltas_dropped_stale: this.deltasDroppedStale,
       evictions_total: monsters?.evictions_total ?? 0,
       streams: Array.from(this.entries.values()).map((entry) => {
-        const view = entry.def.getRows(entry.state);
+        const meta = entry.def.getMeta(entry.state);
         return {
           ...entry.def.describe(),
           last_seq: entry.lastSeq,
-          updated_at: view.updated_at,
-          row_count: view.row_count,
+          updated_at: meta.updated_at,
+          row_count: meta.row_count,
         };
       }),
     };

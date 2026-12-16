@@ -191,6 +191,102 @@ async function main() {
     check('stop() закрывает активный сокет', sockets[1].closed);
   }
 
+  console.log('── 6. Ревью: NaN/Infinity seq, битый snapshot, валидация чисел ───');
+  {
+    const client = new TimeMachineClient();
+    const send = (msg: unknown) => client.handleRawMessage(pack(msg), true);
+    send({ type: 'snapshot', product: 'level2monsters', seq: 100, payload: { rows: [mRow('A@MISX', 'bid', '10', 15)] } });
+
+    send({ type: 'delta', product: 'level2monsters', seq: Infinity, payload: { action: 'add', row: mRow('INF@MISX', 'bid', '1', 99) } });
+    send({ type: 'delta', product: 'level2monsters', seq: NaN, payload: { action: 'add', row: mRow('NAN@MISX', 'bid', '1', 99) } });
+    send({ type: 'delta', product: 'level2monsters', seq: 101, payload: { action: 'add', row: mRow('OK@MISX', 'bid', '1', 12) } });
+    check('seq=Infinity/NaN отброшены и не ломают lastSeq (101 применяется)', client.getRows('level2monsters').rows.length === 2 && client.getStatus().streams[0].last_seq === 101);
+
+    send({ type: 'snapshot', product: 'level2monsters', seq: 200, payload: { rows: 'BAD' } });
+    check('битый snapshot не затирает строки и не двигает lastSeq', client.getRows('level2monsters').rows.length === 2 && client.getStatus().streams[0].last_seq === 101);
+
+    send({ type: 'snapshot', product: 'level2monsters', payload: { rows: [mRow('NOSEQ@MISX', 'bid', '5', 20)] } });
+    check('snapshot без seq применяет строки, но сохраняет lastSeq', client.getRows('level2monsters').rows.length === 1 && client.getStatus().streams[0].last_seq === 101);
+
+    const mState = monstersStream.createState();
+    const badRows: string[] = [];
+    const okAdd = monstersStream.onDelta({ action: 'add', row: { symbol: 'X@MISX', side: 'bid', price: 'abc', size: 'x', mult: null } }, mState, (k) => badRows.push(k));
+    check('мусорные price/mult монстра отклонены (null не становится 0)', okAdd === false && mState.rows.size === 0 && badRows.includes('bad_row'));
+
+    monstersStream.onSnapshot({ rows: [mRow('A@MISX', 'bid', '10', 5), mRow('B@MISX', 'ask', '11', 6)] }, mState);
+    monstersStream.onDelta({ action: 'remove', row: { symbol: 'A@MISX', side: 'bid', price: '' } }, mState);
+    check('remove с price="" удаляет по префиксу symbol:side', mState.rows.size === 1 && !mState.rows.has('A@MISX:bid:10'));
+
+    const lState = leadersStream.createState();
+    leadersStream.onSnapshot({ rows: [lRow('GOOD@MISX', 1.5), { symbol: 'BAD@MISX', pct: '', last: 'abc', change: 0, turnover: 10, volume: Infinity }] }, lState);
+    check('лидер с нечисловыми полями отфильтрован целиком', lState.rows.length === 1 && lState.rows[0].symbol === 'GOOD@MISX');
+  }
+
+  {
+    const state: MonsterState = monstersStream.createState();
+    const rows = Array.from({ length: MONSTERS_CAP }, (_, i) => mRow(`T${i}@MISX`, 'bid', '10', 100 + i));
+    monstersStream.onSnapshot({ rows }, state);
+    monstersStream.onDelta({ action: 'add', row: mRow('TINY@MISX', 'bid', '10', 1) }, state);
+    check('cap 1000: мелкая заявка (mult=1) не вытесняет min из топ-1000 (mult=100)', state.rows.size === MONSTERS_CAP && state.rows.has('T0@MISX:bid:10') && !state.rows.has('TINY@MISX:bid:10'));
+  }
+
+  console.log('── 7. Ревью: warnThrottled, 401 до open, stop до open, originalUrl ──');
+  {
+    let clock = 1_000_000;
+    const warnings: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (msg: string) => { warnings.push(String(msg)); };
+    try {
+      const client = new TimeMachineClient({ now: () => clock, random: () => 0 });
+      for (let i = 0; i < 60; i++) (client as any).warnThrottled('bad_row', 'x');
+      clock += 60_000;
+      (client as any).warnThrottled('bad_row', 'x');
+      check('warnThrottled: 59 подавленных + событие на 60-й сек → suppressed 59 (без off-by-one)', warnings.some((w) => w.includes('(suppressed 59 repeats)')), warnings);
+
+      for (let i = 0; i < 3; i++) (client as any).warnThrottled('bad_row', 'x');
+      (client as any).flushSuppressedWarnings('reconnect');
+      check('warnThrottled: накопленные повторы сбрасываются в лог при reconnect', warnings.some((w) => w.includes('3 suppressed repeat(s) (reconnect)')));
+    } finally {
+      console.warn = origWarn;
+    }
+  }
+
+  {
+    process.env.TIMEMACHINE_KEY = FULL_KEY;
+    class FakeWs extends EventEmitter {
+      closed = false;
+      terminated = false;
+      send() {}
+      ping() {}
+      close() { this.closed = true; }
+      terminate() { this.terminated = true; }
+    }
+    const sockets: FakeWs[] = [];
+    const client = new TimeMachineClient({ random: () => 0, wsFactory: () => { const s = new FakeWs(); sockets.push(s); return s as any; } });
+    client.start();
+    sockets[0].emit('unexpected-response', null, { statusCode: 401, resume() {} });
+    sockets[0].emit('close');
+    check('401 ДО open + последующий close → auth_error без ретраев', client.getStatus().status === 'auth_error' && sockets[0].terminated);
+    await new Promise((r) => setTimeout(r, 1050));
+    check('после 401 до open повторный коннект не создаётся', sockets.length === 1);
+    client.stop();
+
+    const client2 = new TimeMachineClient({ random: () => 0, wsFactory: () => { const s = new FakeWs(); sockets.push(s); return s as any; } });
+    client2.start();
+    sockets[1].emit('open');
+    (client2 as any).latencyMs = 15;
+    sockets[1].emit('close');
+    check('при обрыве latency_ms сбрасывается и выставляется disconnected_at', client2.getStatus().latency_ms === undefined && client2.getStatus().disconnected_at !== null);
+    client2.stop();
+    sockets[2]?.emit('open');
+    check('stop() до open: поздний open игнорируется, reconnect не планируется', client2.getStatus().status !== 'online');
+  }
+
+  {
+    const { isTimeMachineAdminPath } = require('../middleware/rateLimit');
+    check('adminLimiter.skip использует originalUrl при обрезанном req.path', isTimeMachineAdminPath('/api/admin/timemachine/unknown?x=1') === true && isTimeMachineAdminPath('/api/admin/users') === false);
+  }
+
   if (ORIGINAL_ENV_KEY === undefined) delete process.env.TIMEMACHINE_KEY;
   else process.env.TIMEMACHINE_KEY = ORIGINAL_ENV_KEY;
 

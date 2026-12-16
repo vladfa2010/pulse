@@ -48,21 +48,33 @@ export interface LeadersState {
   updated_at: string | null;
 }
 
+export type TimeMachineState = MonsterState | LeadersState;
+
 export interface StreamDefinition<S = any> {
   product: string;
   version: number;
   partition: string;
   createState(): S;
-  onSnapshot(payload: unknown, state: S, onAnomaly?: AnomalyHandler): void;
+  /** Возвращает false, если снапшот отклонён (lastSeq не трогаем, старые строки сохраняем). */
+  onSnapshot(payload: unknown, state: S, onAnomaly?: AnomalyHandler): boolean;
   /** Возвращает false, если дельта не распознана (lastSeq не двигаем). */
   onDelta(payload: unknown, state: S, onAnomaly?: AnomalyHandler): boolean;
   getRows(state: S): { rows: unknown[]; updated_at: string | null; row_count: number };
+  /** Лёгкие метаданные для /status без сортировки всей таблицы. */
+  getMeta(state: S): { updated_at: string | null; row_count: number };
   describe(): { product: string; version: number; partition: string; mode: string };
 }
 
 /** Ключ строки стакана: один тикер бывает на нескольких ценах и на обеих сторонах. */
 export function monsterKey(row: { symbol: string; side: string; price: string | number }): string {
   return `${row.symbol}:${row.side}:${row.price}`;
+}
+
+/** null / '' / false / NaN / Infinity не считаются числами (Number(null) === 0 — ловушка). */
+function isFiniteNumeric(value: unknown): boolean {
+  if (typeof value === 'number') return Number.isFinite(value);
+  if (typeof value === 'string') return value.trim() !== '' && Number.isFinite(Number(value));
+  return false;
 }
 
 function isValidMonster(row: any): row is MonsterRow {
@@ -72,9 +84,10 @@ function isValidMonster(row: any): row is MonsterRow {
     typeof row.symbol === 'string' &&
     row.symbol.length > 0 &&
     (row.side === 'bid' || row.side === 'ask') &&
-    (typeof row.price === 'string' || typeof row.price === 'number') &&
-    String(row.price).length > 0 &&
-    Number.isFinite(Number(row.mult))
+    isFiniteNumeric(row.price) &&
+    Number(row.price) >= 0 &&
+    (row.size === undefined || row.size === null || isFiniteNumeric(row.size)) &&
+    isFiniteNumeric(row.mult)
   );
 }
 
@@ -94,14 +107,20 @@ function isValidLeader(row: any): row is LeaderRow {
     typeof row === 'object' &&
     typeof row.symbol === 'string' &&
     row.symbol.length > 0 &&
-    Number.isFinite(Number(row.pct))
+    isFiniteNumeric(row.pct) &&
+    isFiniteNumeric(row.last) &&
+    isFiniteNumeric(row.change) &&
+    isFiniteNumeric(row.turnover) &&
+    isFiniteNumeric(row.volume)
   );
 }
 
-function insertMonster(state: MonsterState, raw: unknown, onAnomaly?: AnomalyHandler): boolean {
+type InsertResult = 'inserted' | 'rejected_cap' | 'invalid';
+
+function insertMonster(state: MonsterState, raw: unknown, onAnomaly?: AnomalyHandler): InsertResult {
   if (!isValidMonster(raw)) {
     onAnomaly?.('bad_row', 'invalid monster row');
-    return false;
+    return 'invalid';
   }
   const row = normalizeMonster(raw);
   const key = monsterKey(row);
@@ -115,23 +134,29 @@ function insertMonster(state: MonsterState, raw: unknown, onAnomaly?: AnomalyHan
       }
     }
     if (minKey !== null) {
-      state.rows.delete(minKey);
       state.evictions_total += 1;
+      // Держим топ-1000 по mult: мелкая заявка не вытесняет более крупную.
+      if (row.mult <= minMult) {
+        onAnomaly?.('cap_eviction', `rejected ${key} (mult=${row.mult} <= min ${minMult})`);
+        return 'rejected_cap';
+      }
+      state.rows.delete(minKey);
       onAnomaly?.('cap_eviction', `evicted ${minKey} (mult=${minMult})`);
     }
   }
   state.rows.set(key, row);
-  return true;
+  return 'inserted';
 }
 
-export function applyMonsterSnapshot(state: MonsterState, rows: unknown, onAnomaly?: AnomalyHandler): void {
+export function applyMonsterSnapshot(state: MonsterState, rows: unknown, onAnomaly?: AnomalyHandler): boolean {
   if (!Array.isArray(rows)) {
     onAnomaly?.('bad_snapshot', 'monsters payload.rows is not an array');
-    return;
+    return false;
   }
   state.rows.clear();
   for (const row of rows) insertMonster(state, row, onAnomaly);
   state.updated_at = new Date().toISOString();
+  return true;
 }
 
 export function applyMonsterDelta(state: MonsterState, payload: any, onAnomaly?: AnomalyHandler): boolean {
@@ -139,7 +164,7 @@ export function applyMonsterDelta(state: MonsterState, payload: any, onAnomaly?:
   const row = payload?.row;
 
   if (action === 'add') {
-    if (!insertMonster(state, row, onAnomaly)) return false;
+    if (insertMonster(state, row, onAnomaly) === 'invalid') return false;
   } else if (action === 'update') {
     if (!isValidMonster(row)) {
       onAnomaly?.('bad_row', 'invalid monster update row');
@@ -154,7 +179,7 @@ export function applyMonsterDelta(state: MonsterState, payload: any, onAnomaly?:
       onAnomaly?.('bad_row', 'invalid monster remove row');
       return false;
     }
-    if (row.price === undefined || row.price === null) {
+    if (row.price === undefined || row.price === null || String(row.price).trim() === '') {
       const prefix = `${row.symbol}:${row.side}:`;
       let removed = 0;
       for (const k of Array.from(state.rows.keys())) {
@@ -216,6 +241,7 @@ export const monstersStream: StreamDefinition<MonsterState> = {
     updated_at: state.updated_at,
     row_count: state.rows.size,
   }),
+  getMeta: (state) => ({ updated_at: state.updated_at, row_count: state.rows.size }),
   describe: () => ({ product: 'level2monsters', version: 1, partition: 'all', mode: 'snapshot + add/update/remove' }),
 };
 
@@ -224,9 +250,7 @@ export const leadersStream: StreamDefinition<LeadersState> = {
   version: 1,
   partition: 'all',
   createState: () => ({ rows: [], updated_at: null }),
-  onSnapshot: (payload: any, state, onAnomaly) => {
-    applyLeadersRows(state, payload?.rows, onAnomaly);
-  },
+  onSnapshot: (payload: any, state, onAnomaly) => applyLeadersRows(state, payload?.rows, onAnomaly),
   onDelta: (payload: any, state, onAnomaly) => {
     if (payload?.action !== 'replace') {
       onAnomaly?.('bad_action', `unknown leaders action ${String(payload?.action)}`);
@@ -235,6 +259,7 @@ export const leadersStream: StreamDefinition<LeadersState> = {
     return applyLeadersRows(state, payload.rows, onAnomaly);
   },
   getRows: (state) => ({ rows: state.rows, updated_at: state.updated_at, row_count: state.rows.length }),
+  getMeta: (state) => ({ updated_at: state.updated_at, row_count: state.rows.length }),
   describe: () => ({ product: 'leaders', version: 1, partition: 'all', mode: 'snapshot + replace / 10 min' }),
 };
 
