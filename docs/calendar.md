@@ -950,43 +950,42 @@ data: {}
 
 ---
 
-## Автозаполнение из TimeMachine (ТЗ-279)
+## Автозаполнение из TimeMachine (ТЗ-279 v2)
 
-Поток `calendar` фабрики данных (`wss://159.194.201.43.sslip.io/stream`, см. [`docs/timemachine.md`](timemachine.md)) автоматически наполняет календарь дивидендами и событиями по облигациям.
+> Отдельная таблица `corp_events` из первой редакции (v1) **отозвана и удалена** (`DROP TABLE IF EXISTS corp_events` в `runCalendarV2Migrations`). TimeMachine встраивается как провайдер `timemachine` в штатный пайплайн импорта календаря.
 
-### Таблица `corp_events`
+Поток `calendar` фабрики данных (`wss://159.194.201.43.sslip.io/stream`, см. [`docs/timemachine.md`](timemachine.md)) автоматически наполняет календарь дивидендами и событиями по облигациям через общий конвейер провайдеров:
 
-Отдельный слой рядом с каноном (`rewriteCanonical()` его не перезаписывает):
+```
+CalendarFetcher (snapshot / replace, раз в сутки)
+  → mapCalendarRows (calendarMapper.ts → NormalizedEvent[])
+  → validateProviderSlice('timemachine', events, serverDate)
+  → toRawRows(events, 'timemachine')
+  → ingestProviderSlice('timemachine', flatRows, false, warnings)
+  → calendar_events_raw + calendar_sources
+  → scheduleCanonicalRewrite (фон: канон + LLM-матчинг + SSE calendar:refresh)
+```
 
-| Поле | Назначение |
-|------|------------|
-| `symbol` | Символ фабрики (`SBER@MISX`) — часть UNIQUE `(symbol, event_date, label)` |
-| `ticker` | Короткий тикер (`SBER`, часть до `@`, upper) — для матчинга с тегами/портфелем |
-| `name` | Название от фабрики (fallback, если эмитента нет в нашем справочнике) |
-| `event_date` | Дата события (`YYYY-MM-DD`) |
-| `title` | Вид события для группировки (`Дивиденд`, `Купон`, `Амортизация`, `Оферта`, …) |
-| `label` | Полный `label` фабрики с суммой (`Дивиденд 37,64 RUB`, `Купон 82,72₽`) |
-| `kind` | `Дивиденды` или `Облигации` (новый сквозной `EventKind`, цвет `#60A5FA`) |
-| `past` | Нормализованный флаг фабрики: `past = (e.past === true)` — у будущих событий поле в потоке отсутствует |
-| `source` | `'timemachine'` |
-| `updated_at` | Время последнего resync |
+### Маппинг (`services/timemachine/calendarMapper.ts`)
 
-Индексы: `corp_events_uq (symbol, event_date, label)`, `corp_events_date_idx (event_date)`, `corp_events_ticker_idx (ticker)`. Создаётся из `schema.sql` и идемпотентно в `ensureCorpEventsTable()` перед первым resync.
+- `past === true` пропускаются на импорте (в raw и архив не попадают; счётчик — в `warnings`). У будущих событий фабрики поле `past` отсутствует (`undefined`).
+- `symbol` фабрики (`SBER@MISX`) нормализуется в **`ticker = 'SBER'`** (часть до `@`, upper) — иначе фронтовый `matchPortfolio` по `tag_id` не сматчит компанию.
+- `title = label.trim()`, `kind = detectKind(label)` (`Дивиденд…` → `Дивиденды`; `Купон…` / `Амортизация…` / `Оферта…` → **`Облигации`** — новый сквозной `EventKind`, цвет `#60A5FA`), `status = detectStatus(label)`, `company = name` из потока.
+- Guards: ≤ 2000 инструментов; ≤ 20 **ближайших будущих** событий на инструмент (прошедшие не расходуют лимит). Дедуп по `(date, title, kind, ticker)`.
 
-### Конвейер записи (`services/timemachine/`)
+### Транспорт и дедуп (`services/timemachine/calendarFetcher.ts`)
 
-1. `calendarStream` (`streams.ts`) принимает `snapshot` / `delta { action: 'replace' }` и применяет guards **до записи**: ≤ 2000 инструментов; ≤ 20 событий на инструмент — **все будущие (`!past`) + последние прошедшие** (фабрика отдаёт историю с 2008 г., поэтому `slice(0, 20)` отрезал бы будущее). Дедуп батча по `(symbol, event_date, label)`.
-2. `calendar` живёт в **изолированном загрузчике `calendarFetcher.ts`** (а не на общем real-time сокете): фабрика закрывает соединение кодом **1013** через ~15 мс после тяжёлого снапшота `calendar` (~1,75 МБ, >2000 инструментов). Общий сокет (`level2monsters` + `leaders`) остаётся стабильным, а `CalendarFetcher` применяет бережный backoff 60 с → 120 с → 300 с → 600 с → 900 с (+ jitter ≤ 2 с) и страховочное обновление раз в 6 ч.
-3. `CalendarFetcher` считает **SHA-256 нормализованных событий** и вызывает `resyncCorpEventsNow` только при изменении хэша (повторные снапшоты после `1013` БД не трогают). В транзакции `withCalendarTransaction`: `DELETE FROM corp_events WHERE source = 'timemachine'` + пакетный `INSERT … FROM unnest(...)` в PG (чанки `VALUES` в SQLite) + `ON CONFLICT DO UPDATE`.
-4. После коммита: `invalidateCalendarCache()` + `broadcastCalendarRefresh()` (SSE `calendar:refresh`) + info-лог `[TimeMachine] corp_events resync: N строк`. Первый `snapshot` через ~3 с после старта бэкенда заполняет таблицу сразу после деплоя. Статус `calendar` проксируется в `/api/admin/timemachine/status`.
+- `calendar` живёт в **изолированном загрузчике**, а не на общем real-time сокете (`level2monsters` + `leaders`): фабрика закрывает соединение кодом **1013** через ~15 мс после тяжёлого снапшота `calendar` (~1,75 МБ, >2000 инструментов).
+- **SHA-256 дедуп** маппированных событий: повторный снапшот после `1013` с тем же содержимым **не вызывает** `ingestProviderSlice` и пересборку канона.
+- Backoff: 60 с → 120 с → 300 с → 600 с → 900 с (+ jitter ≤ 2 с), страховочное обновление раз в 6 ч. Детерминированный reject `validateProviderSlice` (например, < 5 уникальных дат) логируется один раз на срез и не ретраится каждые 60 с.
+- Лог успешного импорта: `[timemachine] calendar ingested: N событий, M инструментов`. Статус `calendar` виден в `/api/admin/timemachine/status`.
 
-### Чтение в `GET /api/calendar`
+### Реестры источников и выдача
 
-- `getCalendarData()` читает `calendar_events` и `corp_events` (`source = 'timemachine' AND past = FALSE`) за то же окно `server_date − 2 … +120` дней.
-- В `buildDays` канонические группы дня идут **первыми** (по алфавиту), corp-группы (`source: 'timemachine'`) — **после них**. В `CalendarCompany` аддитивно передаются `label` и `source`.
-- **Названия компаний:** `user_defined_tags` (`COALESCE(enriched_data->>'ticker', tag_id)` → `tag_name`) → справочник Finam `getAssets()` (`ticker@mic` / `ticker` → `name`, кэш 10 мин) → `corp_events.name`.
-- Если `calendar_events` пуст, но в `corp_events` есть данные — возвращается `200` (не `503 calendar_not_loaded`). Если пусты обе — прежний `503`.
-- При `reconnecting`/`auth_error` фабрики календарь продолжает отдавать последние записанные события из БД.
+- `PROVIDER_PRIORITY = ['manual', 'timemachine', 'investmint', 'smartlab', 'bcs', 'global', 'legacy']` — ручные правки важнее фабрики, фабрика важнее файловых провайдеров.
+- `FEED_PROVIDERS` включает `'timemachine'` — штатный TG stale-алерт при протухании покрытия ≥ 2 дней.
+- Источник `timemachine` автоматически появляется в админке «Календарь → Источники» (`calendar_sources`).
+- `GET /api/calendar` не менялся: события TimeMachine попадают в канон `calendar_events` через общую пересборку, `title` в выдаче равен `label` фабрики (`Дивиденд 37,64 RUB`, `Купон 82,72₽`). При обрыве стрима календарь отдаёт последний записанный канон.
 
 ---
 

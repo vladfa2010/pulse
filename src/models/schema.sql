@@ -922,27 +922,6 @@ CREATE TABLE IF NOT EXISTS calendar_meta (
 );
 
 -- ============================================================
--- 22a. corp_events — автозаполнение календаря из TimeMachine (ТЗ-279)
--- Отдельный слой: rewriteCanonical() его не трогает.
--- ============================================================
-CREATE TABLE IF NOT EXISTS corp_events (
-  id          BIGSERIAL PRIMARY KEY,
-  symbol      TEXT NOT NULL,
-  ticker      TEXT NOT NULL,
-  name        TEXT NOT NULL,
-  event_date  DATE NOT NULL,
-  title       TEXT NOT NULL,
-  label       TEXT NOT NULL,
-  kind        VARCHAR(10) NOT NULL,
-  past        BOOLEAN NOT NULL DEFAULT FALSE,
-  source      TEXT NOT NULL DEFAULT 'timemachine',
-  updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-CREATE UNIQUE INDEX IF NOT EXISTS corp_events_uq ON corp_events (symbol, event_date, label);
-CREATE INDEX IF NOT EXISTS corp_events_date_idx ON corp_events (event_date);
-CREATE INDEX IF NOT EXISTS corp_events_ticker_idx ON corp_events (ticker);
-
--- ============================================================
 -- 23. news_heatmap daily aggregates (ТЗ 11.11)
 -- ============================================================
 CREATE TABLE IF NOT EXISTS news_tag_daily (
