@@ -6,26 +6,23 @@
  * Почему отдельно от общего WSS-клиента (client.ts):
  * фабрика после отправки тяжёлого снапшота calendar (~1.75 МБ, >2000 инструментов)
  * закрывает соединение кодом 1013 (Try Again Later / slow consumer) через ~15 мс.
- * На общем сокете это роняло бы real-time потоки level2monsters и leaders и
- * запускало бы ingest каждые ~1.5 с.
+ * На общем сокете это роняло бы real-time потоки level2monsters и leaders.
  *
- * Здесь calendar живёт в собственном сокете с:
- *   - SHA-256 дедупом маппированных событий: неизменившийся срез НЕ вызывает ingest
- *     и фоновую пересборку канона;
- *   - бережным backoff 60 с → 120 с → 300 с → 600 с → 900 с (+ jitter ≤ 2 с);
- *   - страховочным обновлением раз в 6 ч, если фабрика держит сокет открытым;
- *   - экспортом статуса в /api/admin/timemachine/status (поток виден в админке).
- *
- * Запись — ТОЛЬКО через штатный пайплайн календаря:
- *   mapCalendarRows → validateProviderSlice → ingestProviderSlice('timemachine', …)
- * (который сам обновляет calendar_events_raw + calendar_sources и ставит в очередь
- * фоновую пересборку канона со SSE calendar:refresh).
+ * Устойчивость (ТЗ-279 v2 + аудит TL/AppSec):
+ *   - весь handleMessage в try/catch + .catch на вызове — unhandled rejection не роняет Node;
+ *   - входящие кадры сериализованы: пока идёт обработка, хранится только последний кадр;
+ *   - проверка seq > lastSeq (сброс на open);
+ *   - SHA-256 дедуп маппированных событий + минимальный интервал между ingest (15 мин)
+ *     и дневной лимит (20) — защита БД, SSE и LLM-бюджета от шторма изменённых срезов;
+ *   - backoff 60 с → 120 с → 300 с → 600 с → 900 с (+ jitter ≤ 2 с), сброс только после
+ *     стабильного online ≥ 60 с или успешного ingest;
+ *   - строгая проверка схемы wss: и санитайзинг переводов строк/ANSI в логах.
  */
 
 import { createHash } from 'crypto';
 import WebSocket from 'ws';
 import { pack, unpack } from 'msgpackr';
-import { mapCalendarRows } from './calendarMapper';
+import { mapCalendarRows, MappedCalendarSlice } from './calendarMapper';
 import {
   getMskDateString,
   validateProviderSlice,
@@ -35,7 +32,25 @@ import { toRawRows } from '../calendarAdapters';
 import type { CalendarRawRow } from '../calendarAdapters';
 import type { TimeMachineStreamStatus } from './client';
 
-const ENDPOINT = process.env.TIMEMACHINE_URL || 'wss://159.194.201.43.sslip.io/stream';
+export const DEFAULT_TIMEMACHINE_URL = 'wss://159.194.201.43.sslip.io/stream';
+
+/** Принимаем только wss:// — иначе Bearer-ключ мог бы уйти открытым текстом по ws://. */
+export function resolveWssEndpoint(raw?: string): string {
+  const candidate = (raw || '').trim() || DEFAULT_TIMEMACHINE_URL;
+  try {
+    if (new URL(candidate).protocol === 'wss:') return candidate;
+  } catch { /* fallthrough */ }
+  console.warn('[TimeMachine] invalid TIMEMACHINE_URL (требуется wss://), используется дефолтный endpoint');
+  return DEFAULT_TIMEMACHINE_URL;
+}
+
+export function sanitizeLog(value: unknown): string {
+  return String(value ?? '')
+    .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '')
+    .replace(/[\r\n]+/g, ' ')
+    .slice(0, 300);
+}
+
 const BOOT_DELAY_MS = 3_000;
 const MAX_PAYLOAD_BYTES = 16 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT_MS = 15_000;
@@ -43,43 +58,78 @@ const REFRESH_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const BACKOFF_STEPS_MS = [60_000, 120_000, 300_000, 600_000, 900_000];
 const STABLE_RESET_MS = 60_000;
 const ANOMALY_THROTTLE_MS = 60_000;
+const MIN_INGEST_INTERVAL_MS = 15 * 60 * 1000;
+const MAX_INGESTS_PER_DAY = 20;
 
 type WsLike = Pick<WebSocket, 'send' | 'close' | 'terminate' | 'on'>;
 type IngestFn = (source: string, flatRows: CalendarRawRow[], dryRun: boolean, warnings: string[]) => Promise<unknown>;
 
+interface QueuedFrame {
+  data: Buffer;
+  isBinary: boolean;
+}
+
+interface DeferredIngest {
+  hash: string;
+  mapped: MappedCalendarSlice;
+  seq: number | null;
+  warnings: string[];
+}
+
 export interface CalendarFetcherOptions {
+  endpoint?: string;
   wsFactory?: (url: string, options: Record<string, unknown>) => WsLike;
   ingest?: IngestFn;
   serverDate?: () => Promise<string>;
   random?: () => number;
+  now?: () => number;
+  minIngestIntervalMs?: number;
+  maxIngestsPerDay?: number;
 }
 
 export class CalendarFetcher {
+  private readonly endpoint: string;
   private readonly wsFactory: (url: string, options: Record<string, unknown>) => WsLike;
   private readonly ingest: IngestFn;
   private readonly serverDate: () => Promise<string>;
   private readonly random: () => number;
+  private readonly now: () => number;
+  private readonly minIngestIntervalMs: number;
+  private readonly maxIngestsPerDay: number;
 
   private status: 'connecting' | 'online' | 'reconnecting' | 'auth_error' | 'disabled' = 'connecting';
   private lastSeq: number | null = null;
   private lastProcessedHash: string | null = null;
+  private lastRejectedKey: string | null = null;
+  private lastIngestAt = 0;
+  private lastIngestIso: string | null = null;
+  private lastError: string | null = null;
+  private ingestDay = '';
+  private ingestsToday = 0;
   private rowCount = 0;
-  private updatedAt: string | null = null;
   private ws: WsLike | null = null;
   private started = false;
   private stopped = false;
+  private processing = false;
+  private queuedFrame: QueuedFrame | null = null;
+  private deferred: DeferredIngest | null = null;
   private bootTimer: NodeJS.Timeout | null = null;
   private retryTimer: NodeJS.Timeout | null = null;
+  private ingestTimer: NodeJS.Timeout | null = null;
   private refreshTimer: NodeJS.Timeout | null = null;
   private backoffIdx = 0;
   private openedAt = 0;
   private anomalyWarnAt = new Map<string, number>();
 
   constructor(options: CalendarFetcherOptions = {}) {
+    this.endpoint = options.endpoint || resolveWssEndpoint(process.env.TIMEMACHINE_URL);
     this.wsFactory = options.wsFactory || ((url, opts) => new WebSocket(url, opts) as unknown as WsLike);
     this.ingest = options.ingest || ingestProviderSlice;
     this.serverDate = options.serverDate || getMskDateString;
     this.random = options.random || Math.random;
+    this.now = options.now || Date.now;
+    this.minIngestIntervalMs = options.minIngestIntervalMs ?? MIN_INGEST_INTERVAL_MS;
+    this.maxIngestsPerDay = options.maxIngestsPerDay ?? MAX_INGESTS_PER_DAY;
   }
 
   start(): void {
@@ -101,10 +151,14 @@ export class CalendarFetcher {
     this.stopped = true;
     if (this.bootTimer) clearTimeout(this.bootTimer);
     if (this.retryTimer) clearTimeout(this.retryTimer);
+    if (this.ingestTimer) clearTimeout(this.ingestTimer);
     if (this.refreshTimer) clearInterval(this.refreshTimer);
     this.bootTimer = null;
     this.retryTimer = null;
+    this.ingestTimer = null;
     this.refreshTimer = null;
+    this.queuedFrame = null;
+    this.deferred = null;
     const socket = this.ws;
     this.ws = null;
     try {
@@ -115,11 +169,11 @@ export class CalendarFetcher {
   }
 
   private warnAnomaly = (kind: string, detail: string): void => {
-    const now = Date.now();
+    const now = this.now();
     const prev = this.anomalyWarnAt.get(kind) || 0;
     if (now - prev < ANOMALY_THROTTLE_MS) return;
     this.anomalyWarnAt.set(kind, now);
-    console.warn(`[TimeMachine] ${kind}: ${detail}`);
+    console.warn(`[TimeMachine] ${kind}: ${sanitizeLog(detail)}`);
   };
 
   private connect(): void {
@@ -130,10 +184,11 @@ export class CalendarFetcher {
       return;
     }
 
+    this.openedAt = 0;
     let authRejected = false;
     let socket: WsLike;
     try {
-      socket = this.wsFactory(ENDPOINT, {
+      socket = this.wsFactory(this.endpoint, {
         headers: { Authorization: `Bearer ${key}` },
         rejectUnauthorized: true,
         maxPayload: MAX_PAYLOAD_BYTES,
@@ -150,6 +205,7 @@ export class CalendarFetcher {
       if (res?.statusCode === 401 || res?.statusCode === 403) {
         authRejected = true;
         this.status = 'auth_error';
+        this.lastError = `HTTP ${res.statusCode}`;
         console.error(`[TimeMachine] calendar auth_error (HTTP ${res.statusCode})`);
       }
       try {
@@ -162,7 +218,8 @@ export class CalendarFetcher {
 
     socket.on('open', () => {
       if (this.stopped) return;
-      this.openedAt = Date.now();
+      this.openedAt = this.now();
+      this.lastSeq = null;
       this.status = 'online';
       this.refreshTimer = setInterval(() => {
         try {
@@ -176,7 +233,12 @@ export class CalendarFetcher {
 
     socket.on('message', (data: Buffer, isBinary: boolean) => {
       if (this.stopped) return;
-      void this.handleMessage(data, isBinary);
+      // Коалесцинг: пока идёт обработка/запись, храним только последний кадр
+      if (this.processing) {
+        this.queuedFrame = { data, isBinary };
+        return;
+      }
+      void this.processFrame({ data, isBinary });
     });
 
     socket.on('error', () => {
@@ -186,11 +248,27 @@ export class CalendarFetcher {
     socket.on('close', (code: number) => {
       if (this.refreshTimer) clearInterval(this.refreshTimer);
       this.refreshTimer = null;
-      if (Date.now() - this.openedAt >= STABLE_RESET_MS) this.backoffIdx = 0;
+      if (this.openedAt > 0 && this.now() - this.openedAt >= STABLE_RESET_MS) this.backoffIdx = 0;
+      this.openedAt = 0;
       if (!this.stopped && !authRejected && this.status !== 'auth_error') {
         this.scheduleRetry(code);
       }
     });
+  }
+
+  private async processFrame(frame: QueuedFrame): Promise<void> {
+    this.processing = true;
+    try {
+      await this.handleMessage(frame.data, frame.isBinary);
+    } catch (err: any) {
+      this.lastError = sanitizeLog(err?.message || err);
+      console.error('[timemachine] calendar handleMessage failed:', this.lastError);
+    } finally {
+      this.processing = false;
+      const next = this.queuedFrame;
+      this.queuedFrame = null;
+      if (next && !this.stopped) void this.processFrame(next);
+    }
   }
 
   private async handleMessage(data: Buffer, isBinary: boolean): Promise<void> {
@@ -198,9 +276,14 @@ export class CalendarFetcher {
     try {
       msg = isBinary ? unpack(data) : JSON.parse(data.toString());
     } catch {
+      this.warnAnomaly('decode_error', 'cannot decode calendar frame');
       return;
     }
     if (!msg || typeof msg !== 'object') return;
+
+    if (Number.isFinite(msg.seq) && this.lastSeq !== null && msg.seq <= this.lastSeq) {
+      return; // stale-кадр
+    }
 
     let rows: unknown;
     if (msg.type === 'snapshot') {
@@ -215,30 +298,82 @@ export class CalendarFetcher {
       return;
     }
 
-    const mapped = mapCalendarRows(rows, this.warnAnomaly);
-    const hash = createHash('sha256').update(JSON.stringify(mapped.events)).digest('hex');
-    if (hash === this.lastProcessedHash) return;
-
     const serverDate = await this.serverDate();
+    const mapped = mapCalendarRows(rows, { serverDate, onAnomaly: this.warnAnomaly });
+    const hash = createHash('sha256').update(JSON.stringify(mapped.events)).digest('hex');
+    if (hash === this.lastProcessedHash) {
+      if (Number.isFinite(msg.seq)) this.lastSeq = msg.seq;
+      return;
+    }
+
     const validation = validateProviderSlice('timemachine', mapped.events, serverDate);
     if (validation.reject) {
-      // Детерминированный reject: одинаковый бедный срез не перепроверяем каждые 60 с
-      this.lastProcessedHash = hash;
-      console.error(`[timemachine] calendar ingest rejected: ${validation.reject}`);
+      const rejectKey = `${serverDate}:${hash}`;
+      if (this.lastRejectedKey !== rejectKey) {
+        this.lastRejectedKey = rejectKey;
+        this.lastError = `reject: ${validation.reject}`;
+        console.error(`[timemachine] calendar ingest rejected: ${sanitizeLog(validation.reject)}`);
+      }
+      if (Number.isFinite(msg.seq)) this.lastSeq = msg.seq;
+      return;
+    }
+
+    const warnings = [...mapped.warnings, ...validation.warnings];
+    const seq = Number.isFinite(msg.seq) ? msg.seq : null;
+
+    // Rate-limit изменённых срезов: не чаще minIngestIntervalMs (первый ingest после старта — сразу)
+    const elapsed = this.now() - this.lastIngestAt;
+    if (this.lastIngestAt > 0 && elapsed < this.minIngestIntervalMs) {
+      this.deferred = { hash, mapped, seq, warnings };
+      this.scheduleDeferredIngest(this.minIngestIntervalMs - elapsed);
+      if (seq !== null) this.lastSeq = seq;
+      return;
+    }
+
+    await this.runIngest({ hash, mapped, seq, warnings });
+  }
+
+  private scheduleDeferredIngest(delayMs: number): void {
+    if (this.ingestTimer || this.stopped) return;
+    this.ingestTimer = setTimeout(() => {
+      this.ingestTimer = null;
+      const job = this.deferred;
+      this.deferred = null;
+      if (!job || this.stopped) return;
+      void this.runIngest(job).catch((err: any) => {
+        this.lastError = sanitizeLog(err?.message || err);
+        console.error('[timemachine] calendar deferred ingest failed:', this.lastError);
+      });
+    }, Math.max(0, delayMs));
+  }
+
+  private async runIngest(job: DeferredIngest): Promise<void> {
+    const today = new Date(this.now()).toISOString().slice(0, 10);
+    if (this.ingestDay !== today) {
+      this.ingestDay = today;
+      this.ingestsToday = 0;
+    }
+    if (this.ingestsToday >= this.maxIngestsPerDay) {
+      this.lastError = `daily ingest cap reached (${this.maxIngestsPerDay})`;
+      console.error(`[timemachine] calendar ingest skipped: ${this.lastError}`);
       return;
     }
 
     try {
-      const warnings = [...mapped.warnings, ...validation.warnings];
-      await this.ingest('timemachine', toRawRows(mapped.events, 'timemachine'), false, warnings);
-      this.lastProcessedHash = hash;
-      this.rowCount = mapped.instruments;
-      this.updatedAt = new Date().toISOString();
-      if (Number.isFinite(msg.seq)) this.lastSeq = msg.seq;
+      await this.ingest('timemachine', toRawRows(job.mapped.events, 'timemachine'), false, job.warnings);
+      this.ingestsToday += 1;
+      this.lastIngestAt = this.now();
+      this.lastIngestIso = new Date(this.lastIngestAt).toISOString();
+      this.lastProcessedHash = job.hash;
+      this.lastRejectedKey = null;
+      this.lastError = null;
+      this.rowCount = job.mapped.instruments;
+      if (job.seq !== null) this.lastSeq = job.seq;
       this.backoffIdx = 0;
-      console.log(`[timemachine] calendar ingested: ${mapped.events.length} событий, ${mapped.instruments} инструментов`);
+      console.log(`[timemachine] calendar ingested: ${job.mapped.events.length} событий, ${job.mapped.instruments} инструментов`);
     } catch (err: any) {
-      console.error('[timemachine] calendar ingest failed:', err?.message || err);
+      this.lastError = sanitizeLog(err?.message || err);
+      console.error('[timemachine] calendar ingest failed:', this.lastError);
     }
   }
 
@@ -251,7 +386,7 @@ export class CalendarFetcher {
     const delay = base + jitter;
     this.backoffIdx = Math.min(this.backoffIdx + 1, BACKOFF_STEPS_MS.length - 1);
 
-    if (wasOnline || closeCode === 1013) {
+    if (wasOnline || closeCode === 1013 || this.backoffIdx === 1) {
       console.warn(`[TimeMachine] calendar disconnected${closeCode ? ` (code ${closeCode})` : ''}, next sync in ${Math.round(delay / 1000)}s`);
     }
 
@@ -268,8 +403,10 @@ export class CalendarFetcher {
       partition: 'all',
       mode: 'snapshot + replace / 24h → ingestProviderSlice',
       last_seq: this.lastSeq,
-      updated_at: this.updatedAt,
+      updated_at: this.lastIngestIso,
       row_count: this.rowCount,
+      last_ingest_at: this.lastIngestIso,
+      last_error: this.lastError,
     };
   }
 }

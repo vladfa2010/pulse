@@ -98,7 +98,8 @@ export const apiLimiter = rateLimit({
  * req.path ('/timemachine/...'), поэтому проверяем originalUrl без query.
  */
 export function isTimeMachineAdminPath(originalUrl: string): boolean {
-  return originalUrl.split('?')[0].startsWith('/api/admin/timemachine');
+  const p = originalUrl.split('?')[0].toLowerCase();
+  return p === '/api/admin/timemachine' || p.startsWith('/api/admin/timemachine/');
 }
 
 // ─── Admin API — отдельный лимит (3× от apiLimiter) ────────────────────────

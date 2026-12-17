@@ -80,6 +80,11 @@ const liveChartCache = new Map<string, { at: number; payload: any }>();
 const aheadCache = new Map<string, { at: number; payload: any }>();
 const platformSummaryCache = new Map<string, { at: number; payload: any }>();
 
+/** Инвалидация кэша блока «Что впереди» при пересборке календаря (ТЗ-279). */
+export function invalidateAheadCache(): void {
+  aheadCache.clear();
+}
+
 /** Только для standalone-тестов: сброс in-memory кэшей роутера. */
 export function _resetReportsCachesForTests(): void {
   liveCache.clear();

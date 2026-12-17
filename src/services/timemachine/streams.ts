@@ -17,6 +17,7 @@
 
 export const MONSTERS_CAP = 1000;
 export const LEADERS_WARN_THRESHOLD = 500;
+export const LEADERS_CAP = 1000;
 
 export type AnomalyHandler = (kind: string, detail: string) => void;
 
@@ -154,7 +155,20 @@ export function applyMonsterSnapshot(state: MonsterState, rows: unknown, onAnoma
     return false;
   }
   state.rows.clear();
-  for (const row of rows) insertMonster(state, row, onAnomaly);
+  const valid: MonsterRow[] = [];
+  let invalid = 0;
+  for (const raw of rows) {
+    if (isValidMonster(raw)) valid.push(normalizeMonster(raw));
+    else invalid += 1;
+  }
+  if (invalid > 0) onAnomaly?.('bad_row', `${invalid} invalid monster row(s) in snapshot`);
+  if (valid.length > MONSTERS_CAP) {
+    valid.sort((a, b) => b.mult - a.mult);
+    state.evictions_total += valid.length - MONSTERS_CAP;
+    onAnomaly?.('cap_eviction', `snapshot monsters=${valid.length} capped to top ${MONSTERS_CAP} by mult`);
+    valid.length = MONSTERS_CAP;
+  }
+  for (const row of valid) state.rows.set(monsterKey(row), row);
   state.updated_at = new Date().toISOString();
   return true;
 }
@@ -210,7 +224,8 @@ export function applyLeadersRows(state: LeadersState, rows: unknown, onAnomaly?:
     onAnomaly?.('over_guard', `leaders rows=${rows.length} > ${LEADERS_WARN_THRESHOLD}`);
   }
   const valid: LeaderRow[] = [];
-  for (const r of rows) {
+  let invalid = 0;
+  for (const r of rows.slice(0, LEADERS_CAP * 2)) {
     if (isValidLeader(r)) {
       valid.push({
         symbol: r.symbol,
@@ -221,8 +236,13 @@ export function applyLeadersRows(state: LeadersState, rows: unknown, onAnomaly?:
         volume: Number(r.volume),
       });
     } else {
-      onAnomaly?.('bad_row', 'invalid leader row');
+      invalid += 1;
     }
+  }
+  if (invalid > 0) onAnomaly?.('bad_row', `${invalid} invalid leader row(s)`);
+  if (valid.length > LEADERS_CAP) {
+    onAnomaly?.('cap_eviction', `leaders valid=${valid.length} capped to ${LEADERS_CAP}`);
+    valid.length = LEADERS_CAP;
   }
   state.rows = valid;
   state.updated_at = new Date().toISOString();

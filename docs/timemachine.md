@@ -71,7 +71,11 @@ TimeMachine — подключение к внешней «фабрике дан
   - `update` несуществующей строки монстров трактуется как `add` (с тем же cap 1000).
   - Cap 1000 держит **топ-1000 по `mult`**: при переполнении вытесняется строка с min `mult`, а входящая заявка с `mult <= minMult` отклоняется (не вытесняет более крупную), `evictions_total++`.
   - `remove` несуществующей — no-op; если в `remove.row` нет `price` (или `price === ''`), удаляются все уровни с префиксом `symbol:side:`.
-  - `leaders` с `rows.length > 500` сохраняется как есть + warn в обработчике `replace` (не в HTTP GET).
+  - `leaders` с `rows.length > 500` логирует warn `over_guard`; жёсткий cap — **1000** валидных строк (`LEADERS_CAP`).
+  - Снапшот `monsters` > 1000 строк сортируется по `mult` desc и обрезается до топ-1000 за один проход O(N log N) (без O(N×1000) поиска min на каждой строке).
+  - **Watchdog `pong`:** если после `ws.ping()` нет `pong` в течение 10 с, сокет принудительно терминируется (`pong_timeout`) → штатный reconnect (защита от «зависшего» полуоткрытого TCP).
+  - **Только `wss://`:** `ws://` или невалидный `TIMEMACHINE_URL`/endpoint заменяется на дефолтный `wss://` с warn — Bearer-ключ не уйдёт открытым текстом.
+  - **Маска ключа:** ключи короче 24 символов отображаются как `***` (раньше порог был 12 — 10 символов 12-значного ключа утекали бы в API).
   - Все warn'ы аномалий троттлируются: не чаще 1 раза в 60 с на тип + точный счётчик подавленных повторов (сбрасывается в лог при reconnect).
   - `/status` читает лёгкие `getMeta()` без сортировки таблицы на каждый запрос.
 - **Остановка:** `stopTimeMachine()` вызывается в `SIGTERM` — снимает таймеры реконнекта/ping и закрывает сокет.
@@ -144,7 +148,7 @@ TimeMachine — подключение к внешней «фабрике дан
 
 ### Почему отдельный `timemachineLimiter` (200 запросов/мин на IP)
 
-Общий `adminLimiter` (`src/middleware/rateLimit.ts`) ограничивает **900 запросами / 15 мин по IP** (он висит до `adminMiddleware`, поэтому `req.user` недоступен). Polling вкладки TimeMachine (status 5 с + monsters 2 с / leaders 10 с ≈ 0,8 rps) съедал бы до 720 запросов за 15 мин одной вкладкой и вызывал 429 во всей админке. Выделенный `timemachineLimiter` (200/мин, read-only из памяти) решает это; в `adminLimiter.skip` путь `/api/admin/timemachine` исключён из двойного учёта.
+Общий `adminLimiter` (`src/middleware/rateLimit.ts`) ограничивает **900 запросами / 15 мин по IP** (он висит до `adminMiddleware`, поэтому `req.user` недоступен). Polling вкладки TimeMachine (status 5 с + monsters 2 с / leaders 10 с ≈ 0,8 rps) съедал бы до 720 запросов за 15 мин одной вкладкой и вызывал 429 во всей админке. Выделенный `timemachineLimiter` (200/мин, read-only из памяти) решает это; в `adminLimiter.skip` путь `/api/admin/timemachine` исключён из двойного учёта по строгой границе (`isTimeMachineAdminPath`: точное совпадение `/api/admin/timemachine` или префикс `/api/admin/timemachine/` — соседние пути вида `/api/admin/timemachineXYZ` под skip не попадают).
 
 ## 5. Фронтенд — вкладка TimeMachine
 

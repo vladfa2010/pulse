@@ -105,10 +105,54 @@ async function main() {
       ],
     }));
     const anomalies: string[] = [];
-    const mapped = mapCalendarRows(many, (k: string) => anomalies.push(k));
+    const mapped = mapCalendarRows(many, { onAnomaly: (k: string) => anomalies.push(k) });
     const t0 = mapped.events.filter((e: any) => e.companies[0].ticker === 'T0');
     check('guards: ≤2000 инструментов; past не едят лимит 20 будущих событий',
       mapped.instruments === CALENDAR_MAX_INSTRUMENTS && t0.length === CALENDAR_MAX_EVENTS_PER_INSTRUMENT && t0[0].title === 'Купон new 0₽' && anomalies.includes('over_guard'));
+  }
+
+  console.log('── 1b. Аудит: окно дат, лимиты длин, cap после фильтра, стабильный порядок ──');
+  {
+    const today = '2026-12-17';
+    const futureRows = [
+      {
+        symbol: '@MISX',
+        name: 'Без тикера',
+        events: [
+          { date: '2026-12-20', label: 'Дивиденд 5 RUB' },
+          { date: '2026-12-10', label: 'Прошедшее без флага past' },
+          { date: '2099-01-01', label: 'Далёкое будущее 2099' },
+          { date: '2026-12-21', label: `Длинный лейбл ${'x'.repeat(400)}` },
+        ],
+      },
+      ...Array.from({ length: CALENDAR_MAX_INSTRUMENTS }, (_, i) => ({
+        symbol: `F${i}@MISX`,
+        name: `n`.repeat(300),
+        events: [{ date: '2026-12-22', label: 'Купон 10₽' }],
+      })),
+    ];
+    const capped = mapCalendarRows(futureRows, { serverDate: today });
+    check('окно дат [−2…+400]: прошедшее без past и 2099 отсечены, label ≤ 300',
+      !capped.events.some((e: any) => e.title.includes('2099') || e.title.includes('Прошедшее')) &&
+      capped.events.find((e: any) => e.title.startsWith('Длинный лейбл'))?.title.length === 300 &&
+      capped.warnings.some((w: string) => w.includes('вне окна')));
+    check('cap 2000 применяется к инструментам С будущими событиями, name ≤ 200',
+      capped.instruments === CALENDAR_MAX_INSTRUMENTS &&
+      capped.events.find((e: any) => e.title.startsWith('Длинный лейбл'))?.companies[0].ticker === 'UNKNOWN' &&
+      capped.events.every((e: any) => e.companies[0].name.length <= 200));
+
+    const a = mapCalendarRows([
+      { symbol: 'B@MISX', name: 'B', events: [{ date: '2027-01-02', label: 'Купон 2₽' }, { date: '2027-01-01', label: 'Купон 1₽' }] },
+      { symbol: 'A@MISX', name: 'A', events: [{ date: '2027-01-01', label: 'Купон 1₽' }] },
+    ]);
+    const b = mapCalendarRows([
+      { symbol: 'A@MISX', name: 'A', events: [{ date: '2027-01-01', label: 'Купон 1₽' }] },
+      { symbol: 'B@MISX', name: 'B', events: [{ date: '2027-01-01', label: 'Купон 1₽' }, { date: '2027-01-02', label: 'Купон 2₽' }] },
+    ]);
+    const { createHash } = require('crypto');
+    const hashOf = (ev: unknown) => createHash('sha256').update(JSON.stringify(ev)).digest('hex');
+    check('SHA-256 не зависит от порядка инструментов и событий в снапшоте',
+      hashOf(a.events) === hashOf(b.events));
   }
 
   console.log('── 2. Валидация и штатный ingestProviderSlice → канон (SQLite) ───');
@@ -132,6 +176,7 @@ async function main() {
       name: 'ОФЗ 29010',
       events: [
         { date: dates[1], label: 'Купон 82,72₽' },
+        { date: dates[1], label: 'Амортизация 500₽' }, // тот же выпуск и день, что и купон
         { date: dates[2], label: 'Купон 80₽' },
         { date: dates[3], label: 'Амортизация 1 000₽' },
         { date: dates[4], label: 'Оферта 1000₽' },
@@ -155,12 +200,12 @@ async function main() {
   const rawCnt = await query(`SELECT COUNT(*) AS c FROM calendar_events_raw WHERE source = 'timemachine'`);
   const srcRow = await query(`SELECT source, uploaded_at FROM calendar_sources WHERE source = 'timemachine'`);
   check('после ingest в calendar_events_raw есть строки timemachine, calendar_sources обновлён',
-    Number(rawCnt.rows[0].c) === 6 && srcRow.rows[0]?.source === 'timemachine' && !!srcRow.rows[0]?.uploaded_at, srcRow.rows);
+    Number(rawCnt.rows[0].c) === 7 && srcRow.rows[0]?.source === 'timemachine' && !!srcRow.rows[0]?.uploaded_at, srcRow.rows);
 
   await ingestProviderSlice('timemachine', toRawRows(mapped.events, 'timemachine'), false, [...warnings]);
   await flushCanonicalRewrites();
   const rawCnt2 = await query(`SELECT COUNT(*) AS c FROM calendar_events_raw WHERE source = 'timemachine'`);
-  check('идемпотентность: повторный ingest того же среза не удвоил строки', Number(rawCnt2.rows[0].c) === 6);
+  check('идемпотентность: повторный ingest того же среза не удвоил строки', Number(rawCnt2.rows[0].c) === 7);
 
   check('приоритет: manual > timemachine > investmint',
     PROVIDER_PRIORITY.indexOf('manual') < PROVIDER_PRIORITY.indexOf('timemachine') &&
@@ -176,8 +221,31 @@ async function main() {
   check('в пользовательской выдаче купон имеет kind Облигации, past-дивиденд отсутствует',
     day1?.groups.some((g: any) => g.kind === 'Облигации' && g.title === 'Купон 82,72₽') &&
     !cal.days.some((d: any) => d.groups.some((g: any) => g.title === 'Дивиденд 10 RUB')));
+  check('P0: купон И амортизация одного выпуска в один день ОБА сохраняются в каноне',
+    day1?.groups.some((g: any) => g.title === 'Купон 82,72₽' && g.companies[0].ticker === 'SU29010RMFS4') &&
+    day1?.groups.some((g: any) => g.title === 'Амортизация 500₽' && g.companies[0].ticker === 'SU29010RMFS4'), day1?.groups);
 
-  console.log('── 3. CalendarFetcher: SHA-256 дедуп, 1013 → 60 с, reject < 5 дат ─');
+  console.log('── 2b. SmartTags: пустой кэш [] — валидный hit, LLM не дёргается ──');
+  {
+    const { createHash } = require('crypto');
+    const { smartMatchTagsBatch } = require('../services/smartTagMatcher');
+    const title = 'Неведомая компания ZZZ';
+    const summary = 'ZZZ@MISX';
+    const h = createHash('sha256').update(title + summary).digest('hex');
+    await query(`INSERT INTO smart_tag_cache (text_hash, tags) VALUES ($1, '[]')`, [h]);
+    const logs: string[] = [];
+    const origLog = console.log;
+    console.log = (m: string) => { logs.push(String(m)); };
+    try {
+      const res = await smartMatchTagsBatch([{ title, summary, keywordTags: [] }], { availableTags: ['SBER'] });
+      check('smartMatchTagsBatch: закэшированный [] возвращает [] без обращения к LLM',
+        Array.isArray(res[0]) && res[0].length === 0 && !logs.some((l) => l.includes('skipping LLM batch')), logs);
+    } finally {
+      console.log = origLog;
+    }
+  }
+
+  console.log('── 3. CalendarFetcher: SHA-256 дедуп, 1013 → 60 с, reject, defer 15 мин, ошибки ─');
   {
     const { EventEmitter } = require('events');
     const { pack } = require('msgpackr');
@@ -187,6 +255,9 @@ async function main() {
     const origLog = console.log;
     const origErr = console.error;
     const warns: string[] = [];
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
     console.warn = (m: string) => { warns.push(String(m)); };
     console.log = () => {};
     console.error = () => {};
@@ -200,21 +271,23 @@ async function main() {
 
     const sockets: FakeWs[] = [];
     const ingestCalls: Array<{ source: string; rows: number; dryRun: boolean }> = [];
+    const snap = (rows: any[], seq: number) => pack({ type: 'snapshot', product: 'calendar', seq, payload: { rows } });
+    const flush = () => new Promise((r) => setTimeout(r, 20));
     try {
       const fetcher = new CalendarFetcher({
         random: () => 0,
+        minIngestIntervalMs: 0,
         serverDate: async () => serverDate,
         wsFactory: () => { const s = new FakeWs(); sockets.push(s); return s as any; },
         ingest: async (source: string, rows: any[], dryRun: boolean) => { ingestCalls.push({ source, rows: rows.length, dryRun }); return {}; },
       });
-      const snap = (rows: any[], seq: number) => pack({ type: 'snapshot', product: 'calendar', seq, payload: { rows } });
 
       (fetcher as any).connect();
       sockets[0].emit('open');
       sockets[0].emit('message', snap(streamRows, 1), true);
-      await new Promise((r) => setTimeout(r, 20));
-      check('первый снапшот → ingestProviderSlice вызван 1 раз (source=timemachine, dryRun=false, 6 raw-строк)',
-        ingestCalls.length === 1 && ingestCalls[0].source === 'timemachine' && ingestCalls[0].dryRun === false && ingestCalls[0].rows === 6 && fetcher.getStatus().row_count === 2);
+      await flush();
+      check('первый снапшот → ingestProviderSlice вызван 1 раз (source=timemachine, dryRun=false, 7 raw-строк)',
+        ingestCalls.length === 1 && ingestCalls[0].source === 'timemachine' && ingestCalls[0].dryRun === false && ingestCalls[0].rows === 7 && fetcher.getStatus().row_count === 2);
 
       sockets[0].emit('close', 1013);
       check('close 1013 → reconnecting, retry через 60 с', (fetcher as any).status === 'reconnecting' && warns.some((w) => w.includes('code 1013') && w.includes('next sync in 60s')));
@@ -222,30 +295,123 @@ async function main() {
       (fetcher as any).connect();
       sockets[1].emit('open');
       sockets[1].emit('message', snap(streamRows, 2), true);
-      await new Promise((r) => setTimeout(r, 20));
+      await flush();
       check('повторный снапшот после 1013 с тем же SHA-256 → повторный ingest НЕ вызывается', ingestCalls.length === 1);
 
       (fetcher as any).connect();
       sockets[2].emit('open');
       sockets[2].emit('message', snap([{ symbol: 'A@MISX', name: 'A', events: [{ date: dates[0], label: 'Купон 1₽' }] }], 3), true);
-      await new Promise((r) => setTimeout(r, 20));
+      await flush();
       check('бедный срез (< 5 дат) → validateProviderSlice reject, ingest НЕ вызывается', ingestCalls.length === 1);
+      const rejectedKey = (fetcher as any).lastRejectedKey;
+      sockets[2].emit('message', snap([{ symbol: 'A@MISX', name: 'A', events: [{ date: dates[0], label: 'Купон 1₽' }] }], 4), true);
+      await flush();
+      check('после reject seq=3 кадр seq=4 обновляет lastSeq, повторный reject мемоизирован',
+        (fetcher as any).lastSeq === 4 && (fetcher as any).lastRejectedKey === rejectedKey);
 
       (fetcher as any).connect();
       sockets[3].emit('open');
       const changed = JSON.parse(JSON.stringify(streamRows));
       changed[0].events[0].label = 'Дивиденд 38 RUB';
-      sockets[3].emit('message', snap(changed, 4), true);
-      await new Promise((r) => setTimeout(r, 20));
+      sockets[3].emit('message', snap(changed, 5), true);
+      await flush();
       check('изменённый срез (новый SHA-256) → ingest вызван повторно', ingestCalls.length === 2);
       fetcher.stop();
+
+      // Отдельный fetcher: minIngestInterval = 15 мин (боевой дефолт)
+      const limitedSockets: FakeWs[] = [];
+      const limitedCalls: number[] = [];
+      let fakeNow = 1_700_000_000_000;
+      const limited = new CalendarFetcher({
+        random: () => 0,
+        now: () => fakeNow,
+        minIngestIntervalMs: 15 * 60 * 1000,
+        serverDate: async () => serverDate,
+        wsFactory: () => { const s = new FakeWs(); limitedSockets.push(s); return s as any; },
+        ingest: async () => { limitedCalls.push(1); return {}; },
+      });
+      (limited as any).connect();
+      limitedSockets[0].emit('open');
+      limitedSockets[0].emit('message', snap(streamRows, 1), true);
+      await flush();
+      limitedSockets[0].emit('close', 1013);
+      (limited as any).connect();
+      limitedSockets[1].emit('open');
+      const v2 = JSON.parse(JSON.stringify(streamRows));
+      v2[0].events[0].label = 'Дивиденд 39 RUB';
+      limitedSockets[1].emit('message', snap(v2, 2), true);
+      await flush();
+      check('P1: повторный изменённый срез внутри 15 мин откладывается (defer), ingest не дёргается',
+        limitedCalls.length === 1 && (limited as any).deferred !== null);
+      limited.stop();
+
+      // Ошибки serverDate / ingest не приводят к unhandledRejection
+      const errSockets: FakeWs[] = [];
+      const failing = new CalendarFetcher({
+        random: () => 0,
+        serverDate: async () => { throw new Error('db down\n\x1b[31mred\x1b[0m'); },
+        wsFactory: () => { const s = new FakeWs(); errSockets.push(s); return s as any; },
+        ingest: async () => { throw new Error('ingest boom'); },
+      });
+      (failing as any).connect();
+      errSockets[0].emit('open');
+      errSockets[0].emit('message', snap(streamRows, 1), true);
+      await flush();
+      errSockets[0].emit('message', Buffer.from('not-msgpack'), true);
+      await flush();
+      check('P0: reject промиса serverDate и битый кадр не роняют процесс (нет unhandledRejection)',
+        unhandled.length === 0 && (failing as any).lastError !== null && !(failing as any).lastError.includes('\n'),
+        { unhandled, lastError: (failing as any).lastError });
+      failing.stop();
     } finally {
+      process.off('unhandledRejection', onUnhandled);
       console.warn = origWarn;
       console.log = origLog;
       console.error = origErr;
       if (prevKey === undefined) delete process.env.TIMEMACHINE_KEY;
       else process.env.TIMEMACHINE_KEY = prevKey;
     }
+  }
+
+  console.log('── 4. Аудит P2: rateLimit skip, maskApiKey, wss-only, caps потоков ──');
+  {
+    const { isTimeMachineAdminPath } = require('../middleware/rateLimit');
+    check('isTimeMachineAdminPath: строгая граница пути (timemachineXYZ → false)',
+      isTimeMachineAdminPath('/api/admin/timemachine') === true &&
+      isTimeMachineAdminPath('/api/admin/TIMEMACHINE/status?x=1') === true &&
+      isTimeMachineAdminPath('/api/admin/timemachineXYZ') === false &&
+      isTimeMachineAdminPath('/api/admin/users') === false);
+
+    const { maskApiKey, TimeMachineClient } = require('../services/timemachine/client');
+    const { resolveWssEndpoint, DEFAULT_TIMEMACHINE_URL, sanitizeLog } = require('../services/timemachine/calendarFetcher');
+    const origWarn = console.warn;
+    console.warn = () => {};
+    try {
+      check('maskApiKey: 12-символьный ключ полностью скрыт, 48-символьный маскируется',
+        maskApiKey('123456789012') === '***' && maskApiKey('wp9xudTESTKEY00000000000000000000000026-g') === 'wp9xud…26-g');
+      check('wss-only: ws:// в client и calendarFetcher заменяется на дефолтный wss://',
+        new TimeMachineClient({ endpoint: 'ws://insecure.example/stream' }).getStatus().endpoint.startsWith('wss://') &&
+        resolveWssEndpoint('ws://insecure.example/stream') === DEFAULT_TIMEMACHINE_URL &&
+        resolveWssEndpoint('not a url') === DEFAULT_TIMEMACHINE_URL);
+    } finally {
+      console.warn = origWarn;
+    }
+    check('sanitizeLog убирает ANSI и заменяет переносы строк на пробел', sanitizeLog('a\nb\x1b[31mc\x1b[0m') === 'a bc');
+
+    const { leadersStream, monstersStream, LEADERS_CAP, MONSTERS_CAP } = require('../services/timemachine/streams');
+    const lState = leadersStream.createState();
+    leadersStream.onSnapshot({
+      rows: Array.from({ length: 1500 }, (_, i) => ({ symbol: `L${i}@MISX`, pct: i, last: 1, change: 0, turnover: 1, volume: 1 })),
+    }, lState);
+    check(`leaders жёсткий cap ${LEADERS_CAP}`, lState.rows.length === LEADERS_CAP);
+
+    const mState = monstersStream.createState();
+    monstersStream.onSnapshot({
+      rows: Array.from({ length: 1500 }, (_, i) => ({ symbol: `M${i}@MISX`, side: 'bid', price: '10', size: '1', mult: i })),
+    }, mState);
+    const mRows = monstersStream.getRows(mState).rows as Array<{ mult: number }>;
+    check(`monsters snapshot 1500 строк → топ-${MONSTERS_CAP} по mult за один проход`,
+      mRows.length === MONSTERS_CAP && mRows[0].mult === 1499 && mRows[MONSTERS_CAP - 1].mult === 500);
   }
 
   try { fs.unlinkSync(tmpDb); } catch { /* noop */ }

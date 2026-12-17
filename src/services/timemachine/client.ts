@@ -28,6 +28,7 @@ export const TIMEMACHINE_ENDPOINT = 'wss://159.194.201.43.sslip.io/stream';
 const MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT_MS = 10_000;
 const PING_INTERVAL_MS = 30_000;
+const PONG_TIMEOUT_MS = 10_000;
 const MAX_BACKOFF_MS = 30_000;
 const WARN_THROTTLE_MS = 60_000;
 
@@ -52,6 +53,8 @@ export interface TimeMachineStreamStatus {
   last_seq: number | null;
   updated_at: string | null;
   row_count: number;
+  last_ingest_at?: string | null;
+  last_error?: string | null;
 }
 
 export interface TimeMachineStatus {
@@ -74,12 +77,23 @@ export interface TimeMachineStatus {
   streams: TimeMachineStreamStatus[];
 }
 
-/** Маска ключа: первые 6 + … + последние 4. Полный ключ наружу не отдаём. */
+/** Маска ключа: первые 6 + … + последние 4 (для ключей ≥ 24 символов). Короткие не раскрываем. */
 export function maskApiKey(key: string | undefined | null): string | null {
   const trimmed = (key || '').trim();
   if (!trimmed) return null;
-  if (trimmed.length < 12) return '***';
+  if (trimmed.length < 24) return '***';
   return `${trimmed.slice(0, 6)}…${trimmed.slice(-4)}`;
+}
+
+function resolveWssUrl(raw?: string): string {
+  const candidate = (raw || '').trim() || TIMEMACHINE_ENDPOINT;
+  try {
+    if (new URL(candidate).protocol === 'wss:') return candidate;
+  } catch {
+    /* fallthrough */
+  }
+  console.warn('[TimeMachine] endpoint должен использовать wss://, используется дефолтный endpoint');
+  return TIMEMACHINE_ENDPOINT;
 }
 
 type WsLike = Pick<WebSocket, 'send' | 'close' | 'terminate' | 'ping' | 'on'>;
@@ -104,6 +118,7 @@ export class TimeMachineClient {
   private stopped = false;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private pingTimer: NodeJS.Timeout | null = null;
+  private pongTimer: NodeJS.Timeout | null = null;
   private reconnectAttempts = 0;
   private reconnectCount = 0;
   private currentBackoffMs = 0;
@@ -121,7 +136,7 @@ export class TimeMachineClient {
   private warnState = new Map<string, { suppressed: number; lastWarnAt: number }>();
 
   constructor(options: TimeMachineClientOptions = {}) {
-    this.endpoint = options.endpoint || TIMEMACHINE_ENDPOINT;
+    this.endpoint = resolveWssUrl(options.endpoint || process.env.TIMEMACHINE_URL);
     this.wsFactory = options.wsFactory || ((url, opts) => new WebSocket(url, opts) as unknown as WsLike);
     this.random = options.random || Math.random;
     this.now = options.now || Date.now;
@@ -228,6 +243,10 @@ export class TimeMachineClient {
     });
 
     socket.on('pong', () => {
+      if (this.pongTimer) {
+        clearTimeout(this.pongTimer);
+        this.pongTimer = null;
+      }
       if (!this.stopped && this.status === 'online' && this.pingSentAt > 0) {
         this.latencyMs = Math.max(0, this.now() - this.pingSentAt);
       }
@@ -289,7 +308,18 @@ export class TimeMachineClient {
       if (this.stopped || this.status !== 'online' || !this.ws) return;
       try {
         this.pingSentAt = this.now();
-        this.ws.ping();
+        const pingSocket = this.ws;
+        pingSocket.ping();
+        if (this.pongTimer) clearTimeout(this.pongTimer);
+        this.pongTimer = setTimeout(() => {
+          this.pongTimer = null;
+          this.warnThrottled('pong_timeout', `no pong within ${PONG_TIMEOUT_MS}ms — terminating stale socket`);
+          try {
+            pingSocket.terminate();
+          } catch {
+            /* noop */
+          }
+        }, PONG_TIMEOUT_MS);
       } catch {
         /* noop */
       }
@@ -300,6 +330,10 @@ export class TimeMachineClient {
     if (this.pingTimer) {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
+    }
+    if (this.pongTimer) {
+      clearTimeout(this.pongTimer);
+      this.pongTimer = null;
     }
   }
 

@@ -4409,8 +4409,6 @@ async function start() {
     // ТЗ-278: WSS-клиент фабрики TimeMachine — fire-and-forget после открытия порта,
     // чтобы недоступная фабрика не задерживала /health и старт приложения.
     startTimeMachine();
-    // ТЗ-279: calendar → corp_events в изолированном загрузчике (фабрика шлёт 1013 после снапшота calendar)
-    startCalendarSync();
   });
 
   // Graceful shutdown: stop accepting new connections, close SSE streams, drain in-flight requests
@@ -5700,6 +5698,10 @@ END $$`,
         nsm.run().catch((e: any) => console.error('[NSM] catch-up error:', e.message));
       }
     });
+
+  // ТЗ-279 v2: загрузчик calendar запускается ПОСЛЕ всех миграций и runCalendarV2Migrations,
+  // чтобы первый ingest не гонялся с DDL и миграционной пересборкой канона.
+  startCalendarSync();
 }
 
 start();

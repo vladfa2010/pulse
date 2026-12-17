@@ -81,6 +81,7 @@ const VALID_STATUSES: EventStatus[] = ['confirmed', 'expected'];
 const MSK_OFFSET_MS = 3 * 60 * 60 * 1000;
 const ARCHIVE_GRACE_DAYS = 14;
 const STALE_ALERT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const TIMEMACHINE_STALE_MS = 48 * 60 * 60 * 1000;
 const CALENDAR_CACHE_TTL_MS = 60 * 1000;
 
 const USE_SQLITE = process.env.USE_SQLITE === 'true';
@@ -1020,7 +1021,7 @@ export async function maybeSendProviderStaleAlerts(): Promise<void> {
 
   const placeholders = FEED_PROVIDERS.map((_, i) => `$${i + 1}`).join(',');
   const sourcesResult = await query(
-    `SELECT source, last_stale_alert_at FROM calendar_sources WHERE source IN (${placeholders})`,
+    `SELECT source, uploaded_at, last_stale_alert_at FROM calendar_sources WHERE source IN (${placeholders})`,
     FEED_PROVIDERS
   );
   if (sourcesResult.rows.length === 0) return;
@@ -1045,12 +1046,21 @@ export async function maybeSendProviderStaleAlerts(): Promise<void> {
   for (const sourceRow of sourcesResult.rows) {
     const source = sourceRow.source;
     const coverage = coverageBySource.get(source);
-    if (!coverage || coverage >= windowStart) continue;
+    let message: string | null = null;
+
+    if (source === 'timemachine') {
+      // Аудит ТЗ-279: у TimeMachine горизонт купонов — месяцы/год вперёд, поэтому
+      // MAX(date) не покажет смерть стрима. Следим за свежестью последнего ingest (> 48 ч).
+      const uploadedAt = sourceRow.uploaded_at ? new Date(sourceRow.uploaded_at).getTime() : 0;
+      if (uploadedAt > 0 && Date.now() - uploadedAt < TIMEMACHINE_STALE_MS) continue;
+      message = `Провайдер ${source} протух: стрим не обновлялся более 48 ч (серверная дата ${serverDate})`;
+    } else {
+      if (!coverage || coverage >= windowStart) continue;
+      message = `Провайдер ${source} протух: покрытие до ${coverage} (серверная дата ${serverDate})`;
+    }
 
     const lastAlert = sourceRow.last_stale_alert_at ? new Date(sourceRow.last_stale_alert_at).getTime() : 0;
     if (Date.now() - lastAlert < STALE_ALERT_COOLDOWN_MS) continue;
-
-    const message = `Провайдер ${source} протух: покрытие до ${coverage} (серверная дата ${serverDate})`;
 
     let sent = 0;
     for (const admin of adminsResult.rows) {
@@ -1102,6 +1112,15 @@ function makeCanonicalKey(date: string, ticker: string, company: string): string
 
 function mergeKey(date: string, ticker: string, company: string): string {
   return makeCanonicalKey(date, ticker, company);
+}
+
+/** Подтип события облигации для канона: купон / амортизация / оферта — разные платежи. */
+function bondSubtype(title: string): string {
+  const t = (title || '').toLowerCase();
+  if (t.includes('амортизац')) return 'amort';
+  if (t.includes('оферта')) return 'offer';
+  if (t.includes('купон')) return 'coupon';
+  return t;
 }
 
 function pickRepresentative(rows: CalendarRawRow[]): CalendarRawRow {
@@ -1670,10 +1689,27 @@ function buildCanonicalRowsWithStats(rawRows: CalendarRawRow[]): { canonical: Ca
     const outputKinds: EventKind[] = concreteKinds.length > 0 ? concreteKinds : ['Другое'];
     const fallbackConfirmed = kindMap.get('Другое')?.some((r) => r.status === 'confirmed') ?? false;
 
+    const buckets: Array<{ kind: EventKind; rows: CalendarRawRow[] }> = [];
     for (const kind of outputKinds) {
       const kindRows = kindMap.get(kind) || [];
-      const representative = pickRepresentative(kindRows.length > 0 ? kindRows : groupRows);
-      const status = kindRows.some((r) => r.status === 'confirmed') || (fallbackConfirmed && kind !== 'Другое')
+      if (kind === 'Облигации' && kindRows.length > 1) {
+        // Аудит ТЗ-279: купон + амортизация/оферта одного выпуска в один день — разные
+        // платежи, а не дубли. Разводим по подтипам, чтобы канон их не терял.
+        const bySubtype = new Map<string, CalendarRawRow[]>();
+        for (const r of kindRows) {
+          const st = bondSubtype(r.title);
+          if (!bySubtype.has(st)) bySubtype.set(st, []);
+          bySubtype.get(st)!.push(r);
+        }
+        for (const subRows of bySubtype.values()) buckets.push({ kind, rows: subRows });
+      } else {
+        buckets.push({ kind, rows: kindRows.length > 0 ? kindRows : groupRows });
+      }
+    }
+
+    for (const { kind, rows: bucketRows } of buckets) {
+      const representative = pickRepresentative(bucketRows);
+      const status = bucketRows.some((r) => r.status === 'confirmed') || (fallbackConfirmed && kind !== 'Другое')
         ? 'confirmed'
         : 'expected';
 
@@ -1708,6 +1744,9 @@ export interface RebuildCanonicalResult {
   canonical: MatchedCanonicalRow[];
 }
 
+/** Аудит ТЗ-279: потолок платных LLM-вызовов за одну пересборку канона. */
+const CALENDAR_MAX_LLM_CALLS_PER_REBUILD = 200;
+
 export async function matchCalendarTags(canonical: CanonicalRow[]): Promise<MatchedCanonicalRow[]> {
   const availableTags = await getAllTagNames();
   const llmEnabled = await getCalendarLlmEnabled();
@@ -1716,16 +1755,23 @@ export async function matchCalendarTags(canonical: CanonicalRow[]): Promise<Matc
   let keywordCount = 0;
   let llmCount = 0;
   let unmatchedCount = 0;
+  let llmCalls = 0;
+  let processed = 0;
 
   const result: MatchedCanonicalRow[] = [];
 
   for (const row of canonical) {
+    // Уступаем event loop каждые 100 строк — синхронный keyword-цикл не вешает /health и SSE
+    if (++processed % 100 === 0) await new Promise((r) => setImmediate(r));
+
     const textKey = `${row.title}|${row.company}|${row.ticker}`;
     let resolved = cache.get(textKey);
 
     if (!resolved) {
       const summary = `${row.company} ${row.ticker}`;
-      const match = await smartMatchTagsWithVia(row.title, summary, { availableTags, useLLM: llmEnabled });
+      const allowLlm = llmEnabled && llmCalls < CALENDAR_MAX_LLM_CALLS_PER_REBUILD;
+      const match = await smartMatchTagsWithVia(row.title, summary, { availableTags, useLLM: allowLlm });
+      if (allowLlm && match.matched_via !== 'keyword') llmCalls++;
       resolved = {
         tag_ids: JSON.stringify(match.tag_ids),
         matched_via: match.matched_via,
@@ -1745,8 +1791,9 @@ export async function matchCalendarTags(canonical: CanonicalRow[]): Promise<Matc
   }
 
   if (canonical.length > 0) {
+    const capped = llmEnabled && llmCalls >= CALENDAR_MAX_LLM_CALLS_PER_REBUILD ? `, llm_capped=${CALENDAR_MAX_LLM_CALLS_PER_REBUILD}` : '';
     console.log(
-      `[CalendarTags] matched ${canonical.length} rows: keyword=${keywordCount}, llm=${llmCount}, unmatched=${unmatchedCount} (llmEnabled=${llmEnabled})`
+      `[CalendarTags] matched ${canonical.length} rows: keyword=${keywordCount}, llm=${llmCount}, unmatched=${unmatchedCount} (llmEnabled=${llmEnabled}${capped})`
     );
   }
 
@@ -1779,9 +1826,18 @@ export async function writeCanonicalRows(
   }
 }
 
-/** Пересборка канона из raw вне транзакции: чтение → построение → LLM-матчинг → короткая write-tx.
- *  Используется CRUD, legacy-очисткой и бут-миграцией, чтобы LLM не держал открытую транзакцию. */
-export async function rewriteCanonicalFromRaw(): Promise<RebuildCanonicalResult> {
+let canonicalRebuildChain: Promise<unknown> = Promise.resolve();
+
+/** Пересборка канона из raw: чтение → построение → LLM-матчинг → короткая write-tx.
+ *  Сериализована через canonicalRebuildChain — ни один вызов (миграции, CRUD,
+ *  scheduleCanonicalRewrite) не может вклиниться между чтением raw и записью канона. */
+export function rewriteCanonicalFromRaw(): Promise<RebuildCanonicalResult> {
+  const run = canonicalRebuildChain.then(rewriteCanonicalFromRawInner, rewriteCanonicalFromRawInner);
+  canonicalRebuildChain = run.catch(() => {});
+  return run;
+}
+
+async function rewriteCanonicalFromRawInner(): Promise<RebuildCanonicalResult> {
   const rawResult = await query(
     `SELECT source, date, weekday, title, kind, status, company, ticker, tombstone_key, original_title
      FROM calendar_events_raw
@@ -1807,6 +1863,16 @@ export async function rewriteCanonicalFromRaw(): Promise<RebuildCanonicalResult>
   await withCalendarTransaction(async (q) => {
     await writeCanonicalRows(q, matched);
   });
+
+  // Производные кэши, зависящие от канона календаря (weekly ahead, LMS calendarMatch)
+  try {
+    const { invalidateAheadCache } = await import('../routes/reports');
+    invalidateAheadCache();
+  } catch { /* noop */ }
+  try {
+    const { invalidateCalMatchCache } = await import('./education/calendarMatch');
+    invalidateCalMatchCache();
+  } catch { /* noop */ }
 
   return {
     rawCount: rawRows.length,

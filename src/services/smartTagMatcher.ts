@@ -139,8 +139,9 @@ async function getLLMCache(textHash: string): Promise<string[] | null> {
       [textHash]
     );
     if (result.rows.length > 0) {
-      const tags = normalizeCachedTags(result.rows[0].tags);
-      return tags.length > 0 ? tags : null;
+      // Аудит ТЗ-279: пустой массив [] («тегов нет») — валидный кэш, иначе каждая
+      // пересборка календаря заново дёргала бы платный LLM для всех несматчившихся строк.
+      return normalizeCachedTags(result.rows[0].tags);
     }
   } catch { /* ignore */ }
   return null;
@@ -178,15 +179,16 @@ async function getLLMCacheBatch(textHashes: string[]): Promise<Map<string, strin
   const result = new Map<string, string[]>();
   if (textHashes.length === 0) return result;
   try {
+    const cacheCond = USE_SQLITE
+      ? `text_hash IN (${textHashes.map((_, i) => `$${i + 1}`).join(', ')})`
+      : `text_hash = ANY($1::text[])`;
     const res = await query(
-      `SELECT text_hash, tags FROM smart_tag_cache WHERE text_hash = ANY($1::text[]) AND ${CACHE_WINDOW_SQL}`,
-      [textHashes]
+      `SELECT text_hash, tags FROM smart_tag_cache WHERE ${cacheCond} AND ${CACHE_WINDOW_SQL}`,
+      USE_SQLITE ? textHashes : [textHashes]
     );
     for (const row of res.rows) {
-      const tags = normalizeCachedTags(row.tags);
-      if (tags.length > 0) {
-        result.set(row.text_hash, tags);
-      }
+      // Пустой [] тоже валидный кэш-hit (см. getLLMCache)
+      result.set(row.text_hash, normalizeCachedTags(row.tags));
     }
   } catch { /* ignore */ }
   return result;
