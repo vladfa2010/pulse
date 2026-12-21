@@ -38,3 +38,7 @@ CREATE TABLE IF NOT EXISTS fact_check_budget_alerts (
 CREATE INDEX IF NOT EXISTS idx_fc_sessions_news ON fact_check_sessions(news_id);
 CREATE INDEX IF NOT EXISTS idx_fc_sessions_user ON fact_check_sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_fc_sessions_status ON fact_check_sessions(status);
+
+-- ТЗ-272: структурированная диагностика ошибок (админ-контур)
+ALTER TABLE fact_check_sessions ADD COLUMN IF NOT EXISTS error_json JSONB NULL;
+CREATE INDEX IF NOT EXISTS idx_fc_sessions_started_at ON fact_check_sessions(started_at);

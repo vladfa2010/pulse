@@ -35,6 +35,54 @@ function toNum(v: any): number {
   return Number.isFinite(n) ? n : 0;
 }
 
+// ТЗ-272: локальный парсер error_json — без диалектной JSON-экстракции в SQL и без runtime-импорта factCheck.ts.
+interface ErrorInfoView {
+  stage: string;
+  engine: string | null;
+  http_code: number | null;
+  retryable: boolean;
+  category: string;
+  message: string;
+  engines: Array<{ engine: string; status: string; sources: number; error?: string }>;
+}
+
+const ERROR_CATEGORIES = new Set(['provider_down', 'rate_limited', 'timeout', 'parse', 'config', 'content', 'unknown']);
+
+function parseErrorInfo(raw: unknown): ErrorInfoView | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  let parsed: any = raw;
+  if (typeof raw === 'string') {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const httpCode = parsed.http_code !== null && parsed.http_code !== undefined && parsed.http_code !== '' && Number.isFinite(Number(parsed.http_code))
+    ? Number(parsed.http_code)
+    : null;
+  const engines: ErrorInfoView['engines'] = Array.isArray(parsed.engines)
+    ? parsed.engines
+        .filter((e: any) => e && typeof e === 'object' && typeof e.engine === 'string')
+        .map((e: any) => ({
+          engine: String(e.engine),
+          status: e.status === 'error' ? 'error' : 'ok',
+          sources: toNum(e.sources),
+          ...(e.error ? { error: String(e.error) } : {}),
+        }))
+    : [];
+  return {
+    stage: typeof parsed.stage === 'string' && parsed.stage ? parsed.stage : 'unknown',
+    engine: typeof parsed.engine === 'string' && parsed.engine ? parsed.engine : null,
+    http_code: httpCode,
+    retryable: Boolean(parsed.retryable),
+    category: ERROR_CATEGORIES.has(parsed.category) ? parsed.category : 'unknown',
+    message: typeof parsed.message === 'string' ? parsed.message : '',
+    engines,
+  };
+}
+
 // GET /api/admin/fact-checking/stats?days=30
 router.get('/fact-checking/stats', adminMiddleware, async (req, res) => {
   try {
@@ -93,15 +141,36 @@ router.get('/fact-checking/stats', adminMiddleware, async (req, res) => {
       []
     );
 
-    const errors = await query(
-      `SELECT s.error_message, COUNT(*) AS count
+    const failedRows = await query(
+      `SELECT s.error_message, s.error_json, s.completed_at, s.started_at
        FROM fact_check_sessions s
-       WHERE s.started_at >= ${since} AND s.status = 'failed' AND s.error_message IS NOT NULL
-       GROUP BY s.error_message
-       ORDER BY count DESC
-       LIMIT 10`,
+       WHERE s.started_at >= ${since} AND s.status = 'failed'
+       ORDER BY s.started_at ASC`,
       []
     );
+
+    // Агрегация в JS по category|engine|http_code — единый код-путь для PG (jsonb) и SQLite (text).
+    const groups = new Map<string, { category: string; engine: string | null; http_code: number | null; count: number; sample_message: string; last_at: string | null }>();
+    for (const r of failedRows.rows) {
+      const info = parseErrorInfo(r.error_json);
+      const category = info ? info.category : 'unknown';
+      const engine = info ? info.engine : null;
+      const httpCode = info ? info.http_code : null;
+      const key = `${category}|${engine ?? ''}|${httpCode ?? ''}`;
+      const sample = String(info?.message || r.error_message || '').slice(0, 500);
+      const lastAt = r.completed_at || r.started_at || null;
+      const prev = groups.get(key);
+      if (prev) {
+        prev.count += 1;
+        if (sample) prev.sample_message = sample;
+        if (lastAt) prev.last_at = lastAt;
+      } else {
+        groups.set(key, { category, engine, http_code: httpCode, count: 1, sample_message: sample, last_at: lastAt });
+      }
+    }
+    const errorSummary = Array.from(groups.values())
+      .sort((a, b) => b.count - a.count || a.category.localeCompare(b.category))
+      .slice(0, 20);
 
     const retries = await query(
       `SELECT COUNT(*) AS total_with_job,
@@ -148,7 +217,7 @@ router.get('/fact-checking/stats', adminMiddleware, async (req, res) => {
         ...r,
         cost_usd: computeCostUsd(toNum(r.tokens_in), toNum(r.tokens_out), 0),
       })),
-      errors: errors.rows,
+      errors: errorSummary,
       pricing: { input_usd_per_m: INPUT_USD_PER_M, output_usd_per_m: OUTPUT_USD_PER_M, web_search_usd_per_call: WEB_SEARCH_USD_PER_CALL },
     });
   } catch (err: any) {
@@ -196,6 +265,7 @@ router.get('/fact-checking/list', adminMiddleware, async (req, res) => {
               (s.tokens_input = 0 AND s.status = 'completed') AS cached,
               s.tokens_input, s.tokens_output,
               ${shortError} AS error_message,
+              s.error_json,
               j.attempts AS attempts,
               ${durationSec} AS duration_sec
        ${baseSql}
@@ -208,11 +278,19 @@ router.get('/fact-checking/list', adminMiddleware, async (req, res) => {
       total: parseInt(totalRes.rows[0]?.count || '0', 10),
       page,
       page_size: pageSize,
-      rows: rowsRes.rows.map((r: any) => ({
-        ...r,
-        duration_sec: r.duration_sec != null ? Math.round(toNum(r.duration_sec)) : null,
-        cost_usd: computeCostUsd(toNum(r.tokens_input), toNum(r.tokens_output), r.cached ? 0 : 1),
-      })),
+      rows: rowsRes.rows.map((r: any) => {
+        const { error_json, ...rest } = r;
+        const info = parseErrorInfo(error_json);
+        return {
+          ...rest,
+          error_category: info ? info.category : (r.status === 'failed' ? 'unknown' : null),
+          error_engine: info ? info.engine : null,
+          error_http_code: info ? info.http_code : null,
+          error_retryable: info ? info.retryable : null,
+          duration_sec: r.duration_sec != null ? Math.round(toNum(r.duration_sec)) : null,
+          cost_usd: computeCostUsd(toNum(r.tokens_input), toNum(r.tokens_output), r.cached ? 0 : 1),
+        };
+      }),
     });
   } catch (err: any) {
     console.error('[AdminFactChecking] list error:', err.message);
@@ -253,6 +331,7 @@ router.get('/fact-checking/:sessionId', adminMiddleware, async (req, res) => {
         sources = Array.isArray(parsed) ? parsed.slice(0, 20) : [];
       } catch { /* оставляем пустым */ }
     }
+    const errorInfo = parseErrorInfo(row.error_json);
     const cached = row.tokens_input === 0 && row.status === 'completed';
     res.json({
       ...row,
@@ -260,6 +339,8 @@ router.get('/fact-checking/:sessionId', adminMiddleware, async (req, res) => {
       tokens_breakdown: breakdown,
       sources_json: undefined,
       sources,
+      error_json: undefined,
+      error_info: errorInfo,
       cached,
       cost_usd: computeCostUsd(toNum(row.tokens_input), toNum(row.tokens_output), cached ? 0 : 1),
       duration_sec: row.completed_at

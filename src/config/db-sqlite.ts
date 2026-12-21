@@ -485,6 +485,7 @@ export async function initSQLiteSchema(): Promise<void> {
       final_confidence INTEGER CHECK(final_confidence BETWEEN 0 AND 100),
       final_reasoning TEXT,
       error_message TEXT,
+      error_json TEXT,
       tokens_input INTEGER DEFAULT 0,
       tokens_output INTEGER DEFAULT 0,
       tokens_breakdown_json TEXT,
@@ -504,6 +505,7 @@ export async function initSQLiteSchema(): Promise<void> {
     CREATE INDEX IF NOT EXISTS idx_fc_sessions_news ON fact_check_sessions(news_id);
     CREATE INDEX IF NOT EXISTS idx_fc_sessions_user ON fact_check_sessions(user_id);
     CREATE INDEX IF NOT EXISTS idx_fc_sessions_status ON fact_check_sessions(status);
+    CREATE INDEX IF NOT EXISTS idx_fc_sessions_started_at ON fact_check_sessions(started_at);
 
     -- ТЗ-209: многоразовые шеринговые ссылки на результат фактчека (TTL 7 дней,
     -- без сгорания — в отличие от одноразовых lesson_shares)
@@ -1234,6 +1236,17 @@ export async function initSQLiteSchema(): Promise<void> {
     console.log('[SQLite] Migration: added fact_check_sessions.llm_provider column');
   } catch {
     // Column already exists — ignore
+  }
+  try {
+    db.run("ALTER TABLE fact_check_sessions ADD COLUMN error_json TEXT");
+    console.log('[SQLite] Migration: added fact_check_sessions.error_json column');
+  } catch {
+    // Column already exists — ignore
+  }
+  try {
+    db.run("CREATE INDEX IF NOT EXISTS idx_fc_sessions_started_at ON fact_check_sessions(started_at)");
+  } catch {
+    // Table may not exist yet in partial setups — ignore
   }
 
   // Migration: ТЗ-253 — llm_usage для учёта токенов и стоимости

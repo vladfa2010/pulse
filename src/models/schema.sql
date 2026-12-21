@@ -750,6 +750,7 @@ CREATE TABLE IF NOT EXISTS fact_check_sessions (
   final_confidence  INTEGER CHECK(final_confidence BETWEEN 0 AND 100),
   final_reasoning   TEXT,
   error_message     TEXT,
+  error_json        JSONB NULL,
   tokens_input      INTEGER DEFAULT 0,
   tokens_output     INTEGER DEFAULT 0,
   tokens_breakdown_json JSONB,
@@ -770,6 +771,7 @@ CREATE TABLE IF NOT EXISTS fact_check_budget_alerts (
 CREATE INDEX IF NOT EXISTS idx_fc_sessions_news ON fact_check_sessions(news_id);
 CREATE INDEX IF NOT EXISTS idx_fc_sessions_user ON fact_check_sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_fc_sessions_status ON fact_check_sessions(status);
+CREATE INDEX IF NOT EXISTS idx_fc_sessions_started_at ON fact_check_sessions(started_at);
 
 -- Migration: обновить CHECK-ограничения для v4 pipeline
 ALTER TABLE fact_check_sessions DROP CONSTRAINT IF EXISTS fact_check_sessions_status_check;

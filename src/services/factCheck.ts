@@ -64,11 +64,42 @@ interface SearchSource {
   engine: 'kimi' | 'yandex_ru' | 'yandex_com' | 'serper_ru' | 'serper_en' | 'deepseek';
 }
 
-interface EngineStatus {
-  engine: 'kimi' | 'yandex_ru' | 'yandex_com' | 'serper_ru' | 'serper_en' | 'deepseek';
+export type FactCheckEngine = 'kimi' | 'yandex_ru' | 'yandex_com' | 'serper_ru' | 'serper_en' | 'deepseek';
+
+export interface EngineStatus {
+  engine: FactCheckEngine;
   status: 'ok' | 'error';
   sources: number;
   error?: string;
+}
+
+export type FactCheckErrorStage = 'preflight' | PipelineStageName | 'unknown';
+export type FactCheckErrorCategory =
+  | 'provider_down' | 'rate_limited' | 'timeout' | 'parse'
+  | 'config' | 'content' | 'unknown';
+
+export interface FactCheckErrorInfo {
+  stage: FactCheckErrorStage;
+  engine: FactCheckEngine | null;
+  http_code: number | null;
+  retryable: boolean;
+  category: FactCheckErrorCategory;
+  message: string;
+  engines: EngineStatus[];
+}
+
+export interface FactCheckPipelineContext {
+  stage: FactCheckErrorStage;
+  engineStatuses: EngineStatus[];
+}
+
+export class FactCheckParseError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'FactCheckParseError';
+    (this as any).fcCategory = 'parse';
+    (this as any).fcEngine = 'kimi';
+  }
 }
 
 export interface AssessmentV4 {
@@ -315,6 +346,7 @@ type SessionPatch = Partial<{
   final_confidence: number;
   final_reasoning: string;
   error_message: string;
+  error_json: string | null;
   tokens_input: number;
   tokens_output: number;
   tokens_breakdown_json: string | null;
@@ -327,7 +359,7 @@ export async function updateFactCheckSession(sessionId: string, patch: SessionPa
     'status', 'queries_json', 'sources_json', 'sources_count',
     'fetched_json', 'fetched_count', 'claims_json', 'claims_count',
     'final_verdict', 'final_confidence', 'final_reasoning',
-    'error_message', 'tokens_input', 'tokens_output', 'tokens_breakdown_json',
+    'error_message', 'error_json', 'tokens_input', 'tokens_output', 'tokens_breakdown_json',
     'model', 'completed_at',
   ];
 
@@ -393,6 +425,86 @@ export function meterTotals(meter: FactCheckTokenMeter): { tokensIn: number; tok
   return { tokensIn, tokensOut };
 }
 
+const FACT_CHECK_ENGINES: readonly FactCheckEngine[] = ['kimi', 'deepseek', 'yandex_ru', 'yandex_com', 'serper_ru', 'serper_en'];
+const FACT_CHECK_ERROR_STAGES: readonly FactCheckErrorStage[] = ['preflight', 'search', 'analysis', 'sources', 'assessment', 'unknown'];
+const FACT_CHECK_ERROR_CATEGORIES: readonly FactCheckErrorCategory[] = ['provider_down', 'rate_limited', 'timeout', 'parse', 'config', 'content', 'unknown'];
+
+function factCheckHttpStatus(err: any): number | null {
+  const raw = err?.status || err?.response?.status;
+  if (raw === undefined || raw === null || raw === '') return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+function factCheckErrCode(err: any): string | null {
+  const code = err?.code || err?.cause?.code;
+  return code ? String(code) : null;
+}
+
+export function isRetryableFactCheckError(err: any): boolean {
+  const status = factCheckHttpStatus(err);
+  const code = factCheckErrCode(err);
+  return (
+    status === 429 || status === 502 || status === 503 ||
+    code === 'ECONNRESET' || code === 'ETIMEDOUT' ||
+    err?.name === 'APIConnectionTimeoutError'
+  );
+}
+
+export function buildFactCheckErrorInfo(
+  err: unknown,
+  stage: FactCheckErrorStage = 'unknown',
+  engineStatuses: EngineStatus[] = []
+): FactCheckErrorInfo {
+  const rawMessage = (err && typeof (err as any).message === 'string'
+    ? String((err as any).message)
+    : String(err ?? '')) || 'Unknown error';
+  const e = (err && typeof err === 'object' ? err : {}) as any;
+  const httpCode = factCheckHttpStatus(e);
+  const code = factCheckErrCode(e);
+
+  let category: FactCheckErrorCategory;
+  if (e.fcCategory === 'parse') {
+    category = 'parse';
+  } else if (stage === 'preflight' || /недостаточно текста|нет контента|пустой текст/i.test(rawMessage)) {
+    category = 'content';
+  } else if (httpCode !== 429 && /not configured|api[_ ]?key.*(missing|required|not)|ключ.*(не задан|не настроен)/i.test(rawMessage)) {
+    category = 'config';
+  } else if (httpCode === 429) {
+    category = 'rate_limited';
+  } else if (e.name === 'APIConnectionTimeoutError' || code === 'ETIMEDOUT' || /timed out|timeout/i.test(rawMessage)) {
+    category = 'timeout';
+  } else if (httpCode === 500 || httpCode === 502 || httpCode === 503 || code === 'ECONNRESET' || /connection error|service unavailable|bad gateway/i.test(rawMessage)) {
+    category = 'provider_down';
+  } else if (e.name === 'SyntaxError' || /json\.parse|unexpected token|invalid json|structured output/i.test(rawMessage)) {
+    category = 'parse';
+  } else {
+    category = 'unknown';
+  }
+
+  const engine = FACT_CHECK_ENGINES.includes(e.fcEngine) ? (e.fcEngine as FactCheckEngine) : null;
+  const normalizedStage = FACT_CHECK_ERROR_STAGES.includes(stage) ? stage : 'unknown';
+  const engines: EngineStatus[] = (Array.isArray(engineStatuses) ? engineStatuses : [])
+    .slice(0, 6)
+    .filter((es) => es && FACT_CHECK_ENGINES.includes(es.engine))
+    .map((es) => ({
+      engine: es.engine,
+      status: es.status === 'error' ? 'error' : 'ok',
+      sources: Number(es.sources) || 0,
+      ...(es.error ? { error: String(es.error).slice(0, 500) } : {}),
+    }));
+
+  return {
+    stage: normalizedStage,
+    engine,
+    http_code: httpCode,
+    retryable: isRetryableFactCheckError(e),
+    category: FACT_CHECK_ERROR_CATEGORIES.includes(category) ? category : 'unknown',
+    message: rawMessage.slice(0, 2000),
+    engines,
+  };
+}
+
 async function kimiChat(
   messages: any[],
   tools?: any[],
@@ -400,7 +512,11 @@ async function kimiChat(
   meter?: FactCheckTokenMeter,
   meterStage?: PipelineStageName
 ): Promise<any> {
-  if (!KIMI_API_KEY) throw new Error('KIMI_API_KEY not configured');
+  if (!KIMI_API_KEY) {
+    const noKeyErr: any = new Error('KIMI_API_KEY not configured');
+    noKeyErr.fcEngine = 'kimi';
+    throw noKeyErr;
+  }
 
   let lastError: any;
   for (let attempt = 1; attempt <= KIMI_MAX_RETRIES; attempt++) {
@@ -428,8 +544,9 @@ async function kimiChat(
       return completion.choices[0].message as any;
     } catch (err: any) {
       lastError = err;
-      const status = err.status || err.response?.status;
-      const isRetryable = status === 429 || status === 502 || status === 503 || err.code === 'ECONNRESET' || err.code === 'ETIMEDOUT';
+      if (err && typeof err === 'object') err.fcEngine = 'kimi';
+      const status = err?.status || err?.response?.status;
+      const isRetryable = isRetryableFactCheckError(err);
       if (!isRetryable || attempt === KIMI_MAX_RETRIES) throw err;
       const wait = Math.min(1000 * Math.pow(2, attempt - 1), 16000);
       console.log(`[FactCheckLLM] Attempt ${attempt}/${KIMI_MAX_RETRIES} failed (status=${status}), retrying in ${wait}ms...`);
@@ -515,11 +632,12 @@ async function step1MultiSearch(
   userId: string,
   sessionId: string | null,
   jobId: string | null,
-  meter: FactCheckTokenMeter | null
+  meter: FactCheckTokenMeter | null,
+  engineStatusesOut?: EngineStatus[]
 ): Promise<{ sources: SearchSource[]; engineStatuses: EngineStatus[] }> {
   emitStage(newsId, userId, 'search', { status: 'searching' });
 
-  const engineStatuses: EngineStatus[] = [];
+  const engineStatuses: EngineStatus[] = engineStatusesOut || [];
   let allSources: SearchSource[] = [];
 
   // ─── Kimi $web_search ───
@@ -776,9 +894,10 @@ async function step3Sources(
 
   const msg = await kimiChat(sourcesMessages, undefined, jobId, meter || undefined, 'sources');
   const parsed = parseLlmJson(msg.content || '{}');
-  const sources: SourceV4[] = Array.isArray(parsed?.sources)
-    ? parsed.sources.map(normalizeSource)
-    : [];
+  if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.sources)) {
+    throw new FactCheckParseError('Некорректный ответ модели: невалидный JSON источников (этап sources)');
+  }
+  const sources: SourceV4[] = parsed.sources.map(normalizeSource);
 
   // Восстанавливаем engine по достоверным данным из Step 1 (rawSources)
   // Приоритет: точный URL → домен → оставляем как есть
@@ -855,6 +974,9 @@ async function step4Assessment(
 
   const msg = await kimiChat(assessmentMessages, undefined, jobId, meter || undefined, 'assessment');
   const parsed = parseLlmJson(msg.content || '{}');
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new FactCheckParseError('Некорректный ответ модели: невалидный JSON оценки (этап assessment)');
+  }
   const assessment = normalizeAssessment(parsed);
 
   emitStage(newsId, userId, 'assessment', {
@@ -880,7 +1002,8 @@ export async function runFactCheckPipelineV4(
   titleOriginal: string | null | undefined,
   sessionId: string | null,
   jobId: string | null = null,
-  meter: FactCheckTokenMeter | null = null
+  meter: FactCheckTokenMeter | null = null,
+  ctx?: FactCheckPipelineContext
 ): Promise<PipelineV4Result> {
   // ТЗ-206: heartbeat на каждом переходе между этапами — порог
   // recoverStuckJobs измеряет «нет прогресса 20 минут», а не длительность.
@@ -888,13 +1011,19 @@ export async function runFactCheckPipelineV4(
     if (jobId) touchJob(jobId).catch(() => {});
   };
 
+  const engineStatuses: EngineStatus[] = ctx ? ctx.engineStatuses : [];
+  const setStage = (stage: FactCheckErrorStage) => {
+    if (ctx) ctx.stage = stage;
+  };
+
   const messages: any[] = [
     { role: 'system', content: 'Ты помощник, который ищет информацию в интернете и анализирует новости.' },
     { role: 'user', content: `Проанализируй эту тему:\n\n${articleText.slice(0, 8000)}` },
   ];
 
+  setStage('search');
   let stageStart = Date.now();
-  const { sources: rawSources, engineStatuses } = await step1MultiSearch(
+  const { sources: rawSources } = await step1MultiSearch(
     messages,
     articleText,
     titleRu,
@@ -903,20 +1032,24 @@ export async function runFactCheckPipelineV4(
     userId,
     sessionId,
     jobId,
-    meter
+    meter,
+    engineStatuses
   );
   console.log(`[FactCheckPerf] job=${jobId || '-'} stage=search durationMs=${Date.now() - stageStart}`);
 
+  setStage('analysis');
   beat();
   stageStart = Date.now();
   const analysis = await step2Analysis(messages, newsId, userId, sessionId, jobId, meter);
   console.log(`[FactCheckPerf] job=${jobId || '-'} stage=analysis durationMs=${Date.now() - stageStart}`);
 
+  setStage('sources');
   beat();
   stageStart = Date.now();
   const sources = await step3Sources(messages, rawSources, newsId, userId, sessionId, jobId, meter);
   console.log(`[FactCheckPerf] job=${jobId || '-'} stage=sources durationMs=${Date.now() - stageStart}`);
 
+  setStage('assessment');
   beat();
   stageStart = Date.now();
   const assessment = await step4Assessment(messages, articleText, analysis, sources, newsId, userId, sessionId, jobId, meter);
@@ -988,9 +1121,19 @@ export async function processFactCheckJob(jobId: string): Promise<void> {
   if (text.replace(/\s+/g, ' ').trim().length < 10) {
     await updateJobFailed(jobId, 'Недостаточно текста новости для проверки (перевод ещё не выполнен)', job.attempts + 1);
     await updateNewsFactCheck(job.news_id, 'not_checked', null);
+    const preflightInfo: FactCheckErrorInfo = {
+      stage: 'preflight',
+      engine: null,
+      http_code: null,
+      retryable: false,
+      category: 'content',
+      message: 'Недостаточно текста новости для проверки (перевод ещё не выполнен)',
+      engines: [],
+    };
     await updateFactCheckSession(session.id, {
       status: 'failed',
       error_message: 'Недостаточно текста новости для проверки (перевод ещё не выполнен)',
+      error_json: JSON.stringify(preflightInfo),
       tokens_input: 0,
       tokens_output: 0,
       tokens_breakdown_json: null,
@@ -1003,6 +1146,7 @@ export async function processFactCheckJob(jobId: string): Promise<void> {
 
   // ТЗ-207: метер токенов с разбивкой по этапам (ретраи суммируются в kimiChat)
   const meter = createTokenMeter();
+  const ctx: FactCheckPipelineContext = { stage: 'unknown', engineStatuses: [] };
 
   try {
     const result = await runFactCheckPipelineV4(
@@ -1013,8 +1157,10 @@ export async function processFactCheckJob(jobId: string): Promise<void> {
       news.title_original,
       session.id,
       jobId,
-      meter
+      meter,
+      ctx
     );
+    ctx.stage = 'unknown';
 
     const factCheckResult: FactCheckResultV4 = {
       version: 4,
@@ -1061,9 +1207,12 @@ export async function processFactCheckJob(jobId: string): Promise<void> {
     // ТЗ-207: пишем потреблённые токены и при ошибке (ретраи внутри kimiChat
     // уже просуммированы метером) + тот же бюджет-алерт
     const totals = meterTotals(meter);
+    // ТЗ-272: сессия получает структурированный error_json и error_message ≤ 500;
+    // jobs.error_message и SSE ниже получают исходный message (ТЗ-269 не меняется).
     await updateFactCheckSession(session.id, {
       status: 'failed',
-      error_message: message,
+      error_message: message.slice(0, 500),
+      error_json: JSON.stringify(buildFactCheckErrorInfo(error, ctx.stage, ctx.engineStatuses)),
       tokens_input: totals.tokensIn,
       tokens_output: totals.tokensOut,
       tokens_breakdown_json: JSON.stringify(meter.stages),

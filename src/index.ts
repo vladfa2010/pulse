@@ -4765,6 +4765,9 @@ async function start() {
     { sql: `CREATE INDEX IF NOT EXISTS idx_fc_jobs_user_unseen ON fact_check_jobs (user_id, created_at DESC) WHERE result_seen_at IS NULL`, name: 'idx_fc_jobs_user_unseen' },
     // ТЗ-207: разбивка токенов по этапам pipeline (учёт стоимости фактчека)
     { sql: `ALTER TABLE fact_check_sessions ADD COLUMN IF NOT EXISTS tokens_breakdown_json ${USE_SQLITE ? 'TEXT' : 'JSONB'}`, name: 'fc_sessions_tokens_breakdown_json' },
+    // ТЗ-272: структурированная диагностика ошибок фактчека (админ-контур)
+    { sql: `ALTER TABLE fact_check_sessions ADD COLUMN IF NOT EXISTS error_json ${USE_SQLITE ? 'TEXT' : 'JSONB'} NULL`, name: 'fc_sessions_error_json' },
+    { sql: `CREATE INDEX IF NOT EXISTS idx_fc_sessions_started_at ON fact_check_sessions(started_at)`, name: 'idx_fc_sessions_started_at' },
     // ТЗ-207: дедупликация дневного алерта бюджета — максимум 1 алерт/UTC-сутки
     { sql: `CREATE TABLE IF NOT EXISTS fact_check_budget_alerts (alert_date TEXT PRIMARY KEY, cost_usd REAL, checks_count INTEGER, sent_at ${USE_SQLITE ? 'TEXT' : 'TIMESTAMPTZ'})`, name: 'fact_check_budget_alerts' },
     // ТЗ-269: заливка провалившихся первых проверок — 'checked' без результата → 'not_checked'

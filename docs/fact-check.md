@@ -350,6 +350,7 @@ final_verdict TEXT
 final_confidence INTEGER CHECK(final_confidence BETWEEN 0 AND 100)
 final_reasoning TEXT
 error_message TEXT
+error_json JSONB NULL              -- ТЗ-272: структурированная диагностика ошибки (SQLite — TEXT JSON)
 -- ТЗ-207: учёт токенов
 tokens_input INTEGER          -- сумма prompt_tokens всех LLM-вызовов (ретраи суммируются)
 tokens_output INTEGER         -- сумма completion_tokens
@@ -419,6 +420,50 @@ $4/M, web-search $0.005/вызов) и `computeCostUsd()`. Метер
 Фронт: таб «Фактчекинг» в админке после «МСП»
 (`src/pages/admin/FactCheckingTab.tsx`) — KPI, графики токенов/стоимости,
 фильтры, пагинация, CSV-экспорт, детальный просмотр.
+
+### Структурная диагностика ошибок в админке (ТЗ-272)
+
+Колонка `fact_check_sessions.error_json` (`JSONB` в PG, `TEXT` в SQLite, `NULL` по умолчанию) + индекс `idx_fc_sessions_started_at`. Миграции: boot-список `src/index.ts` (`fc_sessions_error_json`, `idx_fc_sessions_started_at`), `src/models/schema.sql`, `src/config/db-sqlite.ts` (`CREATE` + `ALTER` в `initSQLiteSchema`).
+
+**Контракт `error_json` (`FactCheckErrorInfo`):**
+
+```ts
+{
+  stage: 'preflight' | 'search' | 'analysis' | 'sources' | 'assessment' | 'unknown',
+  engine: 'kimi' | 'deepseek' | 'yandex_ru' | 'yandex_com' | 'serper_ru' | 'serper_en' | null,
+  http_code: number | null,
+  retryable: boolean,
+  category: 'provider_down' | 'rate_limited' | 'timeout' | 'parse' | 'config' | 'content' | 'unknown',
+  message: string,          // исходный текст ошибки, до 2000 символов
+  engines: EngineStatus[]   // накопленные к моменту throw статусы поисковых движков (до 6)
+}
+```
+
+Особенности, важные при эксплуатации и тестах:
+
+- **Реальный этап падения при недоступном Kimi:** ошибка Kimi на поиске (`$web_search`) гасится внутри `step1MultiSearch` и пишется в `engineStatuses` как `{ engine: 'kimi', status: 'error' }` (фолбэк на Yandex/Serper/DeepSeek). Пайплайн падает позже, на `analysis`/`sources`/`assessment` (`kimiChat` без инструментов), поэтому при смерти Kimi `stage` обычно `analysis`, а `engines` содержит `kimi: error` из поиска и статусы остальных поисковиков.
+- **`engine` верхнего уровня** ставится явной пометкой `fcEngine` (проставляется в `kimiChat`), а не поиском подстроки в тексте ошибки (HTTP 503 OpenAI SDK не содержит слова `kimi`).
+- **Структура ошибки не оборачивается в новый `Error`:** `runFactCheckPipelineV4` принимает необязательный 10-й параметр `ctx?: FactCheckPipelineContext` (`{ stage, engineStatuses }`). Воркер передаёт `ctx`, ad-hoc фактчек (`factCheckRequests.ts`, `sessionId = null`) вызывает без него и его `error.message` не меняется. Сразу после успешного возврата пайплайна воркер сбрасывает `ctx.stage = 'unknown'`.
+- **`category: 'parse'` — изменение поведения (утверждено в ТЗ-272):** раньше `parseLlmJson` при невалидном JSON возвращал `null`, и `step3Sources` давал `[]`, а `step4Assessment` — дефолт «Средняя / 50» (сессия ошибочно становилась `completed`). Теперь `step3Sources` бросает `FactCheckParseError`, если ответ не объект или `parsed.sources` не массив (`{"sources": []}` — валидно), а `step4Assessment` — если ответ не plain object. Ошибка идёт через штатный catch воркера → `session failed` (`category: 'parse'`, `retryable: false`, `http_code: null`), а джоба — на стандартный ретрай ТЗ-206 (`updateJobRetry`, до 3 попыток). Это касается и ad-hoc `fact_check_requests` (чистый русский текст ошибки, без технической обёртки).
+- **`retryable` — флаг внутренних ретраев `kimiChat`** (`isRetryableFactCheckError`: HTTP `429/502/503`, коды `ECONNRESET`/`ETIMEDOUT` в `err.code`/`err.cause?.code`, `APIConnectionTimeoutError`). Ретраи джобы ТЗ-206 выполняются независимо от этого флага при любых ошибках пайплайна до `JOB_MAX_ATTEMPTS`.
+- **`error_message` сессии vs джобы:** в `fact_check_sessions.error_message` пишется `message.slice(0, 500)`. В `fact_check_jobs.error_message` (`updateJobRetry`/`updateJobFailed`) и SSE `retry`/`error` передаётся исходный `message` **без обрезки** — пользовательский диагноз ТЗ-269 не меняется. Preflight «мало текста» пишет `error_json` с `stage: 'preflight'`, `category: 'content'`, `retryable: false`, остальные поля `null`/`[]`.
+
+**Admin API (`src/routes/adminFactChecking.ts`):**
+
+- `GET .../stats?days=N` → `errors: [{ category, engine, http_code, count, sample_message, last_at }]` (ранее `{ error_message, count }` с LIMIT 10 — breaking для `stats.errors`, потребитель только `FactCheckingTab`). SELECT failed-строк за период с `ORDER BY s.started_at ASC` и агрегация в JS по ключу `category|engine|http_code` (без диалектного JSON-SQL): `sample_message` — от последней строки (до 500 симв.), `last_at` — `completed_at || started_at` последней; сортировка `count` DESC, лимит 20. Legacy с `error_json = NULL` сводятся в `{ category: 'unknown', engine: null, http_code: null }`.
+- `GET .../list` → рядом с `error_message` (200 симв.) отдаются `error_category`, `error_engine`, `error_http_code`, `error_retryable` (для failed без `error_json` — `error_category = 'unknown'`); сырой `error_json` не отдаётся.
+- `GET .../:sessionId` → распарсенный `error_info` (или `null`) вместо сырого `error_json`; `error_message` полный.
+
+**Фронт (`FactCheckingTab.tsx` + `src/lib/admin/factCheckErrorFormat.ts`):**
+
+- Сводка «Ошибки по типам» — `{label} · {engine}, HTTP {code}` (при пустых engine/code без хвостов; `unknown|null|null` → «Прочее»), цвет по категории, полный `sample_message` в `title` при наведении.
+- В таблице «История» новых колонок нет — компактный бейдж (`provider_down · kimi · 503`) рендерится в ячейке «Статус» под бейджем `failed`.
+- Детальная модалка — строка бейджей (категория, Этап, Движок, HTTP, `Retry LLM` с tooltip про ретраи ТЗ-206), ниже красный блок с полным `error_message` и блок «Движки до падения» (`engine`, статус, число источников, текст ошибки движка).
+- CSV — к прежним 11 колонкам добавлены `error_category`, `error_engine`, `error_http_code`.
+
+**Тесты:**
+- Backend: `npm run build && npx ts-node --transpile-only src/tests/factCheckErrors.tz272.test.ts` (28 проверок: миграции, маппинг категорий, живой worker с реальным OpenAI SDK против локального HTTP-сервера 503/битый JSON/200, preflight, нетронутый `jobs.error_message`, admin API с JWT).
+- Frontend: `npx vitest run src/pages/admin/__tests__/factCheckingTab.tz272.test.tsx` (6 кейсов: форматтеры, сводка, бейдж без 10-й колонки, модалка + engines, legacy null, CSV).
 
 ## Переменные окружения
 
