@@ -93,10 +93,14 @@ router.post('/reports', authMiddleware, requireServiceToken, async (req: AuthReq
        VALUES ($1, $2, $3, $4, $5)
        ON CONFLICT (session_id) DO UPDATE SET
          user_id = COALESCE(EXCLUDED.user_id, hedge_fund_reports.user_id),
-         status = EXCLUDED.status,
-         summary = EXCLUDED.summary,
-         payload = EXCLUDED.payload,
-         updated_at = NOW()`,
+         status = CASE WHEN hedge_fund_reports.status IN ('completed','failed')
+                       THEN hedge_fund_reports.status ELSE EXCLUDED.status END,
+         summary = CASE WHEN hedge_fund_reports.status IN ('completed','failed')
+                        THEN hedge_fund_reports.summary ELSE EXCLUDED.summary END,
+         payload = CASE WHEN hedge_fund_reports.status IN ('completed','failed')
+                        THEN hedge_fund_reports.payload ELSE EXCLUDED.payload END,
+         updated_at = CASE WHEN hedge_fund_reports.status IN ('completed','failed')
+                           THEN hedge_fund_reports.updated_at ELSE NOW() END`,
       [effectiveUserId, sessionId, status, summary, JSON.stringify(payload)]
     );
 
