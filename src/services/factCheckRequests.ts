@@ -114,6 +114,10 @@ function stripTags(html: string): string {
  * перехватывается, чтобы каждое новое соединение (включая редиректы)
  * перепроверяло адрес (защита от DNS-rebind).
  */
+/** Гвард-ошибка: безопасное сообщение для пользователя (НЕ содержит адрес/порт —
+ * иначе SSRF-зонд получит обратную связь о внутренней инфраструктуре). */
+class SsrfGuardError extends Error {}
+
 const PRIVATE_IPV4 = [/^(0|127|10)\./, /^192\.168\./, /^169\.254\./, /^172\.(1[6-9]|2\d|3[01])\./, /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./, /^198\.(1[89])\./, /^224\./, /^240\./]
 const PRIVATE_IPV6 = [/^::$/, /^::1$/, /^fe80/i, /^fe[cd]/i, /^fc/i, /^fd/i, /^ff/i]
 
@@ -132,22 +136,22 @@ async function assertPublicUrl(raw: string): Promise<void> {
   try {
     parsed = new URL(raw)
   } catch {
-    throw new Error('Некорректный URL')
+    throw new SsrfGuardError('Некорректный URL')
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error('Поддерживаются только http:// и https:// ссылки')
+    throw new SsrfGuardError('Поддерживаются только http:// и https:// ссылки')
   }
   const host = parsed.hostname.replace(/^\[|\]$/g, '')
   if (isIP(host)) {
-    if (isPrivateAddress(host)) throw new Error('Ссылка на приватный адрес недопустима')
+    if (isPrivateAddress(host)) throw new SsrfGuardError('Ссылка на приватный адрес недопустима')
     return
   }
   const { promisify } = await import('node:util')
   const lookupAsync = promisify(dnsLookup)
   const results = await lookupAsync(host, { all: true } as any)
-  if (results.length === 0) throw new Error('Домен не резолвится')
+  if (results.length === 0) throw new SsrfGuardError('Домен не резолвится')
   for (const r of results as unknown as Array<{ address: string }>) {
-    if (isPrivateAddress(r.address)) throw new Error('Домен указывает на приватный адрес')
+    if (isPrivateAddress(r.address)) throw new SsrfGuardError('Домен указывает на приватный адрес')
   }
 }
 
@@ -158,7 +162,7 @@ function guardedLookup(hostname: string, options: any, callback: any) {
     const list = Array.isArray(address) ? address : [{ address, family }]
     for (const entry of list) {
       if (entry && isPrivateAddress(entry.address)) {
-        return callback(new Error('Private address blocked'))
+        return callback(new SsrfGuardError('Приватный адрес недопустим'))
       }
     }
     callback(null, address, family)
@@ -167,31 +171,15 @@ function guardedLookup(hostname: string, options: any, callback: any) {
 
 export async function extractFromUrl(url: string): Promise<ExtractedContent> {
   await assertPublicUrl(url);
-  const response = await axios.get(url, {
-    timeout: 20000,
-    maxContentLength: 3 * 1024 * 1024,
-    maxRedirects: 3,
-    lookup: guardedLookup as any,
-    beforeRedirect: (options: any) => {
-      // axios передаёт уже собранный options следующего хопа — перепроверяем схему/хост
-      try {
-        const next = new URL(options.href || options.path || '')
-        if (next.protocol !== 'http:' && next.protocol !== 'https:') {
-          throw new Error('Некорректный редирект')
-        }
-      } catch (err: any) {
-        if (err?.message === 'Некорректный редирект') throw err
-        // относительные Location — axios разрешает сам, guardedLookup закроет приватные
-      }
-    },
-    responseType: 'text',
-    transformResponse: [(data) => data], // не даём axios парсить JSON
-    headers: {
-      'User-Agent': BROWSER_UA,
-      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-      'Accept-Language': 'ru-RU,ru;q=0.9,en;q=0.8',
-    },
-  });
+  let response;
+  try {
+    response = await axiosGetGuarded(url);
+  } catch (err) {
+    // Гвард-ошибки — с безопасным текстом; сетевые/прочие — обобщаем: НИКАКИХ
+    // адресов/портов/имён хостов в ответе (защита от SSRF-зондирования).
+    if (err instanceof SsrfGuardError) throw err;
+    throw new Error('Не удалось загрузить страницу по ссылке');
+  }
 
   // ТЗ-120: принимаем только HTML-страницы (иначе CSS/JSON разбирались как текст)
   const contentType = String(response.headers['content-type'] || '').toLowerCase();
@@ -248,6 +236,36 @@ export async function extractFromUrl(url: string): Promise<ExtractedContent> {
     title: title || text.slice(0, 120),
     text: text.slice(0, EXTRACTED_TEXT_MAX),
   };
+}
+
+/** axios-обёртка с SSRF-гвардами (lookup/redirects) — выделена, чтобы extractFromUrl
+ * мог отличить гвард-ошибки (безопасный текст) от сетевых (обобщаются). */
+function axiosGetGuarded(url: string) {
+  return axios.get(url, {
+    timeout: 20000,
+    maxContentLength: 3 * 1024 * 1024,
+    maxRedirects: 3,
+    lookup: guardedLookup as any,
+    beforeRedirect: (options: any) => {
+      // axios передаёт уже собранный options следующего хопа — перепроверяем схему/хост
+      try {
+        const next = new URL(options.href || options.path || '')
+        if (next.protocol !== 'http:' && next.protocol !== 'https:') {
+          throw new SsrfGuardError('Некорректный редирект')
+        }
+      } catch (err: any) {
+        if (err instanceof SsrfGuardError) throw err
+        // относительные Location — axios разрешает сам, guardedLookup закроет приватные
+      }
+    },
+    responseType: 'text',
+    transformResponse: [(data) => data], // не даём axios парсить JSON
+    headers: {
+      'User-Agent': BROWSER_UA,
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'ru-RU,ru;q=0.9,en;q=0.8',
+    },
+  });
 }
 
 /**

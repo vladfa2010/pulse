@@ -179,23 +179,6 @@ pulse.inside-trade.ru {
 }
 
 # ТЗ-281: терминал «ИИ хедж-фонд» (контейнер pulse-terminal, 127.0.0.1:8888).
-# ТЗ-284: изоляция per-user + SSO-вход у диспетчера (/?launch=<jwt> с одноразовым
-# jti, TTL 5 мин, или кука pt_user; без них — 401). basic-auth внутреннего контура
-# снят — иначе браузер пользователя спрашивал бы отдельный пароль перед SSO.
-# Диспетчер — в compose-сети (pulse_default): хост-файрол (UFW, INPUT DROP) не
-# пускает с bridge на host:8888. Публичный HTTP-мост bot-api закрыт (403).
-# Security-заголовки (аудит ИБ H-2): фрейминг запрещён (clickjacking), Referer
-# не уходит (защита ?token= в URL), nosniff + permissions + HSTS.
-terminal.pulse.inside-trade.ru {
-	header {
-		X-Content-Type-Options nosniff
-		X-Frame-Options DENY
-		Referrer-Policy no-referrer
-		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
-		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
-	}
-	handle /dshtrading/api* {
-		respond 403
-	}
-	reverse_proxy pulse-terminal:8888
-}
+# Терминал «ИИ хедж-фонд» (dsh-trading) СВЁРНУТ решением владельца 2026-12-25 —
+# продукт не подошёл. Публичный блок удалён; контур остановлен на VPS.
+
