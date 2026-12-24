@@ -105,6 +105,22 @@ export async function getCurrentPrice(
   }
 }
 
+/**
+ * ТЗ-280: strict-вариант для публичной ручки /quote — НЕ глотает ошибки
+ * провайдера (getCurrentPrice возвращает quote:null при любой деградации,
+ * маскируя finam_rate_limited/finam_auth_failed под «не найдено»). Здесь
+ * ошибка всплывает с кодом → sendMarketError честно отдаёт 503, а null
+ * трактуется ручкой как настоящий 404 finam_not_found.
+ */
+export async function getCurrentPriceStrict(
+  exchange: string,
+  ticker: string
+): Promise<{ quote: QuoteWithChange | null; provider: ServedBy }> {
+  const provider = await resolveProvider(exchange);
+  const quote = await provider.getCurrentPrice(ticker.toUpperCase(), exchange.toUpperCase());
+  return { quote, provider: 'finam' };
+}
+
 export async function getCurrentPricesBatch(
   items: { ticker: string; exchange: string }[]
 ): Promise<Map<string, QuoteWithChange | null>> {

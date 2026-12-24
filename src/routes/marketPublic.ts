@@ -1589,12 +1589,12 @@ router.get('/candles', authMiddleware, requireFeatureGate('ai_fund', 'ИИ хе�
     const limit = Math.min(Math.max(parseInt(String(req.query.limit || '300'), 10) || 300, 1), 300);
     const { ticker, mic } = parsed;
 
-    let dateParam = String(req.query.date || '').slice(0, 10);
-    if (dateParam && !/^\d{4}-\d{2}-\d{2}$/.test(dateParam)) {
+    const dateRaw = String(req.query.date || '').trim();
+    if (dateRaw && !/^\d{4}-\d{2}-\d{2}$/.test(dateRaw)) {
       return res.status(400).json({ error: 'bad date, expected YYYY-MM-DD' });
     }
 
-    const cacheKey = `${ticker.toUpperCase()}@${mic.toUpperCase()}|${tf}|${limit}|${dateParam}`;
+    const cacheKey = `${ticker.toUpperCase()}@${mic.toUpperCase()}|${tf}|${limit}|${tf === 'm5' ? dateRaw : ''}`;
     const cached = cacheGet(terminalCandlesCache, cacheKey, TERMINAL_CANDLES_CACHE_TTL_MS);
     if (cached) {
       res.setHeader('X-Cache', 'hit');
@@ -1611,7 +1611,7 @@ router.get('/candles', authMiddleware, requireFeatureGate('ai_fund', 'ИИ хе�
       // Интрадей привязан к сессии: date опционален, дефолт — dateInTz(now, tz)
       // с откатом сб/вс на пятницу (эвристики праздников РФ нет; терминал может
       // передать date явно — решение по верификации тимлида 2026-12-24).
-      let date = dateParam;
+      let date = dateRaw;
       if (!date) {
         const tz = micTimezone(mic);
         const today = dateInTz(new Date().toISOString(), tz);
@@ -1650,7 +1650,7 @@ router.get('/quote', authMiddleware, requireFeatureGate('ai_fund', 'ИИ хед�
       return sendMarketError(res, Object.assign(new Error('Finam maintenance window'), { code: 'finam_maintenance' }));
     }
 
-    const { quote, provider } = await marketRouter.getCurrentPrice(mic, ticker);
+    const { quote, provider } = await marketRouter.getCurrentPriceStrict(mic, ticker);
     if (!quote) {
       return sendMarketError(
         res,

@@ -117,7 +117,9 @@ async function main() {
   check('tf=m1 → 400 unsupported_tf', m1.status === 400 && String(m1.body?.error || '').includes('unsupported_tf'), m1.body);
 
   const badDate = await getJson(`${base}/candles?symbol=SBER@MISX&tf=m5&date=24-12-2026`, token('u-premium'));
-  check('m5 с кривой датой → 400', badDate.status === 400, badDate.body);
+  const isoDate = await getJson(`${base}/candles?symbol=SBER@MISX&tf=m5&date=2026-12-24T10:00:00`, token('u-premium'));
+  check('m5 с кривой датой и ISO-датetime → 400 (строгий формат YYYY-MM-DD)',
+    badDate.status === 400 && isoDate.status === 400, { badDate: badDate.status, isoDate: isoDate.status });
 
   const m5NoKey = await getJson(`${base}/candles?symbol=SBER@MISX&tf=m5`, token('u-premium'));
   check('m5 без ключа Finam → 503 finam_no_key (дефолт даты отработал до провайдера)',
@@ -143,10 +145,14 @@ async function main() {
   check('возврат is_active=1 → снова 503 finam_no_key (гейт пройден)',
     restored.status === 503 && restored.body?.code === 'finam_no_key', restored.body);
 
-  console.log('── 4. requireFeatureGate: коллизия имён с subscription.requireFeature ──');
+  console.log('── 4. requireFeatureGate + strict quote (коллизия имён / маскировка ошибок) ──');
   {
     const mw = require('../middleware/requireFeatureGate');
     const sub = require('../services/subscription');
+    const mrouter = require('../services/market/marketRouter');
+    check('marketRouter.getCurrentPriceStrict пробрасывает finam_no_key (не маскирует под 404)',
+      typeof mrouter.getCurrentPriceStrict === 'function' &&
+      await mrouter.getCurrentPriceStrict('MISX', 'SBER').then(() => false).catch((e: any) => e?.code === 'finam_no_key'));
     check('middleware/requireFeatureGate экспортирует requireFeatureGate; subscription.requireFeature — другой контракт',
       typeof mw.requireFeatureGate === 'function' && typeof sub.requireFeature === 'function' &&
       mw.requireFeatureGate !== sub.requireFeature);
