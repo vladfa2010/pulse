@@ -53,53 +53,69 @@ const UI_READY_TIMEOUT_MS = Number(process.env.DISPATCHER_UI_READY_TIMEOUT_MS ||
 const PULSE_API = (process.env.PULSE_API_URL || 'https://pulse.inside-trade.ru').replace(/\/$/, '')
 const PULSE_TOKEN_PATH = process.env.PULSE_TOKEN_PATH || '/opt/dsh-trading/.credentials.yaml'
 const PULSE_SESSIONS_URL = process.env.PULSE_SESSIONS_URL || `${PULSE_API}/api/hedge-fund/sessions`
-const EGRESS_PORT = Number(process.env.DISPATCHER_EGRESS_PORT || 8799)
 const COOKIE_NAME = 'pt_user'
-const COOKIE_TTL_MS = 12 * 60 * 60 * 1000
+// M-1 (аудит ИБ): кука 60 мин — окно доступа после отзыва подписки сжато с 12 ч
+const COOKIE_TTL_MS = 60 * 60 * 1000
 
 const log = (...args) => console.log('[dispatcher]', new Date().toISOString(), ...args)
 const warn = (...args) => console.warn('[dispatcher]', new Date().toISOString(), 'WARN', ...args)
 
-// ── Egress-прокси (аудит ИБ C-1) ────────────────────────────────────────────
-// Слушает ТОЛЬКО 127.0.0.1 внутри контейнера. Per-user инстансы ходят в PULSE
-// через него: svc-токен инжектится здесь и НИКОГДА не попадает в user land
-// (ни файлы, ни env дочерних процессов). Allowlist путей: отчёты/сессии + рынок.
+// ── Per-user egress-прокси (аудит ИБ C-1 + H-1) ─────────────────────────────
+// Каждый per-user инстанс получает СВОЙ egress-порт (127.0.0.1 внутри контейнера).
+// Прокси инжектит svc-токен (никогда не попадает в user land) и ПРИНУДИТЕЛЬНО
+// подставляет user_id владельца инстанса: подделка user_id изнутри невозможна.
+// Allowlist путей: отчёты/сессии + рынок.
 const EGRESS_ALLOW = [
   { prefix: '/reports', target: '/api/hedge-fund/reports', methods: ['POST'] },
   { prefix: '/sessions', target: '/api/hedge-fund/sessions', methods: ['POST'] },
   { prefix: '/market', target: '/api/market', methods: ['GET'] },
 ]
 
-const egress = http.createServer(async (req, res) => {
-  try {
-    const url = new URL(req.url || '/', 'http://127.0.0.1')
-    const route = EGRESS_ALLOW.find((r) => url.pathname.startsWith(r.prefix))
-    const token = serviceToken()
-    if (!route || !route.methods.includes(req.method || '') || !token) {
-      res.writeHead(route && token ? 405 : 404, { 'content-type': 'text/plain' })
-      res.end('not found')
-      return
+/** Egress-сервер одного пользователя: port на loopback, user_id принудительно. */
+function createUserEgress(userId, port) {
+  const server = http.createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url || '/', 'http://127.0.0.1')
+      const route = EGRESS_ALLOW.find((r) => url.pathname.startsWith(r.prefix))
+      const token = serviceToken()
+      if (!route || !route.methods.includes(req.method || '') || !token) {
+        res.writeHead(route && token ? 405 : 404, { 'content-type': 'text/plain' })
+        res.end('not found')
+        return
+      }
+      const targetPath = route.target + url.pathname.slice(route.prefix.length) + url.search
+      let body = req.method === 'POST' ? await readBody(req) : undefined
+      // H-1: user_id из тела НЕ доверяем — перетираем владельцем инстанса
+      if (body !== undefined && route.prefix !== '/market') {
+        try {
+          const parsed = JSON.parse(body.toString('utf8') || '{}')
+          parsed.user_id = userId
+          body = Buffer.from(JSON.stringify(parsed))
+        } catch {
+          /* тело не JSON — отправим как есть, бэкенд ответит 400 */
+        }
+      }
+      const upstream = await fetch(`${PULSE_API}${targetPath}`, {
+        method: req.method,
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${token}`,
+          'user-agent': 'pulse-terminal-egress/1.0',
+        },
+        body,
+      })
+      const bodyText = await upstream.text()
+      res.writeHead(upstream.status, { 'content-type': upstream.headers.get('content-type') || 'application/json' })
+      res.end(bodyText)
+    } catch (err) {
+      warn('egress error for', userId, err && err.message)
+      if (!res.headersSent) res.writeHead(502, { 'content-type': 'text/plain' })
+      res.end('egress error')
     }
-    const targetPath = route.target + url.pathname.slice(route.prefix.length) + url.search
-    const headers = {
-      'content-type': req.headers['content-type'] || 'application/json',
-      authorization: `Bearer ${token}`,
-      'user-agent': 'pulse-terminal-egress/1.0',
-    }
-    const upstream = await fetch(`${PULSE_API}${targetPath}`, {
-      method: req.method,
-      headers,
-      body: req.method === 'POST' ? await readBody(req) : undefined,
-    })
-    const bodyText = await upstream.text()
-    res.writeHead(upstream.status, { 'content-type': upstream.headers.get('content-type') || 'application/json' })
-    res.end(bodyText)
-  } catch (err) {
-    warn('egress error:', err && err.message)
-    if (!res.headersSent) res.writeHead(502, { 'content-type': 'text/plain' })
-    res.end('egress error')
-  }
-})
+  })
+  server.listen(port, '127.0.0.1')
+  return () => new Promise((resolve) => server.close(resolve))
+}
 
 function readBody(req) {
   return new Promise((resolve) => {
@@ -235,14 +251,12 @@ function ensureUserHome(userId) {
   if (fs.existsSync(path.join(home, 'profiles', PROFILE))) return
   fs.mkdirSync(path.dirname(home), { recursive: true })
   fs.cpSync(TEMPLATE_HOME, home, { recursive: true })
+  // M-3: файл кредов пишем ВСЕГДА (svc-креды template подменяются безусловно)
   const dsk = deepSeekKey()
-  if (dsk) {
-    fs.writeFileSync(
-      path.join(home, '.credentials.yaml'),
-      `version: 1\nrefs:\n  # Только LLM-ключ. PULSE-сервисный токен НЕ выдаётся (egress-прокси диспетчера).\n  DEEPSEEK_API_KEY: "${dsk}"\n`,
-      { mode: 0o600 },
-    )
-  }
+  const credContent = dsk
+    ? `version: 1\nrefs:\n  # Только LLM-ключ. PULSE-сервисный токен НЕ выдаётся (egress-прокси диспетчера).\n  DEEPSEEK_API_KEY: "${dsk}"\n`
+    : 'version: 1\nrefs: {}\n'
+  fs.writeFileSync(path.join(home, '.credentials.yaml'), credContent, { mode: 0o600 })
   try { fs.chmodSync(home, 0o700) } catch { /* best effort */ }
   log('home cloned for', userId)
 }
@@ -279,6 +293,8 @@ async function startInstanceInner(userId) {
   const port = allocPort()
   if (port === null) throw new Error('no free ports')
   usedPorts.add(port)
+  const egressPort = port + 1000 // 19000+ — loopback-only, вне диапазона инстансов
+  const closeEgress = createUserEgress(userId, egressPort)
 
   ensureUserHome(userId)
   const sessionId = crypto.randomUUID()
@@ -293,8 +309,8 @@ async function startInstanceInner(userId) {
     DSH_HOME: home,
     PULSE_USER_ID: userId,
     PULSE_SESSION_ID: sessionId,
-    PULSE_REPORTS_URL: `http://127.0.0.1:${EGRESS_PORT}/reports`,
-    PULSE_MARKET_BASE: `http://127.0.0.1:${EGRESS_PORT}/market`,
+    PULSE_REPORTS_URL: `http://127.0.0.1:${egressPort}/reports`,
+    PULSE_MARKET_BASE: `http://127.0.0.1:${egressPort}/market`,
     NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS || '',
   }
   const child = spawn(DSH_BIN, ['--profile', PROFILE, '--port', String(port), '--no-open'], {
@@ -305,6 +321,7 @@ async function startInstanceInner(userId) {
   const instance = {
     userId, port, child, token: null, ready: false, sessionId,
     lastActivity: Date.now(),
+    closeEgress,
   }
   instances.set(userId, instance)
 
@@ -382,6 +399,7 @@ async function stopInstance(userId) {
   if (!instance) return
   instances.delete(userId)
   usedPorts.delete(instance.port)
+  if (typeof instance.closeEgress === 'function') instance.closeEgress()
   instance.child.kill('SIGTERM')
   setTimeout(() => {
     try { instance.child.kill('SIGKILL') } catch { /* уже умер */ }
@@ -574,20 +592,19 @@ server.listen(LISTEN_PORT, LISTEN_HOST, () => {
       const home = path.join(USERS_ROOT, entry)
       const cred = path.join(home, '.credentials.yaml')
       try { fs.chmodSync(home, 0o700) } catch { /* ok */ }
-      if (fs.existsSync(cred) && dsk) {
+      if (fs.existsSync(cred)) {
         const raw = fs.readFileSync(cred, 'utf8')
         if (raw.includes('PULSE_API_TOKEN')) {
-          fs.writeFileSync(
-            cred,
-            `version: 1\nrefs:\n  # Только LLM-ключ. PULSE-сервисный токен НЕ выдаётся (egress-прокси диспетчера).\n  DEEPSEEK_API_KEY: "${dsk}"\n`,
-            { mode: 0o600 },
-          )
+          // M-3: scrub БЕЗУСЛОВЕН — даже если ключ DeepSeek недоступен, svc-токен удаляем
+          const next = dsk
+            ? `version: 1\nrefs:\n  # Только LLM-ключ. PULSE-сервисный токен НЕ выдаётся (egress-прокси диспетчера).\n  DEEPSEEK_API_KEY: "${dsk}"\n`
+            : 'version: 1\nrefs: {}\n'
+          fs.writeFileSync(cred, next, { mode: 0o600 })
           log('scrubbed svc credentials from home', entry)
         }
       }
     }
   } catch { /* users root может отсутствовать */ }
-  egress.listen(EGRESS_PORT, '127.0.0.1', () => log(`egress on 127.0.0.1:${EGRESS_PORT}`))
   log(`listening on ${LISTEN_HOST}:${LISTEN_PORT}`)
   log(`users root: ${USERS_ROOT}, template: ${TEMPLATE_HOME}, profile: ${PROFILE}`)
   log(`sso secret: ${SSO_SECRET ? 'configured' : 'MISSING — /?launch will 401'}`)
