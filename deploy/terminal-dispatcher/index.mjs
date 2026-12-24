@@ -424,12 +424,31 @@ async function probeUiReady(port, token) {
   }
 }
 
+/** Системное закрытие сессии (silent): TTL/эвикция/ревокация гасят инстанс —
+ * завершаем его сессию в PULSE, чтобы плашка «выполняется» не висела вечно. */
+function postSessionEnd(instance) {
+  const token = serviceToken()
+  if (!token || !instance.sessionId) return
+  void fetch(`${PULSE_API}/api/hedge-fund/reports`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+    body: JSON.stringify({
+      session_id: instance.sessionId,
+      user_id: instance.userId,
+      status: 'completed',
+      summary: 'Сессия завершена',
+      silent: true,
+    }),
+  }).catch(() => {})
+}
+
 async function stopInstance(userId) {
   const instance = instances.get(userId)
   if (!instance) return
   instances.delete(userId)
   usedPorts.delete(instance.port)
   if (typeof instance.closeEgress === 'function') instance.closeEgress()
+  postSessionEnd(instance)
   instance.child.kill('SIGTERM')
   setTimeout(() => {
     try { instance.child.kill('SIGKILL') } catch { /* уже умер */ }

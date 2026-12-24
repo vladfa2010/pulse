@@ -108,7 +108,8 @@ router.post('/reports', authMiddleware, requireServiceToken, async (req: AuthReq
       [effectiveUserId, sessionId, status, summary, JSON.stringify(payload)]
     );
 
-    if (!wasTerminal && effectiveUserId) {
+    // silent: системное закрытие (диспетчер по TTL/эвикции) — без уведомления
+    if (!wasTerminal && effectiveUserId && req.body?.silent !== true) {
       void sendHedgeFundNotifications({ userId: effectiveUserId, sessionId, status, summary });
     }
 
@@ -148,6 +149,12 @@ router.post('/sessions', authMiddleware, requireServiceToken, async (req: AuthRe
 // ── GET /reports (пользовательский JWT) ─────────────────────────────────────
 router.get('/reports', authMiddleware, async (req: AuthRequest, res) => {
   try {
+    // Зомби-guard: running без завершения дольше 3 ч → 'failed' (инстанс умер,
+    // bridge не сработал — строку нельзя показывать крутящейся вечно).
+    const expireSql = process.env.USE_SQLITE === 'true'
+      ? `UPDATE hedge_fund_reports SET status='failed', summary='Сессия прервана' WHERE user_id=$1 AND status='running' AND created_at < datetime('now','-3 hours')`
+      : `UPDATE hedge_fund_reports SET status='failed', summary='Сессия прервана' WHERE user_id=$1 AND status='running' AND created_at < NOW() - INTERVAL '3 hours'`;
+    await query(expireSql, [req.user!.userId]);
     const result = await query(
       `SELECT session_id, status, summary, payload, created_at, updated_at
        FROM hedge_fund_reports
