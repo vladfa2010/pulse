@@ -78,8 +78,9 @@ const EGRESS_ALLOW = [
   { prefix: '/market', target: '/api/market', methods: ['GET'] },
 ]
 
-/** Egress-сервер одного пользователя: port на loopback, user_id принудительно. */
-function createUserEgress(userId, port) {
+/** Egress-сервер одного пользователя: port на loopback, user_id принудительно.
+ * EADDRINUSE не роняет диспетчер: пробуем порт, при занятости — следующий. */
+async function createUserEgress(userId, port) {
   const server = http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url || '/', 'http://127.0.0.1')
@@ -120,8 +121,22 @@ function createUserEgress(userId, port) {
       res.end('egress error')
     }
   })
-  server.listen(port, '127.0.0.1')
-  return () => new Promise((resolve) => server.close(resolve))
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    const candidate = port + attempt
+    try {
+      await new Promise((resolve, reject) => {
+        server.once('error', reject)
+        server.listen(candidate, '127.0.0.1', () => { server.removeListener('error', reject); resolve() })
+      })
+      if (candidate !== port) log('egress port shifted for', userId, ':', port, '→', candidate)
+      return { close: () => new Promise((resolve) => server.close(resolve)), port: candidate }
+    } catch (err) {
+      if (err && err.code === 'EADDRINUSE') continue
+      warn('egress listen failed for', userId, err && err.message)
+      throw err
+    }
+  }
+  throw new Error('no free egress port for ' + userId)
 }
 
 function readBody(req) {
@@ -321,8 +336,9 @@ async function startInstanceInner(userId) {
   const port = allocPort()
   if (port === null) throw new Error('no free ports')
   usedPorts.add(port)
-  const egressPort = port + 1000 // 19000+ — loopback-only, вне диапазона инстансов
-  const closeEgress = createUserEgress(userId, egressPort)
+  const egressBase = port + 1000 // 19000+ — loopback-only, вне диапазона инстансов
+  const egress = await createUserEgress(userId, egressBase)
+  const egressPort = egress.port
 
   ensureUserHome(userId)
   const sessionId = crypto.randomUUID()
@@ -354,7 +370,7 @@ async function startInstanceInner(userId) {
   const instance = {
     userId, port, child, token: null, ready: false, sessionId,
     lastActivity: Date.now(),
-    closeEgress,
+    closeEgress: egress.close,
   }
   instances.set(userId, instance)
 
@@ -449,8 +465,10 @@ async function stopInstance(userId) {
   const instance = instances.get(userId)
   if (!instance) return
   instances.delete(userId)
+  if (typeof instance.closeEgress === 'function') {
+    try { await instance.closeEgress() } catch { /* ок */ }
+  }
   usedPorts.delete(instance.port)
-  if (typeof instance.closeEgress === 'function') instance.closeEgress()
   postSessionEnd(instance)
   try { fs.rmSync(path.join(userHome(userId), '.pulse-session'), { force: true }) } catch { /* ok */ }
   instance.child.kill('SIGTERM')
@@ -625,8 +643,10 @@ const server = http.createServer(async (req, res) => {
       return
     }
 
-    url.searchParams.delete('launch')
-    proxyTo(instance, req, res, url.pathname + url.search)
+    // ВАЖНО: сырой req.url, без URL-парсинга/пересериализации — иначе combo-пути
+    // вида /plugins/??a,b/client.js&rev=… перекодируются и dsh ответит 404
+    // («Failed to load plugins» в GUI).
+    proxyTo(instance, req, res, req.url || '/')
   } catch (err) {
     warn('unhandled:', err && err.message)
     if (!res.headersSent) res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' })
