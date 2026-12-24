@@ -52,13 +52,64 @@ const SPAWN_TIMEOUT_MS = Number(process.env.DISPATCHER_SPAWN_TIMEOUT_MS || 60_00
 const PULSE_API = (process.env.PULSE_API_URL || 'https://pulse.inside-trade.ru').replace(/\/$/, '')
 const PULSE_TOKEN_PATH = process.env.PULSE_TOKEN_PATH || '/opt/dsh-trading/.credentials.yaml'
 const PULSE_SESSIONS_URL = process.env.PULSE_SESSIONS_URL || `${PULSE_API}/api/hedge-fund/sessions`
+const EGRESS_PORT = Number(process.env.DISPATCHER_EGRESS_PORT || 8799)
 const COOKIE_NAME = 'pt_user'
 const COOKIE_TTL_MS = 12 * 60 * 60 * 1000
 
 const log = (...args) => console.log('[dispatcher]', new Date().toISOString(), ...args)
 const warn = (...args) => console.warn('[dispatcher]', new Date().toISOString(), 'WARN', ...args)
 
-// ── Сервисный токен PULSE (для POST /sessions) ─────────────────────────────
+// ── Egress-прокси (аудит ИБ C-1) ────────────────────────────────────────────
+// Слушает ТОЛЬКО 127.0.0.1 внутри контейнера. Per-user инстансы ходят в PULSE
+// через него: svc-токен инжектится здесь и НИКОГДА не попадает в user land
+// (ни файлы, ни env дочерних процессов). Allowlist путей: отчёты/сессии + рынок.
+const EGRESS_ALLOW = [
+  { prefix: '/reports', target: '/api/hedge-fund/reports', methods: ['POST'] },
+  { prefix: '/sessions', target: '/api/hedge-fund/sessions', methods: ['POST'] },
+  { prefix: '/market', target: '/api/market', methods: ['GET'] },
+]
+
+const egress = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url || '/', 'http://127.0.0.1')
+    const route = EGRESS_ALLOW.find((r) => url.pathname.startsWith(r.prefix))
+    const token = serviceToken()
+    if (!route || !route.methods.includes(req.method || '') || !token) {
+      res.writeHead(route && token ? 405 : 404, { 'content-type': 'text/plain' })
+      res.end('not found')
+      return
+    }
+    const targetPath = route.target + url.pathname.slice(route.prefix.length) + url.search
+    const headers = {
+      'content-type': req.headers['content-type'] || 'application/json',
+      authorization: `Bearer ${token}`,
+      'user-agent': 'pulse-terminal-egress/1.0',
+    }
+    const upstream = await fetch(`${PULSE_API}${targetPath}`, {
+      method: req.method,
+      headers,
+      body: req.method === 'POST' ? await readBody(req) : undefined,
+    })
+    const bodyText = await upstream.text()
+    res.writeHead(upstream.status, { 'content-type': upstream.headers.get('content-type') || 'application/json' })
+    res.end(bodyText)
+  } catch (err) {
+    warn('egress error:', err && err.message)
+    if (!res.headersSent) res.writeHead(502, { 'content-type': 'text/plain' })
+    res.end('egress error')
+  }
+})
+
+function readBody(req) {
+  return new Promise((resolve) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => resolve(Buffer.concat(chunks)))
+    req.on('error', () => resolve(Buffer.alloc(0)))
+  })
+}
+
+// ── Сервисный токен PULSE (для POST /sessions и egress) ────────────────────
 
 let cachedServiceToken = null
 function serviceToken() {
@@ -75,6 +126,16 @@ function serviceToken() {
   }
 }
 
+function deepSeekKey() {
+  try {
+    const raw = fs.readFileSync(PULSE_TOKEN_PATH, 'utf8')
+    const m = raw.match(/DEEPSEEK_API_KEY:\s*"((?:[^"\\]|\\[\s\S])*)"/)
+    return m ? m[1].replace(/\\\s*/g, '') : ''
+  } catch {
+    return ''
+  }
+}
+
 async function postSessionStart(userId, sessionId) {
   const token = serviceToken()
   if (!token) {
@@ -87,7 +148,7 @@ async function postSessionStart(userId, sessionId) {
       headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
       body: JSON.stringify({ session_id: sessionId, user_id: userId }),
     })
-    if (!res.ok) warn('POST sessions →', res.status, await res.text().catch(() => ''))
+    if (!res.ok) warn('POST sessions →', res.status)
   } catch (err) {
     warn('POST sessions failed:', err && err.message)
   }
@@ -116,6 +177,10 @@ function verifyLaunchJwt(token) {
   const now = Math.floor(Date.now() / 1000)
   if (typeof payload.exp !== 'number' || payload.exp < now) return null
   if (typeof payload.sub !== 'string' || !/^[0-9a-fA-F-]{8,64}$/.test(payload.sub)) return null
+  // M-5: jti одноразовый в пределах TTL (реPLAY launch-ссылки невозможен)
+  if (typeof payload.jti !== 'string' || payload.jti.length < 16 || payload.jti.length > 64) return null
+  if (usedJtis.has(payload.jti)) return null
+  usedJtis.set(payload.jti, (payload.exp || now) * 1000)
   return payload
 }
 
@@ -145,6 +210,8 @@ function createSession(userId) {
 
 const instances = new Map()
 const usedPorts = new Set()
+const inflight = new Map() // per-user promise-лок против гонки параллельных launch (M-3)
+const usedJtis = new Map() // одноразовость launch-JWT (M-5): jti → expiresAt
 
 function allocPort() {
   for (let p = PORT_BASE; p <= PORT_MAX; p += 1) {
@@ -158,22 +225,43 @@ function userHome(userId) {
 }
 
 // Клон template-home для нового пользователя (symlink'и абсолютные — копируются как ссылки).
+// Аудит ИБ C-1: в дом НЕ копируется svc .credentials.yaml — вместо него пишется
+// файл, содержащий ТОЛЬКО ключ DeepSeek (нужен LLM-агенту). PULSE_API_TOKEN живёт
+// только в диспетчере и инжектится через egress-прокси. Дом — chmod 700 (H-1:
+// чужие процессы в контейнере не читают файлы соседа).
 function ensureUserHome(userId) {
   const home = userHome(userId)
   if (fs.existsSync(path.join(home, 'profiles', PROFILE))) return
   fs.mkdirSync(path.dirname(home), { recursive: true })
   fs.cpSync(TEMPLATE_HOME, home, { recursive: true })
-  // credentials терминала (сервисный PULSE_API_TOKEN — рынок ru и пр.) в дом юзера:
-  // в доме есть credentials seam, без этого файла коннектор получил бы CREDENTIALS_MISSING.
-  const credSrc = path.join(path.dirname(USERS_ROOT), '.credentials.yaml')
-  const credDst = path.join(home, '.credentials.yaml')
-  if (fs.existsSync(credSrc) && !fs.existsSync(credDst)) fs.copyFileSync(credSrc, credDst)
+  const dsk = deepSeekKey()
+  if (dsk) {
+    fs.writeFileSync(
+      path.join(home, '.credentials.yaml'),
+      `version: 1\nrefs:\n  # Только LLM-ключ. PULSE-сервисный токен НЕ выдаётся (egress-прокси диспетчера).\n  DEEPSEEK_API_KEY: "${dsk}"\n`,
+      { mode: 0o600 },
+    )
+  }
+  try { fs.chmodSync(home, 0o700) } catch { /* best effort */ }
   log('home cloned for', userId)
 }
 
 const TOKEN_LINE = /dsh web:\s*http:\/\/[^\s?]+\?token=([^\s]+)/
 
 async function startInstance(userId) {
+  const existing = instances.get(userId)
+  if (existing) {
+    existing.lastActivity = Date.now()
+    return existing
+  }
+  // M-3: in-flight лок — параллельные launch одного юзера ждут первый spawn
+  if (inflight.has(userId)) return inflight.get(userId)
+  const promise = startInstanceInner(userId).finally(() => inflight.delete(userId))
+  inflight.set(userId, promise)
+  return promise
+}
+
+async function startInstanceInner(userId) {
   const existing = instances.get(userId)
   if (existing) {
     existing.lastActivity = Date.now()
@@ -194,14 +282,22 @@ async function startInstance(userId) {
   ensureUserHome(userId)
   const sessionId = crypto.randomUUID()
   const home = userHome(userId)
+  // ТЗ-284 (аудит ИБ C-2): строгий whitelist env — дочерний dsh НЕ наследует
+  // секреты диспетчера (TERMINAL_SSO_SECRET, служебные токены). В user land
+  // попадают только не-секретные идентификаторы сессии; PULSE-* вызовы идут
+  // через egress-прокси диспетчера (инъекция svc-токена вне досягаемости агента).
+  const childEnv = {
+    PATH: process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+    HOME: home,
+    DSH_HOME: home,
+    PULSE_USER_ID: userId,
+    PULSE_SESSION_ID: sessionId,
+    PULSE_REPORTS_URL: `http://127.0.0.1:${EGRESS_PORT}/reports`,
+    PULSE_MARKET_BASE: `http://127.0.0.1:${EGRESS_PORT}/market`,
+    NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS || '',
+  }
   const child = spawn(DSH_BIN, ['--profile', PROFILE, '--port', String(port), '--no-open'], {
-    env: {
-      ...process.env,
-      DSH_HOME: home,
-      PULSE_USER_ID: userId,
-      PULSE_SESSION_ID: sessionId,
-      PULSE_REPORTS_URL: `${PULSE_API}/api/hedge-fund/reports`,
-    },
+    env: childEnv,
     stdio: ['ignore', 'pipe', 'pipe'],
   })
 
@@ -253,7 +349,7 @@ async function stopInstance(userId) {
   }, 10_000).unref()
 }
 
-// Периодический сборщик простоя и протухших кук
+// Периодический сборщик простоя, протухших кук и использованных jti
 setInterval(() => {
   const now = Date.now()
   for (const instance of [...instances.values()]) {
@@ -264,6 +360,9 @@ setInterval(() => {
   }
   for (const [id, s] of sessions) {
     if (s.expiresAt < now) sessions.delete(id)
+  }
+  for (const [jti, exp] of usedJtis) {
+    if (exp < now) usedJtis.delete(jti)
   }
 }, 60_000).unref()
 
@@ -316,6 +415,17 @@ const server = http.createServer(async (req, res) => {
     const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`)
 
     if (url.pathname === '/healthz') {
+      // L-1: только приватные источники (Caddy/gateway/loopback) — не раскрываем
+      // число инстансов публично. Публичный клиент идёт через Caddy и несёт
+      // публичный X-Forwarded-For — таким не отвечаем.
+      const xf = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()
+      const remote = req.socket.remoteAddress || ''
+      const privateish = /^(127\.|10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|::1|fd)/.test(remote) || /^(127\.|10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/.test(xf)
+      if (!privateish) {
+        res.writeHead(404, { 'content-type': 'text/plain' })
+        res.end('not found')
+        return
+      }
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ ok: true, instances: instances.size }))
       return
@@ -334,7 +444,7 @@ const server = http.createServer(async (req, res) => {
         const instance = await startInstance(claims.sub)
         const sid = createSession(claims.sub)
         res.writeHead(302, {
-          'set-cookie': `${COOKIE_NAME}=${sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(COOKIE_TTL_MS / 1000)}`,
+          'set-cookie': `${COOKIE_NAME}=${sid}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${Math.floor(COOKIE_TTL_MS / 1000)}`,
           location: `/?token=${encodeURIComponent(instance.token || '')}`,
         })
         res.end()
@@ -416,6 +526,29 @@ server.listen(LISTEN_PORT, LISTEN_HOST, () => {
   // per-user инстанс «мигрировал» бы наследие сборки в свой дом (дубли seed-данных
   // + гонка file-lock на старте). Контейнер локален — удаление безопасно.
   try { fs.rmSync('/root/.dsh', { recursive: true, force: true }) } catch { /* нет такого — ок */ }
+  // Миграция существующих домов (аудит ИБ C-1/H-1): вычистить svc-креды из
+  // per-home .credentials.yaml (оставить только DeepSeek) и закрыть права дома.
+  try {
+    const dsk = deepSeekKey()
+    for (const entry of fs.readdirSync(USERS_ROOT)) {
+      if (entry.startsWith('.')) continue
+      const home = path.join(USERS_ROOT, entry)
+      const cred = path.join(home, '.credentials.yaml')
+      try { fs.chmodSync(home, 0o700) } catch { /* ok */ }
+      if (fs.existsSync(cred) && dsk) {
+        const raw = fs.readFileSync(cred, 'utf8')
+        if (raw.includes('PULSE_API_TOKEN')) {
+          fs.writeFileSync(
+            cred,
+            `version: 1\nrefs:\n  # Только LLM-ключ. PULSE-сервисный токен НЕ выдаётся (egress-прокси диспетчера).\n  DEEPSEEK_API_KEY: "${dsk}"\n`,
+            { mode: 0o600 },
+          )
+          log('scrubbed svc credentials from home', entry)
+        }
+      }
+    }
+  } catch { /* users root может отсутствовать */ }
+  egress.listen(EGRESS_PORT, '127.0.0.1', () => log(`egress on 127.0.0.1:${EGRESS_PORT}`))
   log(`listening on ${LISTEN_HOST}:${LISTEN_PORT}`)
   log(`users root: ${USERS_ROOT}, template: ${TEMPLATE_HOME}, profile: ${PROFILE}`)
   log(`sso secret: ${SSO_SECRET ? 'configured' : 'MISSING — /?launch will 401'}`)

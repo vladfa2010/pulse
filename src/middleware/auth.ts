@@ -91,7 +91,7 @@ export function authMiddleware(req: AuthRequest, res: Response, next: NextFuncti
 
     // Верифицируем токен (jwt.verify проверяет подпись и exp)
     // Если токен протух или подпись неверна → выбросит ошибку
-    const decoded = jwt.verify(token, JWT_SECRET) as { userId: string; email: string };
+    const decoded = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] }) as { userId: string; email: string };
 
     // Сохраняем данные пользователя в req — роутер сможет использовать
     req.user = decoded;

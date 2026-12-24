@@ -31,7 +31,7 @@ export function optionalAuth(req: AuthRequest, _res: Response, next: NextFunctio
     return;
   }
   try {
-    req.user = jwt.verify(raw, JWT_SECRET) as { userId: string; email: string };
+    req.user = jwt.verify(raw, JWT_SECRET, { algorithms: ['HS256'] }) as { userId: string; email: string };
   } catch {
     // Битый/протухший токен — молча пропускаем как гостя.
     // НЕ 401: контракт optionalAuth — «может быть юзер, может быть гость».

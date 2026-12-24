@@ -25,7 +25,7 @@ const SVC_USER_ID = '11111111-1111-4111-8111-00000000fd01';
 
 const SSO_SECRET = process.env.TERMINAL_SSO_SECRET || '';
 const TERMINAL_URL = (process.env.HEDGE_FUND_URL || 'https://terminal.pulse.inside-trade.ru').replace(/\/$/, '');
-const SSO_TTL_SEC = 600;
+const SSO_TTL_SEC = 300;
 
 const SESSION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const TERMINAL_STATUSES = new Set(['running', 'completed', 'failed']);
@@ -78,13 +78,16 @@ router.post('/reports', authMiddleware, requireServiceToken, async (req: AuthReq
     const summary = normalizeSummary(req.body?.summary);
     const payload = normalizePayload(req.body?.payload);
 
-    // Идемпотентность: один upsert по session_id. Уведомление — только при
-    // реальном переходе в терминальный статус (повторная отправка completed
-    // не дублирует запись и не шлёт повторный пуш).
+    // Идемпотентность: один upsert по session_id. H-4 (аудит ИБ): отчёт принимаем
+    // ТОЛЬКО для существующей сессии (открытой через POST /sessions диспетчером) —
+    // подделка session_id чужой сессии невозможна без знания uuid.
     const existing = await query(
       `SELECT user_id, status FROM hedge_fund_reports WHERE session_id = $1`,
       [sessionId]
     );
+    if (existing.rows.length === 0) {
+      return res.status(404).json({ error: 'unknown session_id' });
+    }
     const wasTerminal = existing.rows[0]?.status === 'completed' || existing.rows[0]?.status === 'failed';
     const effectiveUserId = userId ?? (existing.rows[0]?.user_id as string | null) ?? null;
 
@@ -172,6 +175,7 @@ router.get('/launch-token', authMiddleware, requireFeatureGate('ai_fund', 'ИИ 
     const payload = base64url(JSON.stringify({
       sub: req.user!.userId,
       name: req.user!.email || '',
+      jti: crypto.randomUUID(), // M-5: одноразовость у диспетчера
       iat: now,
       exp: now + SSO_TTL_SEC,
     }));
