@@ -1623,7 +1623,9 @@ router.get('/candles', authMiddleware, requireFeatureGate('ai_fund', 'ИИ хе�
       return res.status(400).json({ error: tf ? `unsupported_tf: ${tf}` : 'tf required (daily|w|m5)' });
     }
 
-    const payload = { provider, currency: currencyByMic(mic) ?? 'USD', candles };
+    // limit — верхняя граница ответа: окно провайдера в днях может вернуть
+    // больше баров (календарные выходные), отдаём последние limit (asc-сорт).
+    const payload = { provider, currency: currencyByMic(mic) ?? 'USD', candles: candles.slice(-limit) };
     cacheSet(terminalCandlesCache, cacheKey, payload);
     res.setHeader('X-Cache', 'miss');
     return res.json(payload);
