@@ -348,6 +348,9 @@ async function startInstanceInner(userId) {
     gid: INSTANCE_GID,
   })
 
+  // Маркер сессии в дом: при перезапуске диспетчера все инстансы умирают
+  // вместе с контейнером (stopInstance не вызывается) — по маркерам закрываем их сессии.
+  try { fs.writeFileSync(path.join(home, '.pulse-session'), sessionId, { mode: 0o600 }) } catch { /* ok */ }
   const instance = {
     userId, port, child, token: null, ready: false, sessionId,
     lastActivity: Date.now(),
@@ -449,6 +452,7 @@ async function stopInstance(userId) {
   usedPorts.delete(instance.port)
   if (typeof instance.closeEgress === 'function') instance.closeEgress()
   postSessionEnd(instance)
+  try { fs.rmSync(path.join(userHome(userId), '.pulse-session'), { force: true }) } catch { /* ok */ }
   instance.child.kill('SIGTERM')
   setTimeout(() => {
     try { instance.child.kill('SIGKILL') } catch { /* уже умер */ }
@@ -666,6 +670,19 @@ server.listen(LISTEN_PORT, LISTEN_HOST, () => {
   // per-user инстанс «мигрировал» бы наследие сборки в свой дом (дубли seed-данных
   // + гонка file-lock на старте). Контейнер локален — удаление безопасно.
   try { fs.rmSync('/root/.dsh', { recursive: true, force: true }) } catch { /* нет такого — ок */ }
+  // Перезапуск контейнера убил все инстансы без stopInstance — закрываем их
+  // сессии по маркерам (silent), чтобы «выполняется…» не висело до lazy-expire.
+  try {
+    for (const entry of fs.readdirSync(USERS_ROOT)) {
+      if (entry.startsWith('.')) continue
+      const marker = path.join(USERS_ROOT, entry, '.pulse-session')
+      if (!fs.existsSync(marker)) continue
+      const sessionId = fs.readFileSync(marker, 'utf8').trim()
+      if (sessionId) postSessionEnd({ userId: entry, sessionId })
+      try { fs.rmSync(marker, { force: true }) } catch { /* ok */ }
+      log('closed orphaned session for', entry)
+    }
+  } catch { /* ok */ }
   // Миграция существующих домов (аудит ИБ C-1/H-1): вычистить svc-креды из
   // per-home .credentials.yaml (оставить только DeepSeek) и закрыть права дома.
   try {
