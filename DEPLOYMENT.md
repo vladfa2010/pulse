@@ -46,8 +46,9 @@
              │ https://pulse.inside-trade.ru
              ▼
 ┌─────────────────────────────────────────────────────┐
-│  VPS 217.114.7.184 (переезд 15.11.2026; 2 vCPU/     │
-│  4GB RAM, swap 4G — используется ~1.6G под TEI+PG)  │
+│  VPS 217.114.7.184 (переезд 15.11.2026; апгрейд     │
+│  24.12.2026 → 3 vCPU / 5.9GB RAM / 43GB SSD;        │
+│  swap 4G — исторически под TEI+PG)                 │
 │  Docker Compose (/opt/pulse):                       │
 │                                                     │
 │   pulse-caddy    :80/:443 — HTTPS (Let's Encrypt,   │
@@ -71,6 +72,14 @@
 │                  не стартует без --profile av)      │
 │   topics-worker  one-shot Python HDBSCAN-кластеризация│
 │                  тем (профиль worker; cron 03:40)   │
+│   pulse-terminal dsh-trading «ИИ хедж-фонд» (ТЗ-281,│
+│                  с 12.2026): Node 24 + pnpm 11,     │
+│                  $DSH_HOME=/opt/dsh-trading,        │
+│                  порт 8888 ТОЛЬКО loopback; Caddy:   │
+│                  terminal.pulse.inside-trade.ru     │
+│                  (basic-auth на весь хост, блок     │
+│                  /dshtrading/api). До изоляции      │
+│                  per-user (ТЗ-284) юзерам закрыт    │
 │                                                     │
 │  Порты наружу: 22/80/443 (ufw). PG закрыт снаружи.  │
 └─────────────────────────────────────────────────────┘
@@ -414,7 +423,7 @@ docker restart pulse-backend
 | **IP** | 217.114.7.184 (с 15.11.2026; старый 155.212.216.142 мёртв с ~06.11) |
 | **SSH** | `root@217.114.7.184` |
 | **Доступы** | Локально в `.vps-credentials` (корень рабочей директории, `chmod 600`, в `.gitignore` обоих репозиториев) |
-| **ОС** | Ubuntu, 2 vCPU / 4 ГБ RAM + 4 ГБ swap (swap фактически используется ~1.6G под TEI+PG) |
+| **ОС** | Ubuntu; **апгрейд 24.12.2026: 3 vCPU / 5.9 ГБ RAM / 43 ГБ SSD** (до апгрейда 2 vCPU / 4 ГБ + swap 4 ГБ) |
 | **Расположение** | Россия — сервер доступен **без VPN** для русских пользователей |
 | **Назначение** | **Основная и единственная продуктовая среда**; здесь обслуживается **оплата** (подписки) |
 
@@ -449,10 +458,47 @@ docker restart pulse-backend
 ├── logs/                # логи бэкенда (volume)
 ├── backup-nightly.sh    # ночной дамп (cron 02:30) — см. «Бэкапы» ниже
 ├── backups/             # nightly-*/files-* (ротация 3 daily + 2 weekly)
+├── dsh-trading/         # ← ТЗ-281: $DSH_HOME терминала «ИИ хедж-фонд»
+│                        # (profiles/, .credentials.yaml, watchlists.json,
+│                        #  holdings/, knowledge/, strategies/, logs/,
+│                        #  .trading-journal/, vendor/ — tarball'ы DSH-хоста
+│                        #  0.2.2-rc.1 с integrity; backup.sh 04:30)
 ├── backup-pre-deploy-*.sql.gz  # авто-дамп перед миграциями из update-backend.sh
 │                        # (ротация: хранятся только 2 последних — с 2026-12-10)
 └── dump.sql.gz          # дамп БД от миграции с Render (2026-09-02, 56 МБ)
 ```
+
+### Контейнер терминала «ИИ хедж-фонд» (ТЗ-281, с 12.2026)
+
+Автономный блок dsh-trading (ИИ-агенты фонда, dry-run по умолчанию) — отдельный
+Docker-контейнер на этом же VPS (чужой рантайм: Node ≥24.9 + pnpm 11, изоляция
+от стека PULSE обязательна). Полная спека — `ТЗ-280-282-пакет-ии-хедж-фонд_2026-12-24/`
+(ТЗ-281 — развёртывание, ТЗ-282 — RU-коннектор, ТЗ-284 — изоляция per-user).
+
+- **Образ**: `node:24-bookworm-slim`; DSH-хост `@deepseek-ai/dsh@0.2.2-rc.1` и
+  когорта — только из vendor-стора (`/opt/dsh-trading/vendor/`, мёртвая линия,
+  обновлений не будет). Сборка `pnpm install --frozen-lockfile && pnpm build`
+  (62 пакета; на время сборки — swap 2–4 ГБ, ночью). Повторная сборка на чистой
+  машине без npmjs — критерий воспроизводимости.
+- **Запуск**: `dsh-trading --profile trading-web --no-open`, порт **8888 только
+  на 127.0.0.1**, restart-policy unless-stopped. Код терминала не правится —
+  только конфигурация профиля и `.credentials.yaml`.
+- **Caddy** (тот же `deploy/Caddyfile`): `terminal.pulse.inside-trade.ru` →
+  `127.0.0.1:8888`, TLS авто; **basic-auth на весь хост** (внутренний контур) и
+  **блок пути `/dshtrading/api`** (403/404) — публичный HTTP-мост bot-api
+  закрывается конфигом.
+- **Секреты**: `.credentials.yaml` в `$DSH_HOME` (chmod 600): `DEEPSEEK_API_KEY`
+  (новый, ротация обязательна) и `PULSE_API_TOKEN` — сервисный JWT PULSE
+  (долгоживущий, базовые настройки JWT, учётка не-админ с тарифом club; см.
+  ТЗ-280 §5.5). При ротации `JWT_SECRET` PULSE токен перевыпускается.
+- **PULSE-швы (ТЗ-280, задеплоено)**: ручки `GET /api/market/search|candles|quote`
+  под фича-флагом `ai_fund` (premium/club); фронт: пункт «Хедж-фонд» и гейт-страница
+  `/hedge-fund` (env `VITE_HEDGE_FUND_URL` = `https://terminal.pulse.inside-trade.ru`).
+- **Открытие юзерам** — только после изоляции per-user и SSO (ТЗ-284); до этого
+  терминал живёт за basic-auth как внутренний контур. Лицензия upstream —
+  PolyForm Noncommercial 1.0 (письменное разрешение автора — зона владельца).
+- **Бэкап/наблюдаемость**: см. «Бэкап терминала» выше; в `/health`-контур PULSE
+  терминал не интегрирован (отдельный сервис, `docker logs` с ротацией).
 
 ### Ключевые особенности
 
@@ -497,6 +543,9 @@ docker restart pulse-backend
   удаляются вместе с архивами (с 23.10, до этого оставляли сирот). Лог:
   `/opt/pulse/logs/backup.log`. Перед любыми рискованными операциями всё равно
   делать ручной дамп (§1 ниже) — ночной бэкап может быть до 24 ч старше данных.
+- **Бэкап терминала (ТЗ-281, с 12.2026):** `/opt/dsh-trading/backup.sh` — tar `$DSH_HOME`
+  ежедневно в 04:30 (после backup.sh PULSE), ротация 7 дней; архивы — в тот же
+  `/opt/pulse/backups/` (общий носитель + ночная выгрузка в S3 тем же cron-обвязом).
 - ⚠️ **Диск 23.10 после чистки: 83% занято, 6.8 ГБ свободно** (было 95%/2.3 ГБ).
   Удалены устаревшие ручные дампы сентября и pre-tz155/159 (~4.6 ГБ; покрываются
   nightly-цепочкой в S3 с 10.10). Оставлен `backups/manual-pre-reboot-2026-10-09.sql.gz`
