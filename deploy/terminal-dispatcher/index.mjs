@@ -1,0 +1,418 @@
+#!/usr/bin/env node
+// ═══════════════════════════════════════════════════════════════════════════
+// PULSE — диспетчер терминала «ИИ хедж-фонд» (ТЗ-284, Задача 1: изоляция per-user)
+//
+// Механизм (a): per-user DSH_HOME + диспетчер внутри одного контейнера.
+// dsh-хост одноинстансовый (один DSH_HOME на процесс, бут-токен = общая сессия),
+// поэтому каждому пользователю — свой процесс dsh со своим домом:
+//   /opt/dsh-trading/users/<uid>/  (клон template-home)
+//
+// Поток входа (SSO):
+//   1. Пользователь в PULSE жмёт «Открыть терминал» → GET /api/hedge-fund/launch-token
+//      → {url: "<TERMINAL>/?launch=<jwt>"}.
+//   2. Диспетчер принимает GET /?launch=<jwt> → верифицирует HS256-JWT
+//      (TERMINAL_SSO_SECRET, exp) → userId → стартует/находит инстанс →
+//      ставит HttpOnly-куку pt_user (сессия диспетчера) и делает 302 на
+//      /<path>?token=<бут-токер инстанса>.
+//   3. Последующие запросы с кукой pt_user проксируются в инстанс пользователя
+//      (HTTP/SSE/WebSocket; кука диспетчера вырезается, куки dsh сохраняются).
+//
+// Жизненный цикл: инстанс стартует по требованию (~3–8 c), TTL простоя
+// DISPATCHER_IDLE_TTL_MS (по умолчанию 15 мин) → SIGTERM. Кап одновременных
+// инстансов DISPATCHER_MAX_INSTANCES (по умолчанию 6) — LRU-вытеснение.
+//
+// Отчётность: при готовности инстанса диспетчер POST /api/hedge-fund/sessions
+// (сервисный PULSE_API_TOKEN, session_id = uuid, передаётся инстансу через
+// env PULSE_SESSION_ID) — bridge-плагин в терминале шлёт финальный отчёт по
+// workspace/session-stop (см. @dshtrading/pulse-bridge в форке).
+//
+// Зависимости: только stdlib Node 24. Проверка JWT HS256 — node:crypto.
+// ═══════════════════════════════════════════════════════════════════════════
+
+import http from 'node:http'
+import crypto from 'node:crypto'
+import { spawn } from 'node:child_process'
+import fs from 'node:fs'
+import path from 'node:path'
+
+// ── Конфигурация ────────────────────────────────────────────────────────────
+
+const LISTEN_HOST = process.env.DISPATCHER_HOST || '0.0.0.0'
+const LISTEN_PORT = Number(process.env.DISPATCHER_PORT || 8888)
+const SSO_SECRET = process.env.TERMINAL_SSO_SECRET || ''
+const USERS_ROOT = process.env.DISPATCHER_USERS_ROOT || '/opt/dsh-trading/users'
+const TEMPLATE_HOME = process.env.DISPATCHER_TEMPLATE_HOME || '/opt/dsh-trading/users/.template'
+const DSH_BIN = process.env.DISPATCHER_DSH_BIN || 'dsh'
+const PROFILE = process.env.DISPATCHER_PROFILE || 'trading-web'
+const PORT_BASE = Number(process.env.DISPATCHER_PORT_BASE || 18000)
+const PORT_MAX = Number(process.env.DISPATCHER_PORT_MAX || 18050)
+const IDLE_TTL_MS = Number(process.env.DISPATCHER_IDLE_TTL_MS || 15 * 60 * 1000)
+const MAX_INSTANCES = Number(process.env.DISPATCHER_MAX_INSTANCES || 6)
+const SPAWN_TIMEOUT_MS = Number(process.env.DISPATCHER_SPAWN_TIMEOUT_MS || 60_000)
+const PULSE_API = (process.env.PULSE_API_URL || 'https://pulse.inside-trade.ru').replace(/\/$/, '')
+const PULSE_TOKEN_PATH = process.env.PULSE_TOKEN_PATH || '/opt/dsh-trading/.credentials.yaml'
+const PULSE_SESSIONS_URL = process.env.PULSE_SESSIONS_URL || `${PULSE_API}/api/hedge-fund/sessions`
+const COOKIE_NAME = 'pt_user'
+const COOKIE_TTL_MS = 12 * 60 * 60 * 1000
+
+const log = (...args) => console.log('[dispatcher]', new Date().toISOString(), ...args)
+const warn = (...args) => console.warn('[dispatcher]', new Date().toISOString(), 'WARN', ...args)
+
+// ── Сервисный токен PULSE (для POST /sessions) ─────────────────────────────
+
+let cachedServiceToken = null
+function serviceToken() {
+  if (cachedServiceToken) return cachedServiceToken
+  try {
+    const raw = fs.readFileSync(PULSE_TOKEN_PATH, 'utf8')
+    // refs: PULSE_API_TOKEN: "..." (возможен folded-перенос вида "aaa\<пробелы>bbb")
+    const m = raw.match(/PULSE_API_TOKEN:\s*"((?:[^"\\]|\\[\s\S])*)"/)
+    if (!m) return null
+    cachedServiceToken = m[1].replace(/\\\s*/g, '')
+    return cachedServiceToken
+  } catch {
+    return null
+  }
+}
+
+async function postSessionStart(userId, sessionId) {
+  const token = serviceToken()
+  if (!token) {
+    warn('PULSE_API_TOKEN not found — session start not reported')
+    return
+  }
+  try {
+    const res = await fetch(PULSE_SESSIONS_URL, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify({ session_id: sessionId, user_id: userId }),
+    })
+    if (!res.ok) warn('POST sessions →', res.status, await res.text().catch(() => ''))
+  } catch (err) {
+    warn('POST sessions failed:', err && err.message)
+  }
+}
+
+// ── SSO JWT (HS256) ─────────────────────────────────────────────────────────
+
+function verifyLaunchJwt(token) {
+  if (!SSO_SECRET) return null
+  const parts = token.split('.')
+  if (parts.length !== 3) return null
+  const [headerB64, payloadB64, signatureB64] = parts
+  let header
+  let payload
+  try {
+    header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8'))
+    payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'))
+  } catch {
+    return null
+  }
+  if (header.alg !== 'HS256') return null
+  const expected = crypto.createHmac('sha256', SSO_SECRET).update(`${headerB64}.${payloadB64}`).digest('base64url')
+  const a = Buffer.from(expected)
+  const b = Buffer.from(signatureB64)
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null
+  const now = Math.floor(Date.now() / 1000)
+  if (typeof payload.exp !== 'number' || payload.exp < now) return null
+  if (typeof payload.sub !== 'string' || !/^[0-9a-fA-F-]{8,64}$/.test(payload.sub)) return null
+  return payload
+}
+
+// ── Куки сессии диспетчера ─────────────────────────────────────────────────
+
+const sessions = new Map()
+
+function sessionUser(req) {
+  const raw = req.headers.cookie || ''
+  const match = raw.match(new RegExp(`(?:^|;\\s*)${COOKIE_NAME}=([^;]+)`))
+  if (!match) return null
+  const entry = sessions.get(match[1])
+  if (!entry || entry.expiresAt < Date.now()) {
+    if (entry) sessions.delete(match[1])
+    return null
+  }
+  return entry.userId
+}
+
+function createSession(userId) {
+  const id = crypto.randomBytes(24).toString('base64url')
+  sessions.set(id, { userId, expiresAt: Date.now() + COOKIE_TTL_MS })
+  return id
+}
+
+// ── Инстансы пользователей ─────────────────────────────────────────────────
+
+const instances = new Map()
+const usedPorts = new Set()
+
+function allocPort() {
+  for (let p = PORT_BASE; p <= PORT_MAX; p += 1) {
+    if (!usedPorts.has(p)) return p
+  }
+  return null
+}
+
+function userHome(userId) {
+  return path.join(USERS_ROOT, userId)
+}
+
+// Клон template-home для нового пользователя (symlink'и абсолютные — копируются как ссылки).
+function ensureUserHome(userId) {
+  const home = userHome(userId)
+  if (fs.existsSync(path.join(home, 'profiles', PROFILE))) return
+  fs.mkdirSync(path.dirname(home), { recursive: true })
+  fs.cpSync(TEMPLATE_HOME, home, { recursive: true })
+  // credentials терминала (сервисный PULSE_API_TOKEN — рынок ru и пр.) в дом юзера:
+  // в доме есть credentials seam, без этого файла коннектор получил бы CREDENTIALS_MISSING.
+  const credSrc = path.join(path.dirname(USERS_ROOT), '.credentials.yaml')
+  const credDst = path.join(home, '.credentials.yaml')
+  if (fs.existsSync(credSrc) && !fs.existsSync(credDst)) fs.copyFileSync(credSrc, credDst)
+  log('home cloned for', userId)
+}
+
+const TOKEN_LINE = /dsh web:\s*http:\/\/[^\s?]+\?token=([^\s]+)/
+
+async function startInstance(userId) {
+  const existing = instances.get(userId)
+  if (existing) {
+    existing.lastActivity = Date.now()
+    return existing
+  }
+
+  // Кап инстансов: вытесняем самый давно неактивный
+  if (instances.size >= MAX_INSTANCES) {
+    const lru = [...instances.values()].sort((x, y) => x.lastActivity - y.lastActivity)[0]
+    warn('instance cap reached — evicting LRU user', lru.userId)
+    await stopInstance(lru.userId)
+  }
+
+  const port = allocPort()
+  if (port === null) throw new Error('no free ports')
+  usedPorts.add(port)
+
+  ensureUserHome(userId)
+  const sessionId = crypto.randomUUID()
+  const home = userHome(userId)
+  const child = spawn(DSH_BIN, ['--profile', PROFILE, '--port', String(port), '--no-open'], {
+    env: {
+      ...process.env,
+      DSH_HOME: home,
+      PULSE_USER_ID: userId,
+      PULSE_SESSION_ID: sessionId,
+      PULSE_REPORTS_URL: `${PULSE_API}/api/hedge-fund/reports`,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+
+  const instance = {
+    userId, port, child, token: null, ready: false, sessionId,
+    lastActivity: Date.now(),
+  }
+  instances.set(userId, instance)
+
+  let stdoutBuf = ''
+  child.stdout.on('data', (chunk) => {
+    stdoutBuf = (stdoutBuf + chunk.toString()).slice(-4096)
+    const m = TOKEN_LINE.exec(stdoutBuf)
+    if (m && !instance.token) {
+      instance.token = m[1].trim()
+      instance.ready = true
+      log('instance ready for', userId, 'on port', port)
+      void postSessionStart(userId, sessionId)
+    }
+  })
+  child.stderr.on('data', (chunk) => {
+    const line = chunk.toString().trim()
+    if (line) console.error('[dsh:' + userId.slice(0, 8) + ']', line.slice(0, 300))
+  })
+  child.on('exit', (code) => {
+    log('instance exited for', userId, 'code', code)
+    instances.delete(userId)
+    usedPorts.delete(port)
+  })
+
+  // Ждём бут-токен (Web-хост dsh слушает loopback)
+  const deadline = Date.now() + SPAWN_TIMEOUT_MS
+  while (Date.now() < deadline) {
+    if (instance.ready) return instance
+    await new Promise((r) => setTimeout(r, 250))
+  }
+  await stopInstance(userId)
+  throw new Error('instance spawn timeout')
+}
+
+async function stopInstance(userId) {
+  const instance = instances.get(userId)
+  if (!instance) return
+  instances.delete(userId)
+  usedPorts.delete(instance.port)
+  instance.child.kill('SIGTERM')
+  setTimeout(() => {
+    try { instance.child.kill('SIGKILL') } catch { /* уже умер */ }
+  }, 10_000).unref()
+}
+
+// Периодический сборщик простоя и протухших кук
+setInterval(() => {
+  const now = Date.now()
+  for (const instance of [...instances.values()]) {
+    if (now - instance.lastActivity > IDLE_TTL_MS) {
+      log('idle TTL reached for', instance.userId)
+      void stopInstance(instance.userId)
+    }
+  }
+  for (const [id, s] of sessions) {
+    if (s.expiresAt < now) sessions.delete(id)
+  }
+}, 60_000).unref()
+
+// ── Прокси ─────────────────────────────────────────────────────────────────
+
+function stripDispatcherCookie(headers) {
+  if (typeof headers.cookie === 'string') {
+    headers.cookie = headers.cookie
+      .split(';')
+      .map((c) => c.trim())
+      .filter((c) => c && !c.startsWith(`${COOKIE_NAME}=`))
+      .join('; ')
+  }
+  return headers
+}
+
+function proxyTo(instance, req, res, targetPath) {
+  const headers = stripDispatcherCookie({ ...req.headers })
+  delete headers.host
+  const target = http.request(
+    { host: '127.0.0.1', port: instance.port, path: targetPath, method: req.method, headers },
+    (upRes) => {
+      res.writeHead(upRes.statusCode || 502, upRes.headers)
+      upRes.pipe(res)
+    }
+  )
+  target.on('error', (err) => {
+    warn('proxy error for', instance.userId, err.message)
+    if (!res.headersSent) res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' })
+    res.end('terminal instance unavailable')
+  })
+  req.pipe(target)
+}
+
+function waitingPage(res) {
+  res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+  res.end(`<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>ИИ хедж-фонд</title>
+<meta http-equiv="refresh" content="3"><style>body{background:#0b0f14;color:#dbe4ee;font-family:system-ui;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0}</style></head>
+<body><div style="text-align:center"><div style="font-size:18px;margin-bottom:8px">Запускаем ваш терминал…</div>
+<div style="color:#7d8fa3;font-size:13px">Персональный контур создаётся, это займёт несколько секунд. Страница обновится сама.</div></div></body></html>`)
+}
+
+function unauthorized(res) {
+  res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' })
+  res.end('401 — откройте терминал из PULSE (кнопка «Открыть терминал» на странице «ИИ хедж-фонд»)')
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`)
+
+    if (url.pathname === '/healthz') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, instances: instances.size }))
+      return
+    }
+
+    // SSO-вход: /?launch=<jwt>
+    const launch = url.searchParams.get('launch')
+    if (launch) {
+      const claims = verifyLaunchJwt(launch)
+      if (!claims) {
+        res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' })
+        res.end('401 — недействительный или просроченный launch-токен')
+        return
+      }
+      try {
+        const instance = await startInstance(claims.sub)
+        const sid = createSession(claims.sub)
+        res.writeHead(302, {
+          'set-cookie': `${COOKIE_NAME}=${sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(COOKIE_TTL_MS / 1000)}`,
+          location: `/?token=${encodeURIComponent(instance.token || '')}`,
+        })
+        res.end()
+      } catch (err) {
+        warn('startInstance failed:', err && err.message)
+        res.writeHead(503, { 'content-type': 'text/plain; charset=utf-8' })
+        res.end('503 — не удалось запустить терминал, попробуйте ещё раз')
+      }
+      return
+    }
+
+    const userId = sessionUser(req)
+    if (!userId) {
+      unauthorized(res)
+      return
+    }
+
+    let instance = instances.get(userId)
+    if (!instance) {
+      // Инстанс убит по TTL — пересоздаём (кука жива)
+      try {
+        instance = await startInstance(userId)
+      } catch (err) {
+        warn('restart failed:', err && err.message)
+        res.writeHead(503, { 'content-type': 'text/plain; charset=utf-8' })
+        res.end('503 — не удалось перезапустить терминал')
+        return
+      }
+    }
+    instance.lastActivity = Date.now()
+
+    if (!instance.ready) {
+      waitingPage(res)
+      return
+    }
+
+    url.searchParams.delete('launch')
+    proxyTo(instance, req, res, url.pathname + url.search)
+  } catch (err) {
+    warn('unhandled:', err && err.message)
+    if (!res.headersSent) res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' })
+    res.end('500')
+  }
+})
+
+// WebSocket-апгрейд: туннелируем сырые сокеты в инстанс
+server.on('upgrade', (req, socket, head) => {
+  const userId = sessionUser(req)
+  if (!userId) {
+    socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n')
+    socket.destroy()
+    return
+  }
+  const instance = instances.get(userId)
+  if (!instance || !instance.ready) {
+    socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n')
+    socket.destroy()
+    return
+  }
+  instance.lastActivity = Date.now()
+  const headers = stripDispatcherCookie({ ...req.headers, host: `127.0.0.1:${instance.port}` })
+  const target = http.request({ host: '127.0.0.1', port: instance.port, path: req.url, method: req.method, headers })
+  target.on('upgrade', (upRes, upSocket, upHead) => {
+    socket.write(`HTTP/1.1 ${upRes.statusCode || 101} ${upRes.statusMessage || 'Switching Protocols'}\r\n`)
+    for (const [k, v] of Object.entries(upRes.headers)) {
+      if (v !== undefined) socket.write(`${k}: ${v}\r\n`)
+    }
+    socket.write('\r\n')
+    if (upHead && upHead.length) socket.write(upHead)
+    socket.pipe(upSocket).pipe(socket)
+  })
+  target.on('error', () => socket.destroy())
+  target.end()
+  void head
+})
+
+server.listen(LISTEN_PORT, LISTEN_HOST, () => {
+  log(`listening on ${LISTEN_HOST}:${LISTEN_PORT}`)
+  log(`users root: ${USERS_ROOT}, template: ${TEMPLATE_HOME}, profile: ${PROFILE}`)
+  log(`sso secret: ${SSO_SECRET ? 'configured' : 'MISSING — /?launch will 401'}`)
+})

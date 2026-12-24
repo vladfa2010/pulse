@@ -142,6 +142,9 @@ export async function ensureDefaultSubscriptions(userId: string): Promise<void> 
     { product: 'lesson_expansion', channel: 'telegram', enabled: true },
     { product: 'lesson_expansion', channel: 'email', enabled: true },
     { product: 'lesson_expansion', channel: 'push', enabled: true },
+    // ТЗ-284: отчёты ИИ хедж-фонда — push + Telegram по готовности
+    { product: 'hedge_fund', channel: 'telegram', enabled: true },
+    { product: 'hedge_fund', channel: 'push', enabled: true },
   ];
 
   for (const d of defaults) {

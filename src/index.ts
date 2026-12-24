@@ -51,6 +51,7 @@ import adminRadioCacheRoutes from './routes/adminRadioCache'; // ТЗ-65
 import adminLegacyRoutes from './routes/adminLegacy';
 import marketRoutes from './routes/market';
 import marketPublicRoutes from './routes/marketPublic';
+import hedgeFundReportsRoutes from './routes/hedgeFundReports';
 import marketDialogRoutes from './routes/marketDialog';
 import { logRadioPodcastConfig } from './services/radioPodcast';
 import publicStatsRoutes from './routes/publicStats';
@@ -3607,6 +3608,7 @@ app.use('/api/news', newsRoutes);       // GET /api/news, /api/news/:tag (дол
 app.use('/api/news', factCheckRoutes);  // POST/GET /api/news/:id/fact-check
 app.use('/api/fact-check', factCheckRequestsRoutes); // Ad-hoc фактчекинг (TZ_FACTCHECK_PAGE v1.3)
 app.use('/api/market', marketPublicRoutes); // Public market data: /api/market/news-chart (TZ-3)
+app.use('/api/hedge-fund', hedgeFundReportsRoutes); // ТЗ-284: отчёты/сессии терминала «ИИ хедж-фонд»
 app.use('/api/market', marketDialogRoutes); // GET /api/market/market-dialog — диалог сводки host+guest (ТЗ-57)
 app.use('/api/public', publicStatsRoutes); // GET /api/public/efficiency — публичный «Объём информации» (ТЗ-56)
 app.use('/api/news_heatmap', newsHeatmapRoutes); // News heatmap (TZ 11.11)
@@ -4786,6 +4788,9 @@ async function start() {
         ? `UPDATE subscription_plans SET features = json_set(features, '$.ai_fund', json('true')), updated_at = datetime('now') WHERE id IN ('premium', 'club') AND json_extract(features, '$.ai_fund') IS NULL`
         : `UPDATE subscription_plans SET features = features || '{"ai_fund":true}'::jsonb, updated_at = ${_SQL_NOW} WHERE id IN ('premium', 'club') AND features->>'ai_fund' IS NULL`,
       name: 'subscription_plans_ai_fund' },
+    // ТЗ-284: отчёты и сессии терминала «ИИ хедж-фонд» (запись — сервисный токен, чтение — владелец)
+    { sql: `CREATE TABLE IF NOT EXISTS hedge_fund_reports (id ${USE_SQLITE ? 'TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(16))))' : 'UUID PRIMARY KEY DEFAULT uuid_generate_v4()'}, user_id ${USE_SQLITE ? 'TEXT' : 'UUID'} REFERENCES users(id) ON DELETE SET NULL, session_id VARCHAR(64) NOT NULL UNIQUE, status TEXT NOT NULL DEFAULT 'running', summary TEXT NOT NULL DEFAULT '', payload ${USE_SQLITE ? 'TEXT' : 'JSONB'} NOT NULL DEFAULT ${USE_SQLITE ? `'{}'` : `'{}'` + '::jsonb'}, created_at ${USE_SQLITE ? 'TEXT' : 'TIMESTAMPTZ'} DEFAULT ${_SQL_NOW}, updated_at ${USE_SQLITE ? 'TEXT' : 'TIMESTAMPTZ'} DEFAULT ${_SQL_NOW})`, name: 'hedge_fund_reports' },
+    { sql: `CREATE INDEX IF NOT EXISTS idx_hedge_fund_reports_user_created ON hedge_fund_reports(user_id, created_at DESC)`, name: 'idx_hedge_fund_reports_user_created' },
     // ТЗ-209: многоразовые шеринговые ссылки на результат фактчека (TTL 7 дней, без сгорания)
     { sql: `CREATE TABLE IF NOT EXISTS fact_check_shares (id ${USE_SQLITE ? 'TEXT PRIMARY KEY' : 'UUID PRIMARY KEY DEFAULT uuid_generate_v4()'}, token VARCHAR(64) NOT NULL UNIQUE, news_id ${USE_SQLITE ? 'TEXT' : 'UUID'} NOT NULL REFERENCES news(id) ON DELETE CASCADE, owner_user_id ${USE_SQLITE ? 'TEXT' : 'UUID'} NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at ${USE_SQLITE ? 'TEXT' : 'TIMESTAMPTZ'} NOT NULL, created_at ${USE_SQLITE ? 'TEXT' : 'TIMESTAMPTZ'} DEFAULT ${_SQL_NOW})`, name: 'fact_check_shares' },
     { sql: `CREATE INDEX IF NOT EXISTS idx_fc_shares_owner_exp ON fact_check_shares(owner_user_id, expires_at)`, name: 'idx_fc_shares_owner_exp' },
