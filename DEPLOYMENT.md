@@ -488,16 +488,29 @@ pnpm 11.9, изоляция от стека PULSE). Полная докумен�
   работает; десктопный автоапдейтер в серверном контейнере не используется).
   Сборка тяжёлая (~8 мин при кэше install, полная ~15+ мин): серийно, swap 4 ГБ
   (на хосте есть постоянно).
-- **Запуск**: `docker run -d --name pulse-terminal --restart unless-stopped
-  -p 127.0.0.1:8888:8888 -v /opt/dsh-trading:/opt/dsh-trading pulse-terminal:latest`.
+- **Запуск**: `docker run -d --name pulse-terminal --restart always
+  --network host -v /opt/dsh-trading:/opt/dsh-trading pulse-terminal:latest`.
+  ⚠️ **`--network host` обязателен**: DSH web-хост принимает соединения только
+  с локальным адресом 127.0.0.1 — через `-p 127.0.0.1:8888:8888` (docker-proxy,
+  пакеты приходят на eth0 контейнера) сервер молча рвёт TCP. При `--network host`
+  терминал биндится на loopback хоста напрямую, порт снаружи всё равно закрыт.
+  ⚠️ **`--restart always`** (не unless-stopped): в Docker 29 `docker kill` не
+  триггерит рестарт-политики, а критерий ТЗ-281 — «kill -9 → автоподъём»;
+  краш PID 1 изнутри подтвердить не удалось (ограничения runtime), политика
+  проверена через inspect.
   Entrypoint (`deploy/docker-entrypoint.sh`): идемпотентная синхронизация
   overrides + `dsh --profile trading-web --port 8888 --no-open`.
   **Первичное развёртывание профиля** — разово setup-контейнером
-  (`dsh plugin --profile trading-web add @dshtrading/...` → вставка
+  (`docker run --rm --entrypoint bash ... bash /opt/dsh-setup-profile.sh`):
+  `dsh plugin --profile trading-web add @dshtrading/...` → вставка
   `@deepseek-ai/dsh-web-app` в bundles → `sync-profile-overrides.mjs` →
-  `refresh-profile.sh --host-root /usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai`),
-  см. `docs/hedge-fund.md` §6. CLI-инсталл `dsh plugin install` зависает по
-  нотам форка (2026-10-21) — refresh ходит прямым `pnpm install` в каталоге профиля.
+  `refresh-profile.sh --host-root /usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai`,
+  см. `docs/hedge-fund.md` §6. Известные грабли (зафиксированы 24.12.2026):
+  ① CLI `dsh plugin install` зависает по нотам форка (2026-10-21) — refresh
+  ходит прямым `pnpm install` в каталоге профиля; ② в шаблоне профиля из коробки
+  зашиты macOS-пути `/opt/homebrew/...` в pnpm-workspace.yaml — перед refresh
+  sed-заменить на `/usr/local/lib/node_modules/...` (8 путей), иначе preflight
+  падает на «мёртвых путях».
 - **Caddy** (тот же `deploy/Caddyfile`, коммит `64d95b4`): `terminal.pulse.inside-trade.ru`
   → `127.0.0.1:8888`, TLS авто; **basic-auth на весь хост** (логин `terminal`,
   пароль в `.vps-credentials`); **блок `/dshtrading/api*` → 403**.

@@ -1,6 +1,6 @@
 # ИИ хедж-фонд — интеграция терминала dsh-trading
 
-> **Дата:** 2026-12-24 · **Статус:** Этап 1 (ТЗ-280 задеплоен, ТЗ-281 развёртывается) · терминал внутренний контур, юзерам закрыт
+> **Дата:** 2026-12-24 · **Статус:** Этап 1 — терминал **поднят на прод-VDS** (GUI отвечает, 401 без токена), внутренний контур, юзерам закрыт. Ожидают: DNS-запись (владелец), новый ключ DeepSeek (владелец), ТЗ-282 (RU-коннектор), ТЗ-284 (изоляция per-user).
 > **Спеки:** `ТЗ-280-282-пакет-ии-хедж-фонд_2026-12-24/` (ТЗ-280 — швы PULSE, ТЗ-281 — развёртывание терминала, ТЗ-282 — RU-коннектор, ТЗ-284 — изоляция per-user / отчёты / уведомления / история)
 > **Код терминала:** форк `zhu1090093659/dsh-trading`, пин `d0eea95` (мёртвая линия, обновлений не будет), архив `integration-dsh-trading-pulse.zip`
 
@@ -76,12 +76,16 @@ docker build -t pulse-terminal:latest /opt/dsh-build
 #   file-lock для root не работает; пакет — десктопный автоапдейтер, в
 #   серверном контейнере не используется).
 
-# Запуск (контейнер)
-docker run -d --name pulse-terminal --restart unless-stopped \
-  -p 127.0.0.1:8888:8888 \
+# Запуск (контейнер). --network host ОБЯЗАТЕЛЕН: DSH web-хост принимает только
+# loopback-соединения (через -p/docker-proxy пакеты идут на eth0 — TCP рвётся).
+# --restart always: docker kill в Docker 29 не триггерит рестарт-политики.
+docker run -d --name pulse-terminal --restart always \
+  --network host \
   -v /opt/dsh-trading:/opt/dsh-trading \
   pulse-terminal:latest
 # entrypoint: dsh --profile trading-web --port 8888 --no-open
+# Проверка: curl http://127.0.0.1:8888/ → 401; с токеном из docker logs (строка
+# «dsh web: http://127.0.0.1:8888/?token=…») → 303 → 200 (шелл «DeepSeek Harness»)
 
 # Журналы / состояние
 docker logs -f pulse-terminal
