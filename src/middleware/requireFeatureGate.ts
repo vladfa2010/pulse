@@ -17,7 +17,12 @@
 
 import type { Response, NextFunction } from 'express';
 import type { AuthRequest } from './auth';
-import { hasFeature, getActivePlans } from '../services/subscription';
+import { hasFeature, getActivePlans, getUserSubscription, getPlanById } from '../services/subscription';
+
+// ТЗ-284 (аудит ИБ L-8): фичи платного контура не могут жить на free-плане —
+// plan_level 0 не требует активной подписки, и ошибочная отметка в free открыла
+// бы фичу всем залогиненным. Список — явный, расширять при добавлении платных фич.
+const PAID_GATED_FEATURES = new Set(['ai_fund']);
 
 export function requireFeatureGate(featureId: string, label: string = featureId) {
   return async function requireFeatureGateMiddleware(
@@ -32,6 +37,20 @@ export function requireFeatureGate(featureId: string, label: string = featureId)
     }
 
     if (await hasFeature(userId, featureId)) {
+      if (PAID_GATED_FEATURES.has(featureId)) {
+        const sub = await getUserSubscription(userId);
+        const plan = await getPlanById(sub.plan);
+        if ((plan?.plan_level ?? 0) < 1) {
+          const eligible = (await getActivePlans()).filter((p) => p.features?.[featureId] === true && (p.plan_level ?? 0) > 0);
+          res.status(403).json({
+            error: `${label} доступен на тарифах: ${eligible.map((p) => p.name).join(', ')}`,
+            upgrade_required: true,
+            min_plan: eligible[0]?.id ?? null,
+            min_price: eligible[0]?.price ?? null,
+          });
+          return;
+        }
+      }
       next();
       return;
     }

@@ -56,6 +56,13 @@ const PULSE_SESSIONS_URL = process.env.PULSE_SESSIONS_URL || `${PULSE_API}/api/h
 const COOKIE_NAME = 'pt_user'
 // M-1 (аудит ИБ): кука 60 мин — окно доступа после отзыва подписки сжато с 12 ч
 const COOKIE_TTL_MS = 60 * 60 * 1000
+// M-4 (аудит ИБ): инстансы юзеров работают от отдельного uid/gid — их процессы
+// не читают /proc/environ диспетчера (root) и не трогают чужие дома.
+const INSTANCE_UID = Number(process.env.DISPATCHER_INSTANCE_UID || 1001)
+const INSTANCE_GID = Number(process.env.DISPATCHER_INSTANCE_GID || 1001)
+// L-1 (аудит ИБ): per-user rate-limit на /?launch (окно 10 мин)
+const LAUNCH_WINDOW_MS = 10 * 60 * 1000
+const LAUNCH_MAX_PER_WINDOW = 5
 
 const log = (...args) => console.log('[dispatcher]', new Date().toISOString(), ...args)
 const warn = (...args) => console.warn('[dispatcher]', new Date().toISOString(), 'WARN', ...args)
@@ -124,6 +131,22 @@ function readBody(req) {
     req.on('end', () => resolve(Buffer.concat(chunks)))
     req.on('error', () => resolve(Buffer.alloc(0)))
   })
+}
+
+/** Рекурсивный chown дома на uid инстансов. Symlink'и — только lchown (иначе
+ * chownSync последовал бы по ссылке в /app/packages и менял владельца репо). */
+function chownTree(dir, uid, gid) {
+  let entries
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch { return }
+  for (const entry of entries) {
+    const p = path.join(dir, entry.name)
+    try {
+      if (entry.isSymbolicLink()) { fs.lchownSync(p, uid, gid); continue }
+      if (entry.isDirectory()) { chownTree(p, uid, gid); fs.chownSync(p, uid, gid); continue }
+      fs.chownSync(p, uid, gid)
+    } catch { /* best effort */ }
+  }
+  try { fs.chownSync(dir, uid, gid) } catch { /* ok */ }
 }
 
 // ── Сервисный токен PULSE (для POST /sessions и egress) ────────────────────
@@ -229,6 +252,7 @@ const instances = new Map()
 const usedPorts = new Set()
 const inflight = new Map() // per-user promise-лок против гонки параллельных launch (M-3)
 const usedJtis = new Map() // одноразовость launch-JWT (M-5): jti → expiresAt
+const launchHits = new Map() // L-1: userId → [timestamps]
 
 function allocPort() {
   for (let p = PORT_BASE; p <= PORT_MAX; p += 1) {
@@ -251,12 +275,16 @@ function ensureUserHome(userId) {
   if (fs.existsSync(path.join(home, 'profiles', PROFILE))) return
   fs.mkdirSync(path.dirname(home), { recursive: true })
   fs.cpSync(TEMPLATE_HOME, home, { recursive: true })
+  chownTree(home, INSTANCE_UID, INSTANCE_GID)
   // M-3: файл кредов пишем ВСЕГДА (svc-креды template подменяются безусловно)
   const dsk = deepSeekKey()
   const credContent = dsk
     ? `version: 1\nrefs:\n  # Только LLM-ключ. PULSE-сервисный токен НЕ выдаётся (egress-прокси диспетчера).\n  DEEPSEEK_API_KEY: "${dsk}"\n`
     : 'version: 1\nrefs: {}\n'
-  fs.writeFileSync(path.join(home, '.credentials.yaml'), credContent, { mode: 0o600 })
+  const credPath = path.join(home, '.credentials.yaml')
+  fs.writeFileSync(credPath, credContent, { mode: 0o600 })
+  // файл пишет root (диспетчер) — отдаём владение uid инстансов, иначе dsh не прочитает
+  try { fs.chownSync(credPath, INSTANCE_UID, INSTANCE_GID) } catch { /* ok */ }
   try { fs.chmodSync(home, 0o700) } catch { /* best effort */ }
   log('home cloned for', userId)
 }
@@ -316,6 +344,8 @@ async function startInstanceInner(userId) {
   const child = spawn(DSH_BIN, ['--profile', PROFILE, '--port', String(port), '--no-open'], {
     env: childEnv,
     stdio: ['ignore', 'pipe', 'pipe'],
+    uid: INSTANCE_UID,
+    gid: INSTANCE_GID,
   })
 
   const instance = {
@@ -406,6 +436,25 @@ async function stopInstance(userId) {
   }, 10_000).unref()
 }
 
+// M-1: периодическая перепроверка тарифа ai_fund активных сессий (окно ≤10 мин)
+setInterval(async () => {
+  const token = serviceToken()
+  if (!token || instances.size === 0) return
+  for (const userId of [...instances.keys()]) {
+    try {
+      const res = await fetch(`${PULSE_API}/api/hedge-fund/user-feature?user_id=${encodeURIComponent(userId)}`, {
+        headers: { authorization: `Bearer ${token}` },
+      })
+      const data = await res.json().catch(() => ({}))
+      if (res.ok && data.ai_fund === false) {
+        warn('tariff revoked for', userId, '— killing session + instance')
+        for (const [sid, s2] of sessions) if (s2.userId === userId) sessions.delete(sid)
+        await stopInstance(userId)
+      }
+    } catch { /* сеть недоступна — пропускаем цикл */ }
+  }
+}, 10 * 60 * 1000).unref()
+
 // Периодический сборщик простоя, протухших кук и использованных jti
 setInterval(() => {
   const now = Date.now()
@@ -420,6 +469,11 @@ setInterval(() => {
   }
   for (const [jti, exp] of usedJtis) {
     if (exp < now) usedJtis.delete(jti)
+  }
+  for (const [uid2, arr] of launchHits) {
+    const fresh = arr.filter((t) => now - t < LAUNCH_WINDOW_MS)
+    if (fresh.length === 0) launchHits.delete(uid2)
+    else launchHits.set(uid2, fresh)
   }
 }, 60_000).unref()
 
@@ -497,6 +551,16 @@ const server = http.createServer(async (req, res) => {
         res.end('401 — недействительный или просроченный launch-токен')
         return
       }
+      // L-1: per-user rate-limit на launch
+      const nowHit = Date.now()
+      const hits = (launchHits.get(claims.sub) || []).filter((t) => nowHit - t < LAUNCH_WINDOW_MS)
+      if (hits.length >= LAUNCH_MAX_PER_WINDOW) {
+        res.writeHead(429, { 'content-type': 'text/plain; charset=utf-8' })
+        res.end('429 — слишком много запусков, попробуйте позже')
+        return
+      }
+      hits.push(nowHit)
+      launchHits.set(claims.sub, hits)
       try {
         const instance = await startInstance(claims.sub)
         const sid = createSession(claims.sub)
@@ -592,6 +656,7 @@ server.listen(LISTEN_PORT, LISTEN_HOST, () => {
       const home = path.join(USERS_ROOT, entry)
       const cred = path.join(home, '.credentials.yaml')
       try { fs.chmodSync(home, 0o700) } catch { /* ok */ }
+      try { chownTree(home, INSTANCE_UID, INSTANCE_GID) } catch { /* ok */ }
       if (fs.existsSync(cred)) {
         const raw = fs.readFileSync(cred, 'utf8')
         if (raw.includes('PULSE_API_TOKEN')) {
@@ -600,6 +665,7 @@ server.listen(LISTEN_PORT, LISTEN_HOST, () => {
             ? `version: 1\nrefs:\n  # Только LLM-ключ. PULSE-сервисный токен НЕ выдаётся (egress-прокси диспетчера).\n  DEEPSEEK_API_KEY: "${dsk}"\n`
             : 'version: 1\nrefs: {}\n'
           fs.writeFileSync(cred, next, { mode: 0o600 })
+          try { fs.chownSync(cred, INSTANCE_UID, INSTANCE_GID) } catch { /* ok */ }
           log('scrubbed svc credentials from home', entry)
         }
       }

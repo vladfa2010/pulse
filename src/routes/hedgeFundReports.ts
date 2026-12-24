@@ -16,6 +16,7 @@ import crypto from 'crypto';
 import { query } from '../config/db';
 import { authMiddleware, type AuthRequest } from '../middleware/auth';
 import { requireFeatureGate } from '../middleware/requireFeatureGate';
+import { hasFeature } from '../services/subscription';
 import { sendHedgeFundNotifications } from '../services/hedgeFundNotifications';
 
 const router = Router();
@@ -185,6 +186,23 @@ router.get('/launch-token', authMiddleware, requireFeatureGate('ai_fund', 'ИИ 
     return res.json({ url: `${TERMINAL_URL}/?launch=${token}`, token, expires_in: SSO_TTL_SEC });
   } catch (err: any) {
     console.error('[HedgeFundReports] GET /launch-token failed:', err.message);
+    return res.status(500).json({ error: 'internal error' });
+  }
+});
+
+// ── GET /user-feature (сервисный токен) — поллинг тарифа диспетчером ────────
+// ТЗ-284 (аудит ИБ M-1): диспетчер периодически перепроверяет фичу ai_fund у
+// активных сессий и гасит инстанс при отзыве подписки (окно ≤ интервала поллинга).
+router.get('/user-feature', authMiddleware, requireServiceToken, async (req: AuthRequest, res) => {
+  try {
+    const userId = typeof req.query.user_id === 'string' ? req.query.user_id.trim() : '';
+    if (!userId) {
+      return res.status(400).json({ error: 'user_id is required' });
+    }
+    const has = await hasFeature(userId, 'ai_fund');
+    return res.json({ user_id: userId, ai_fund: has });
+  } catch (err: any) {
+    console.error('[HedgeFundReports] GET /user-feature failed:', err.message);
     return res.status(500).json({ error: 'internal error' });
   }
 });

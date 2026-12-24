@@ -28,6 +28,8 @@
  */
 
 import axios from 'axios';
+import { isIP } from 'node:net';
+import { lookup as dnsLookup } from 'node:dns';
 import crypto from 'crypto';
 import { query } from '../config/db';
 import { nowSql } from '../utils/nowSql';
@@ -105,11 +107,83 @@ function stripTags(html: string): string {
  * axios GET: timeout 20s, до 3 МБ, браузерный UA.
  * Заголовок: og:title → <title>. Текст: абзацы <p> ≥ 40 символов,
  * fallback — текст <body>. Минимум 100 символов, иначе ошибка.
+ *
+ * ТЗ-284 (аудит ИБ M-2, SSRF): backend-контейнер живёт в одной bridge-сети
+ * с терминалом/БД, поэтому fetch пользовательских URL — только на публичные
+ * адреса: IP-литералы и результаты DNS проверяются до запроса, а lookup
+ * перехватывается, чтобы каждое новое соединение (включая редиректы)
+ * перепроверяло адрес (защита от DNS-rebind).
  */
+const PRIVATE_IPV4 = [/^(0|127|10)\./, /^192\.168\./, /^169\.254\./, /^172\.(1[6-9]|2\d|3[01])\./, /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./, /^198\.(1[89])\./, /^224\./, /^240\./]
+const PRIVATE_IPV6 = [/^::$/, /^::1$/, /^fe80/i, /^fe[cd]/i, /^fc/i, /^fd/i, /^ff/i]
+
+function isPrivateAddress(address: string): boolean {
+  if (isIP(address) === 6) {
+    const norm = address.toLowerCase().replace(/^0+/, '').replace(/^:0+/, '::')
+    return PRIVATE_IPV6.some((r) => r.test(address.toLowerCase())) || address.toLowerCase().startsWith('::ffff:127.') || address.toLowerCase().startsWith('::ffff:10.')
+  }
+  const v4 = address.toLowerCase().startsWith('::ffff:') ? address.slice(7) : address
+  return PRIVATE_IPV4.some((r) => r.test(v4))
+}
+
+/** Проверка исходного URL: схема + (для хоста-IP — диапазоны; для домена — все DNS-ответы). */
+async function assertPublicUrl(raw: string): Promise<void> {
+  let parsed: URL
+  try {
+    parsed = new URL(raw)
+  } catch {
+    throw new Error('Некорректный URL')
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Поддерживаются только http:// и https:// ссылки')
+  }
+  const host = parsed.hostname.replace(/^\[|\]$/g, '')
+  if (isIP(host)) {
+    if (isPrivateAddress(host)) throw new Error('Ссылка на приватный адрес недопустима')
+    return
+  }
+  const { promisify } = await import('node:util')
+  const lookupAsync = promisify(dnsLookup)
+  const results = await lookupAsync(host, { all: true } as any)
+  if (results.length === 0) throw new Error('Домен не резолвится')
+  for (const r of results as unknown as Array<{ address: string }>) {
+    if (isPrivateAddress(r.address)) throw new Error('Домен указывает на приватный адрес')
+  }
+}
+
+/** lookup для axios: повторная проверка каждого соединения (редиректы, rebinding). */
+function guardedLookup(hostname: string, options: any, callback: any) {
+  dnsLookup(hostname, options, (err: any, address: any, family: any) => {
+    if (err) return callback(err)
+    const list = Array.isArray(address) ? address : [{ address, family }]
+    for (const entry of list) {
+      if (entry && isPrivateAddress(entry.address)) {
+        return callback(new Error('Private address blocked'))
+      }
+    }
+    callback(null, address, family)
+  })
+}
+
 export async function extractFromUrl(url: string): Promise<ExtractedContent> {
+  await assertPublicUrl(url);
   const response = await axios.get(url, {
     timeout: 20000,
     maxContentLength: 3 * 1024 * 1024,
+    maxRedirects: 3,
+    lookup: guardedLookup as any,
+    beforeRedirect: (options: any) => {
+      // axios передаёт уже собранный options следующего хопа — перепроверяем схему/хост
+      try {
+        const next = new URL(options.href || options.path || '')
+        if (next.protocol !== 'http:' && next.protocol !== 'https:') {
+          throw new Error('Некорректный редирект')
+        }
+      } catch (err: any) {
+        if (err?.message === 'Некорректный редирект') throw err
+        // относительные Location — axios разрешает сам, guardedLookup закроет приватные
+      }
+    },
     responseType: 'text',
     transformResponse: [(data) => data], // не даём axios парсить JSON
     headers: {
