@@ -49,6 +49,7 @@ const PORT_MAX = Number(process.env.DISPATCHER_PORT_MAX || 18050)
 const IDLE_TTL_MS = Number(process.env.DISPATCHER_IDLE_TTL_MS || 15 * 60 * 1000)
 const MAX_INSTANCES = Number(process.env.DISPATCHER_MAX_INSTANCES || 6)
 const SPAWN_TIMEOUT_MS = Number(process.env.DISPATCHER_SPAWN_TIMEOUT_MS || 60_000)
+const UI_READY_TIMEOUT_MS = Number(process.env.DISPATCHER_UI_READY_TIMEOUT_MS || 30_000)
 const PULSE_API = (process.env.PULSE_API_URL || 'https://pulse.inside-trade.ru').replace(/\/$/, '')
 const PULSE_TOKEN_PATH = process.env.PULSE_TOKEN_PATH || '/opt/dsh-trading/.credentials.yaml'
 const PULSE_SESSIONS_URL = process.env.PULSE_SESSIONS_URL || `${PULSE_API}/api/hedge-fund/sessions`
@@ -331,11 +332,49 @@ async function startInstanceInner(userId) {
   // Ждём бут-токен (Web-хост dsh слушает loopback)
   const deadline = Date.now() + SPAWN_TIMEOUT_MS
   while (Date.now() < deadline) {
-    if (instance.ready) return instance
+    if (instance.ready) break
     await new Promise((r) => setTimeout(r, 250))
   }
-  await stopInstance(userId)
-  throw new Error('instance spawn timeout')
+  if (!instance.ready) {
+    await stopInstance(userId)
+    throw new Error('instance spawn timeout')
+  }
+  // Готовность UI: index должен содержать script-тег client-modules (иначе GUI
+  // падает с «Failed to load plugins» — гонка композиции плагинов на первом буте
+  // свежего дома). Поллим до UI_READY_TIMEOUT_MS; не дождались — инстанс всё же
+  // отдаём (ошибка видна в GUI и лечится рефрешем), но в логе пометка.
+  const uiDeadline = Date.now() + UI_READY_TIMEOUT_MS
+  let uiOk = false
+  while (Date.now() < uiDeadline) {
+    uiOk = await probeUiReady(port, instance.token)
+    if (uiOk) break
+    await new Promise((r) => setTimeout(r, 1000))
+  }
+  log('ui ready for', userId, '=', uiOk)
+  return instance
+}
+
+/** index инстанса с бут-токеном: есть ли script-тег клиент-модулей. */
+async function probeUiReady(port, token) {
+  const jar = new Map()
+  const get = (path) => new Promise((resolve) => {
+    const req = http.get({ host: '127.0.0.1', port, path, headers: { cookie: [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ') }, timeout: 4000 }, (res) => {
+      for (const sc of res.headers['set-cookie'] || []) {
+        const [pair] = sc.split(';'); const i = pair.indexOf('='); jar.set(pair.slice(0, i).trim(), pair.slice(i + 1).trim())
+      }
+      let body = ''; res.on('data', (c) => (body += c)); res.on('end', () => resolve({ status: res.statusCode, body }))
+    })
+    req.on('timeout', () => { req.destroy(); resolve(null) })
+    req.on('error', () => resolve(null))
+  })
+  try {
+    const first = await get(`/?token=${token}`)
+    if (!first) return false
+    const second = await get('/')
+    return Boolean(second && second.body.includes('dsh-client-modules/client.js'))
+  } catch {
+    return false
+  }
 }
 
 async function stopInstance(userId) {
