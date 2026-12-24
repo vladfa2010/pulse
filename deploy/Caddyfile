@@ -179,12 +179,11 @@ pulse.inside-trade.ru {
 }
 
 # ТЗ-281: терминал «ИИ хедж-фонд» (контейнер pulse-terminal, 127.0.0.1:8888).
-# Внутренний контур до изоляции per-user (ТЗ-284): basic-auth на весь хост.
-# Публичный HTTP-мост bot-api закрыт блоком пути (403). TLS — автоматически.
+# ТЗ-284: изоляция per-user + SSO-вход у диспетчера (/?launch=<jwt> или кука
+# pt_user; без них — 401). basic-auth внутреннего контура снят — иначе браузер
+# пользователя спрашивал бы отдельный пароль перед SSO. Публичный HTTP-мост
+# bot-api закрыт блоком пути (403). TLS — автоматически.
 terminal.pulse.inside-trade.ru {
-	basic_auth {
-		terminal $2a$14$HBLKA1I/R/4URk/XxgPU9ekeFs92YSWjAWIMNd.FUeeoR0RdYBtrC
-	}
 	handle /dshtrading/api* {
 		respond 403
 	}
