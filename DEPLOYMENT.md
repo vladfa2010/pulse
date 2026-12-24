@@ -468,37 +468,52 @@ docker restart pulse-backend
 └── dump.sql.gz          # дамп БД от миграции с Render (2026-09-02, 56 МБ)
 ```
 
-### Контейнер терминала «ИИ хедж-фонд» (ТЗ-281, с 12.2026)
+### Контейнер терминала «ИИ хедж-фонд» (ТЗ-281, развёрнут 24.12.2026)
 
 Автономный блок dsh-trading (ИИ-агенты фонда, dry-run по умолчанию) — отдельный
-Docker-контейнер на этом же VPS (чужой рантайм: Node ≥24.9 + pnpm 11, изоляция
-от стека PULSE обязательна). Полная спека — `ТЗ-280-282-пакет-ии-хедж-фонд_2026-12-24/`
-(ТЗ-281 — развёртывание, ТЗ-282 — RU-коннектор, ТЗ-284 — изоляция per-user).
+Docker-контейнер `pulse-terminal` на этом же VPS (чужой рантайм: Node 24.24 +
+pnpm 11.9, изоляция от стека PULSE). Полная документация контура — **`docs/hedge-fund.md`**;
+спеки — `ТЗ-280-282-пакет-ии-хедж-фонд_2026-12-24/`.
 
-- **Образ**: `node:24-bookworm-slim`; DSH-хост `@deepseek-ai/dsh@0.2.2-rc.1` и
-  когорта — только из vendor-стора (`/opt/dsh-trading/vendor/`, мёртвая линия,
-  обновлений не будет). Сборка `pnpm install --frozen-lockfile && pnpm build`
-  (62 пакета; на время сборки — swap 2–4 ГБ, ночью). Повторная сборка на чистой
-  машине без npmjs — критерий воспроизводимости.
-- **Запуск**: `dsh-trading --profile trading-web --no-open`, порт **8888 только
-  на 127.0.0.1**, restart-policy unless-stopped. Код терминала не правится —
-  только конфигурация профиля и `.credentials.yaml`.
-- **Caddy** (тот же `deploy/Caddyfile`): `terminal.pulse.inside-trade.ru` →
-  `127.0.0.1:8888`, TLS авто; **basic-auth на весь хост** (внутренний контур) и
-  **блок пути `/dshtrading/api`** (403/404) — публичный HTTP-мост bot-api
-  закрывается конфигом.
-- **Секреты**: `.credentials.yaml` в `$DSH_HOME` (chmod 600): `DEEPSEEK_API_KEY`
-  (новый, ротация обязательна) и `PULSE_API_TOKEN` — сервисный JWT PULSE
-  (долгоживущий, базовые настройки JWT, учётка не-админ с тарифом club; см.
-  ТЗ-280 §5.5). При ротации `JWT_SECRET` PULSE токен перевыпускается.
-- **PULSE-швы (ТЗ-280, задеплоено)**: ручки `GET /api/market/search|candles|quote`
-  под фича-флагом `ai_fund` (premium/club); фронт: пункт «Хедж-фонд» и гейт-страница
-  `/hedge-fund` (env `VITE_HEDGE_FUND_URL` = `https://terminal.pulse.inside-trade.ru`).
+- **Код форка**: `/opt/dsh-build` (git HEAD `d0eea95`, архив
+  `integration-dsh-trading-pulse.zip`, код не правится — только Dockerfile/
+  entrypoint в `deploy/`). **Vendor-стор** `/opt/dsh-trading/vendor/` — 78
+  tarball'ов когорты `@deepseek-ai/*@0.2.2-rc.1` + MANIFEST (мёртвая линия;
+  пересборка без npmjs — по ТЗ-281 задача 9).
+- **Образ** (`pulse-terminal:latest`, Dockerfile в `/opt/dsh-build`):
+  `node:24-bookworm-slim` → corepack pnpm 11.9 → глобальный хост
+  `@deepseek-ai/dsh@0.2.2-rc.1` → `pnpm install --frozen-lockfile` → `pnpm build`
+  (62 пакета) → тесты всех пакетов **кроме `@dshtrading/client-ui-updater`**
+  (его кейс «packages root locked» падает под root — file-lock для root не
+  работает; десктопный автоапдейтер в серверном контейнере не используется).
+  Сборка тяжёлая (~8 мин при кэше install, полная ~15+ мин): серийно, swap 4 ГБ
+  (на хосте есть постоянно).
+- **Запуск**: `docker run -d --name pulse-terminal --restart unless-stopped
+  -p 127.0.0.1:8888:8888 -v /opt/dsh-trading:/opt/dsh-trading pulse-terminal:latest`.
+  Entrypoint (`deploy/docker-entrypoint.sh`): идемпотентная синхронизация
+  overrides + `dsh --profile trading-web --port 8888 --no-open`.
+  **Первичное развёртывание профиля** — разово setup-контейнером
+  (`dsh plugin --profile trading-web add @dshtrading/...` → вставка
+  `@deepseek-ai/dsh-web-app` в bundles → `sync-profile-overrides.mjs` →
+  `refresh-profile.sh --host-root /usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai`),
+  см. `docs/hedge-fund.md` §6. CLI-инсталл `dsh plugin install` зависает по
+  нотам форка (2026-10-21) — refresh ходит прямым `pnpm install` в каталоге профиля.
+- **Caddy** (тот же `deploy/Caddyfile`, коммит `64d95b4`): `terminal.pulse.inside-trade.ru`
+  → `127.0.0.1:8888`, TLS авто; **basic-auth на весь хост** (логин `terminal`,
+  пароль в `.vps-credentials`); **блок `/dshtrading/api*` → 403**.
+  ⚠️ **DNS**: A-запись `terminal.pulse` → 217.114.7.184 добавляет владелец в
+  панели Beget — без неё хост не резолвится (фиксировано 24.12.2026).
+- **Секреты**: `/opt/dsh-trading/.credentials.yaml` (chmod 600): `PULSE_API_TOKEN`
+  — сервисный JWT учётки `svc-hedge-fund` (ТЗ-280 §5.5, `expiresIn 3650d`);
+  `DEEPSEEK_API_KEY` — **заглушка до выдачи нового ключа владельцем** (прежний
+  засвечен; без ключа агентские сессии молчат, GUI/данные работают).
+- **PULSE-швы (ТЗ-280, на проде)**: ручки `/api/market/search|candles|quote` под
+  флагом `ai_fund`; меню «Хедж-фонд» + гейт-страница `/hedge-fund`;
+  `VITE_HEDGE_FUND_URL` проставляется после поднятия терминала.
 - **Открытие юзерам** — только после изоляции per-user и SSO (ТЗ-284); до этого
-  терминал живёт за basic-auth как внутренний контур. Лицензия upstream —
-  PolyForm Noncommercial 1.0 (письменное разрешение автора — зона владельца).
-- **Бэкап/наблюдаемость**: см. «Бэкап терминала» выше; в `/health`-контур PULSE
-  терминал не интегрирован (отдельный сервис, `docker logs` с ротацией).
+  терминал — внутренний контур. Лицензия upstream — PolyForm Noncommercial 1.0.
+- **Бэкап**: `/opt/dsh-trading/backup.sh` (cron 04:30) → `backups/dsh-home-*.tar.gz`
+  (ротация 7 дн., vendor входит); наблюдаемость — `docker logs pulse-terminal`.
 
 ### Ключевые особенности
 
