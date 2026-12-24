@@ -153,6 +153,8 @@ async function main() {
     check('marketRouter.getCurrentPriceStrict пробрасывает finam_no_key (не маскирует под 404)',
       typeof mrouter.getCurrentPriceStrict === 'function' &&
       await mrouter.getCurrentPriceStrict('MISX', 'SBER').then(() => false).catch((e: any) => e?.code === 'finam_no_key'));
+    check('getCurrentPriceStrict через алиас MOEX тоже пробрасывает код ошибки',
+      await mrouter.getCurrentPriceStrict('MOEX', 'SBER').then(() => false).catch((e: any) => e?.code === 'finam_no_key'));
     check('middleware/requireFeatureGate экспортирует requireFeatureGate; subscription.requireFeature — другой контракт',
       typeof mw.requireFeatureGate === 'function' && typeof sub.requireFeature === 'function' &&
       mw.requireFeatureGate !== sub.requireFeature);

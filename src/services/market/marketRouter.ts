@@ -117,8 +117,23 @@ export async function getCurrentPriceStrict(
   ticker: string
 ): Promise<{ quote: QuoteWithChange | null; provider: ServedBy }> {
   const provider = await resolveProvider(exchange);
-  const quote = await provider.getCurrentPrice(ticker.toUpperCase(), exchange.toUpperCase());
-  return { quote, provider: 'finam' };
+  try {
+    const quote = await provider.getCurrentPrice(ticker.toUpperCase(), exchange.toUpperCase());
+    return { quote, provider: 'finam' };
+  } catch (err: any) {
+    // getCurrentPrice адаптера не нормализует HTTP 404 Finam (raw axios) —
+    // приводим к finam_not_found, иначе ручка /quote отдала бы 502 вместо 404.
+    if (
+      err?.code === 'finam_not_found' ||
+      err?.response?.status === 404 ||
+      /not found/i.test(String(err?.message || ''))
+    ) {
+      throw Object.assign(new Error(`Security not found: ${ticker.toUpperCase()}@${exchange.toUpperCase()}`), {
+        code: 'finam_not_found',
+      });
+    }
+    throw err;
+  }
 }
 
 export async function getCurrentPricesBatch(

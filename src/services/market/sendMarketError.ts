@@ -16,18 +16,20 @@ export function sendMarketError(res: Response, err: any): void {
     finam_bad_exchange: { status: 400, text: err?.message || 'Биржа не поддерживается' },
   };
 
+  // Сначала точный код ошибки (контракт ТЗ-280 §5.4: терминал различает
+  // бизнес-ошибку по телу {error, code}); message-эвристики — фолбэк ниже.
+  const m = err?.code ? byCode[err.code] : undefined;
+  if (m) {
+    res.status(m.status).json({ error: m.text, code: err.code });
+    return;
+  }
+
   if (err?.message?.includes('not found')) {
     res.status(404).json({ error: err.message });
     return;
   }
   if (err?.message?.includes('not supported')) {
     res.status(400).json({ error: err.message });
-    return;
-  }
-
-  const m = err?.code ? byCode[err.code] : undefined;
-  if (m) {
-    res.status(m.status).json({ error: m.text, code: err.code });
     return;
   }
 
