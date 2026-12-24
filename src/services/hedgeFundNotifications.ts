@@ -36,7 +36,7 @@ export async function sendHedgeFundNotifications(args: {
             '',
             escapeMarkdownV2(short),
             '',
-            `[Открыть историю сессий](${escapeMarkdownV2(`${APP_URL}/hedge-fund`)})`,
+            `[Открыть историю сессий](${escapeMarkdownV2(`${APP_URL}/`)})`,
             '',
             escapeMarkdownV2('⚠️ Материалы сгенерированы ИИ и не являются индивидуальной инвестиционной рекомендацией.'),
           ].join('\n');
@@ -48,7 +48,7 @@ export async function sendHedgeFundNotifications(args: {
             userId,
             'ИИ хедж-фонд',
             truncate(`${statusLine}: ${short}`, 140),
-            { url: '/hedge-fund' }
+            { url: '/' }
           );
         }
       } catch (err: any) {
