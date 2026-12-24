@@ -321,3 +321,18 @@ Flow табы построен на resolve-first:
 ```bash
 FINAM_MARKET_SECRET=tapi_sk_... npx ts-node --transpile-only src/scripts/testFinamMarket.ts
 ```
+
+## Публичные ручки терминала «ИИ хедж-фонд» (ТЗ-280)
+
+Read-only ручки для RU-коннектора терминала dsh-trading (ТЗ-282). Монтированы в `marketPublicRoutes` (`/api/market`), гейт — фича-флаг `ai_fund` (только premium/club; `src/middleware/requireFeatureGate.ts` — обобщение `requirePremium`).
+
+| Ручка | Контракт | Кэш |
+|---|---|---|
+| `GET /api/market/search?q=&limit=` | `{results:[{symbol:"SBER@MISX",ticker,name,mic,exchange,market,source:"finam",isin}]}`, 4 группы совпадений как в admin-поиске, limit ≤ 15 | 15 мин, `X-Cache` |
+| `GET /api/market/candles?symbol=&tf=daily\|w\|m5&limit=&date=` | `{provider,currency,candles:[{time,open,high,low,close,volume}]}`; `tf=m1` → 400 `unsupported_tf`; `date` опционален для m5 (дефолт — последний будний день, см. Задачу 4 ТЗ-280) | 60 с, `X-Cache` |
+| `GET /api/market/quote?symbol=` | `{price,changePct,currency,asOf,provider}`; серверный кэш отсутствует (адаптерный TTL_PRICE_MS=120 с) | — |
+
+- Данные — только через discovery-хелперы/методы `marketRouter` (адаптер напрямую не импортируется).
+- Ошибки — только через `sendMarketError`: 400 (`finam_bad_exchange`/валидация), 404 `finam_not_found`, 503 `finam_no_key|finam_maintenance|finam_rate_limited|finam_auth_failed`, 502 прочее; 401 без JWT; 403 без флага (`upgrade_required/min_plan/min_price`).
+- Сервисный доступ терминала — долгоживущий JWT сервисной учётки (ТЗ-280 §5.5).
+- Этап 2 (отчёты/уведомления/история) — ТЗ-284.

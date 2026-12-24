@@ -14,9 +14,11 @@ import {
   dateInTz,
   addDays,
 } from '../services/market/exchangeTimezones';
-import { getDailyCandles, getIntraday5minRange, getExchanges } from '../services/market/marketRouter';
+import { getDailyCandles, getIntraday5min, getIntraday5minRange, getWeeklyCandles, getExchanges } from '../services/market/marketRouter';
+import { sendMarketError } from '../services/market/sendMarketError';
 import { formatMskLocal } from '../services/market/utils';
 import { getIndexQuote } from '../services/market/moexIssAdapter';
+import { requireFeatureGate } from '../middleware/requireFeatureGate';
 
 const router = Router();
 
@@ -1481,6 +1483,192 @@ router.get('/index-quote', async (_req, res) => {
   } catch (err: any) {
     console.error('[marketPublic] index-quote error:', err.message);
     return res.status(502).json({ error: 'index_quote_unavailable' });
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// ТЗ-280: публичные ручки терминала «ИИ хедж-фонд» (гейт ai_fund, read-only).
+// Потребитель — RU-коннектор терминала (ТЗ-282). Ошибки — только через
+// sendMarketError (контракт важен: терминал различает бизнес-ошибку и сбой
+// по телу {error, code}). Под крышкой — discovery-хелперы/методы marketRouter,
+// адаптер напрямую не импортируем.
+// ═══════════════════════════════════════════════════════════════════════════
+
+const TERMINAL_SEARCH_CACHE_TTL_MS = 15 * 60 * 1000;
+const TERMINAL_CANDLES_CACHE_TTL_MS = 60 * 1000;
+const terminalSearchCache = new Map<string, { at: number; payload: any }>();
+const terminalCandlesCache = new Map<string, { at: number; payload: any }>();
+
+// Зеркало EXCHANGE_TO_MIC адаптера (константа-именование, не данные):
+// нужно для поля exchange в ответе поиска, адаптер ради этого не тянем.
+const MIC_TO_EXCHANGE: Record<string, string> = {
+  MISX: 'MOEX',
+  XNGS: 'NASDAQ',
+  XNYS: 'NYSE',
+};
+
+function parseSymbolParam(raw: unknown): { ticker: string; mic: string } | null {
+  const symbol = String(raw || '').trim();
+  const parts = symbol.split('@');
+  if (parts.length !== 2 || !parts[0].trim() || !parts[1].trim()) return null;
+  return { ticker: parts[0].trim(), mic: parts[1].trim() };
+}
+
+// ТЗ-280 Задача 3: GET /api/market/search?q=&limit= (кэш 15 мин, ключ q|limit)
+router.get('/search', authMiddleware, requireFeatureGate('ai_fund', 'ИИ хедж-фонд'), async (req, res) => {
+  try {
+    const q = String(req.query.q || '').trim();
+    const limit = Math.min(Math.max(parseInt(String(req.query.limit || '10'), 10) || 10, 1), 15);
+    if (q.length < 2) {
+      return res.status(400).json({ error: 'q must be at least 2 characters' });
+    }
+
+    const cacheKey = `${q.toLowerCase()}|${limit}`;
+    const cached = cacheGet(terminalSearchCache, cacheKey, TERMINAL_SEARCH_CACHE_TTL_MS);
+    if (cached) {
+      res.setHeader('X-Cache', 'hit');
+      return res.json(cached);
+    }
+
+    const assets = await marketRouter.getAssets();
+    const qUpper = q.toUpperCase();
+    const qRu = q.toLowerCase();
+    const isIsinQuery = /^[A-Z]{2}[A-Z0-9]{0,10}$/.test(qUpper) && /[0-9]/.test(qUpper);
+
+    const isinMatch: any[] = [];
+    const starts: any[] = [];
+    const contains: any[] = [];
+    const nameMatch: any[] = [];
+
+    for (const a of assets) {
+      if (a.is_archived) continue;
+      const t = String(a.ticker || '').toUpperCase();
+      const nm = String(a.name || '').toLowerCase();
+      if (isIsinQuery && String(a.isin || '').toUpperCase().startsWith(qUpper)) {
+        isinMatch.push(a);
+        continue;
+      }
+      if (t.startsWith(qUpper)) starts.push(a);
+      else if (t.includes(qUpper)) contains.push(a);
+      else if (qRu.length >= 3 && nm.includes(qRu)) nameMatch.push(a);
+      if (starts.length >= limit) break;
+    }
+
+    const results = [...isinMatch, ...starts, ...contains, ...nameMatch]
+      .slice(0, limit)
+      .map((a: any) => {
+        const ticker = String(a.ticker || '').toUpperCase();
+        const mic = String(a.mic || '').toUpperCase();
+        return {
+          symbol: `${ticker}@${mic}`,
+          ticker,
+          name: a.name,
+          mic,
+          exchange: MIC_TO_EXCHANGE[mic] ?? mic,
+          market: mic === 'MISX' ? 'ru' : 'us',
+          source: 'finam',
+          isin: a.isin ?? null,
+        };
+      });
+
+    const payload = { results };
+    cacheSet(terminalSearchCache, cacheKey, payload);
+    res.setHeader('X-Cache', 'miss');
+    return res.json(payload);
+  } catch (err: any) {
+    sendMarketError(res, err);
+  }
+});
+
+// ТЗ-280 Задача 4: GET /api/market/candles?symbol=&tf=daily|w|m5&limit=&date=
+router.get('/candles', authMiddleware, requireFeatureGate('ai_fund', 'ИИ хедж-фонд'), async (req, res) => {
+  try {
+    const parsed = parseSymbolParam(req.query.symbol);
+    if (!parsed) return res.status(400).json({ error: 'symbol must be ticker@MIC' });
+    const tf = String(req.query.tf || '').trim();
+    const limit = Math.min(Math.max(parseInt(String(req.query.limit || '300'), 10) || 300, 1), 300);
+    const { ticker, mic } = parsed;
+
+    let dateParam = String(req.query.date || '').slice(0, 10);
+    if (dateParam && !/^\d{4}-\d{2}-\d{2}$/.test(dateParam)) {
+      return res.status(400).json({ error: 'bad date, expected YYYY-MM-DD' });
+    }
+
+    const cacheKey = `${ticker.toUpperCase()}@${mic.toUpperCase()}|${tf}|${limit}|${dateParam}`;
+    const cached = cacheGet(terminalCandlesCache, cacheKey, TERMINAL_CANDLES_CACHE_TTL_MS);
+    if (cached) {
+      res.setHeader('X-Cache', 'hit');
+      return res.json(cached);
+    }
+
+    let candles: MarketCandle[];
+    let provider: string;
+    if (tf === 'daily') {
+      ({ candles, provider } = await marketRouter.getDailyCandles(mic, ticker, limit));
+    } else if (tf === 'w') {
+      ({ candles, provider } = await marketRouter.getWeeklyCandles(mic, ticker, limit));
+    } else if (tf === 'm5') {
+      // Интрадей привязан к сессии: date опционален, дефолт — dateInTz(now, tz)
+      // с откатом сб/вс на пятницу (эвристики праздников РФ нет; терминал может
+      // передать date явно — решение по верификации тимлида 2026-12-24).
+      let date = dateParam;
+      if (!date) {
+        const tz = micTimezone(mic);
+        const today = dateInTz(new Date().toISOString(), tz);
+        const dow = new Date(`${today}T12:00:00Z`).getUTCDay();
+        date = dow === 0 ? addDays(today, -2) : dow === 6 ? addDays(today, -1) : today;
+      }
+      ({ candles, provider } = await marketRouter.getIntraday5min(mic, ticker, date));
+    } else {
+      return res.status(400).json({ error: tf ? `unsupported_tf: ${tf}` : 'tf required (daily|w|m5)' });
+    }
+
+    const payload = { provider, currency: currencyByMic(mic) ?? 'USD', candles };
+    cacheSet(terminalCandlesCache, cacheKey, payload);
+    res.setHeader('X-Cache', 'miss');
+    return res.json(payload);
+  } catch (err: any) {
+    sendMarketError(res, err);
+  }
+});
+
+// ТЗ-280 Задача 5: GET /api/market/quote?symbol= (без серверного кэша —
+// адаптерный TTL_PRICE_MS=120с уже держит лимит Finam 200 req/min)
+router.get('/quote', authMiddleware, requireFeatureGate('ai_fund', 'ИИ хедж-фонд'), async (req, res) => {
+  try {
+    const parsed = parseSymbolParam(req.query.symbol);
+    if (!parsed) return res.status(400).json({ error: 'symbol must be ticker@MIC' });
+    const { ticker, mic } = parsed;
+
+    // getCurrentPrice глотает ошибки и вернёт quote:null — поэтому деградация
+    // Финама проверяется до вызова (паттерн watchlist-quotes, ТЗ-56), иначе
+    // «нет ключа» выглядело бы как 404 «инструмент не найден».
+    if (!hasFinamKey()) {
+      return sendMarketError(res, Object.assign(new Error('FINAM_MARKET_SECRET is not set'), { code: 'finam_no_key' }));
+    }
+    if (isInMaintenanceWindow()) {
+      return sendMarketError(res, Object.assign(new Error('Finam maintenance window'), { code: 'finam_maintenance' }));
+    }
+
+    const { quote, provider } = await marketRouter.getCurrentPrice(mic, ticker);
+    if (!quote) {
+      return sendMarketError(
+        res,
+        Object.assign(new Error(`Quote not found for ${ticker.toUpperCase()}@${mic.toUpperCase()}`), {
+          code: 'finam_not_found',
+        })
+      );
+    }
+
+    return res.json({
+      price: quote.price,
+      changePct: quote.changePct ?? 0,
+      currency: currencyByMic(mic) ?? 'USD',
+      asOf: new Date().toISOString(),
+      provider,
+    });
+  } catch (err: any) {
+    sendMarketError(res, err);
   }
 });
 
