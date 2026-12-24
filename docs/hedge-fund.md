@@ -1,6 +1,6 @@
 # ИИ хедж-фонд — интеграция терминала dsh-trading
 
-> **Дата:** 2026-12-24 · **Статус:** Этап 1–2 — терминал **поднят на прод-VDS** (GUI отвечает, 401 без токена), dshtrading-бандлы **материализованы и загружаются**, рынок `ru` **живёт** (PULSE primary + MOEX ISS fallback, приёмка ТЗ-282 зелёная). Ожидают: DNS-запись (владелец), новый ключ DeepSeek (владелец), ТЗ-284 (изоляция per-user).
+> **Дата:** 2026-12-24 · **Статус:** Этап 1–2 — терминал **поднят на прод-VDS** (GUI отвечает, 401 без токена), dshtrading-бандлы **материализованы и загружаются**, рынок `ru` **живёт** (PULSE primary + MOEX ISS fallback, приёмка ТЗ-282 зелёная). Ожидают: DNS-запись (владелец), новый ключ DeepSeek (владелец), квоты сессий + разрешение автора dsh-trading (до открытия юзерам).
 > **Спеки:** `ТЗ-280-282-пакет-ии-хедж-фонд_2026-12-24/` (ТЗ-280 — швы PULSE, ТЗ-281 — развёртывание терминала, ТЗ-282 — RU-коннектор, ТЗ-284 — изоляция per-user / отчёты / уведомления / история)
 > **Код терминала:** форк `zhu1090093659/dsh-trading`, пин `d0eea95` (мёртвая линия, обновлений не будет), архив `integration-dsh-trading-pulse.zip`
 
@@ -167,16 +167,61 @@ pulse-коннектора; смена provider'а на `moex-iss` делает 
 | Russian Trusted Root CA (Минцифры) для MOEX ISS | `/opt/dsh-trading/russian-trusted-ca.pem` + `NODE_EXTRA_CA_CERTS` в контейнере | ✅ задан (§6.2) |
 | `DEEPSEEK_API_KEY` (новый) | `/opt/dsh-trading/.credentials.yaml` | ⏳ **заглушка `REPLACE_ME_NEW_DEEPSEEK_KEY` — ждём ключ от владельца** (прежний засвечен 20.12, ротация обязательна). Без ключа агентские сессии не отвечают, GUI и данные рынков работают |
 
-## 8. Открытие пользователям — чек-лист (ТЗ-284)
+## 8. ТЗ-284 — изоляция per-user, отчёты, уведомления (✅ на проде, приёмка зелёная 2026-12-24)
 
-1. Изоляция per-user в терминале (оценка кода форка → механизм; минимум — per-user токен-вход).
-2. SSO/вход из PULSE без отдельного пароля.
-3. Приём отчётов сессий: `POST /api/hedge-fund/reports` (сервисный токен, таблица `hedge_fund_reports`).
-4. Уведомления: push + Telegram по готовности отчёта.
-5. Страница `/hedge-fund`: статус сессии, история отчётов.
-6. Квоты сессий/стоимость DeepSeek по тарифам.
-7. Письменное разрешение автора dsh-trading (PolyForm Noncommercial).
-8. DNS-запись (см. §4) — обязательна в любом случае.
+**Оценка форка (Задача 1):** dsh-хост 0.2.2-rc.1 одноинстансовый — один `DSH_HOME` на
+процесс, бут-токен = общая сессия, users/tenants нет. Выбран механизм **(a): per-user
+`DSH_HOME` + диспетчер внутри одного контейнера**.
+
+### 8.1 Диспетчер (`/opt/dsh-dispatcher/index.mjs`, в git `pulse-backend/deploy/terminal-dispatcher/`)
+
+Zero-dep Node (stdlib + HMAC-JWT из node:crypto). Слушает 8888 (Caddy → него же).
+
+- **SSO-вход**: `GET /?launch=<jwt>` → верификация HS256 (`TERMINAL_SSO_SECRET`, exp 10 мин,
+  выдаёт PULSE `GET /api/hedge-fund/launch-token` с гейтом ai_fund) → клон template-home
+  при первом входе → spawn `dsh --profile trading-web --port 18xxx` с `DSH_HOME=
+  /opt/dsh-trading/users/<uid>` → 302 с бут-токеном инстанса + HttpOnly-кука `pt_user`.
+- **Прокси**: HTTP/SSE/WebSocket в инстанс пользователя (кука диспетчера вырезается,
+  куки dsh сохраняются). Без куки/launch — 401.
+- **Жизненный цикл**: TTL простоя 15 мин → SIGTERM; кап 6 инстансов (LRU-вытеснение).
+- **Отчётность**: при готовности инстанса POST `/api/hedge-fund/sessions` (сервисный
+  токен из `.credentials.yaml`) → строка `running`; env `PULSE_SESSION_ID/PULSE_USER_ID/
+  PULSE_REPORTS_URL` передаются инстансу; bridge-плагин `@dshtrading/pulse-bridge`
+  (в форке, строка в `@dshtrading/ru`) по событию `workspace/session-stop` шлёт
+  `POST /reports` (status=completed) — upsert по session_id, терминальные отчёты заморожены.
+- На старте удаляет `/root/.dsh` из образа (иначе каждый дом «мигрировал» наследие сборки).
+
+### 8.2 Backend (PULSE)
+
+- `POST /api/hedge-fund/reports` — **только сервисный токен** (гейт по UUID svc-учётки;
+  пользовательский JWT → 401). Идемпотентность `ON CONFLICT (session_id)`.
+- `POST /api/hedge-fund/sessions` — открытие сессии (running), сервисный токен.
+- `GET /api/hedge-fund/reports` — свой список (пользовательский JWT).
+- `GET /api/hedge-fund/launch-token` — SSO-JWT (пользовательский JWT + гейт ai_fund).
+- Уведомления: продукт `hedge_fund` в матрице (push + Telegram, дефолт включены,
+  quiet hours push соблюдаются) — `src/services/hedgeFundNotifications.ts`.
+- Миграция: таблица `hedge_fund_reports` (boot-список + `src/migrations/hedge_fund_reports_v1.sql`).
+
+### 8.3 Frontend
+
+`/hedge-fund`: гейты как в ТЗ-280; Premium/Club — кнопка «Открыть терминал»
+(launch-token → window.open с SSO), статус running-сессии, история отчётов, пустое состояние.
+
+### 8.4 Приёмка (2026-12-24, TZ284_ACCEPTANCE_PASSED 11/11)
+
+launch-token (200/403/401) · SSO 302 + token-вход · два независимых инстанса (разные
+дома/порты/процессы) · POST /sessions → running · completed upsert · idempotency
+(повторный POST не дублирует и не перезаписывает терминальный отчёт) · пользовательский
+JWT на запись → 401 · чужие отчёты не видны.
+
+### 8.5 Остаётся до открытия юзерам
+
+1. Квоты сессий/стоимость DeepSeek по тарифам (счётчик сессий в неделю — из `hedge_fund_reports`).
+2. Письменное разрешение автора dsh-trading (PolyForm Noncommercial).
+3. DNS-запись `terminal.pulse` (владелец) — без неё публичный вход не работает.
+4. Новый ключ DeepSeek (§7) — без него агентские сессии молчат (отчёты при этом работают:
+   bridge шлёт и по пустым сессиям остановки GUI).
+5. Нагрузочная проверка: RAM на инстанс (~0.5–1 ГБ) — кап 6 на текущем VPS 5.9 ГБ.
 
 ## 9. Риски и ограничения
 

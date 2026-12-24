@@ -412,6 +412,10 @@ server.on('upgrade', (req, socket, head) => {
 })
 
 server.listen(LISTEN_PORT, LISTEN_HOST, () => {
+  // Образ собирался с тестами, оставившими /root/.dsh: без удаления каждый
+  // per-user инстанс «мигрировал» бы наследие сборки в свой дом (дубли seed-данных
+  // + гонка file-lock на старте). Контейнер локален — удаление безопасно.
+  try { fs.rmSync('/root/.dsh', { recursive: true, force: true }) } catch { /* нет такого — ок */ }
   log(`listening on ${LISTEN_HOST}:${LISTEN_PORT}`)
   log(`users root: ${USERS_ROOT}, template: ${TEMPLATE_HOME}, profile: ${PROFILE}`)
   log(`sso secret: ${SSO_SECRET ? 'configured' : 'MISSING — /?launch will 401'}`)
