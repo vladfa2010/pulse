@@ -1,6 +1,6 @@
 # ИИ хедж-фонд — интеграция терминала dsh-trading
 
-> **Дата:** 2026-12-24 · **Статус:** Этап 1 — терминал **поднят на прод-VDS** (GUI отвечает, 401 без токена), внутренний контур, юзерам закрыт. Ожидают: DNS-запись (владелец), новый ключ DeepSeek (владелец), ТЗ-282 (RU-коннектор), ТЗ-284 (изоляция per-user).
+> **Дата:** 2026-12-24 · **Статус:** Этап 1–2 — терминал **поднят на прод-VDS** (GUI отвечает, 401 без токена), dshtrading-бандлы **материализованы и загружаются**, рынок `ru` **живёт** (PULSE primary + MOEX ISS fallback, приёмка ТЗ-282 зелёная). Ожидают: DNS-запись (владелец), новый ключ DeepSeek (владелец), ТЗ-284 (изоляция per-user).
 > **Спеки:** `ТЗ-280-282-пакет-ии-хедж-фонд_2026-12-24/` (ТЗ-280 — швы PULSE, ТЗ-281 — развёртывание терминала, ТЗ-282 — RU-коннектор, ТЗ-284 — изоляция per-user / отчёты / уведомления / история)
 > **Код терминала:** форк `zhu1090093659/dsh-trading`, пин `d0eea95` (мёртвая линия, обновлений не будет), архив `integration-dsh-trading-pulse.zip`
 
@@ -25,7 +25,7 @@ https://terminal.pulse.inside-trade.ru          ← Caddy (тот же, что �
 pulse-terminal (Docker на VPS 217.114.7.184)     ← 127.0.0.1:8888 только loopback
    │  dsh --profile trading-web --no-open · $DSH_HOME=/opt/dsh-trading
    │
-   ├── RU-коннектор (ТЗ-282, в разработке): primary ──► PULSE API
+   ├── RU-коннектор (ТЗ-282, ✅ на проде): primary ──► PULSE API
    │      GET /api/market/search|candles|quote  (гейт ai_fund, read-only)
    │      fallback: MOEX ISS (только MISX, без ключей)
    └── us/crypto/cn/hk/futures/global — собственные источники терминала
@@ -44,8 +44,8 @@ PULSE-контур (задеплоено, ТЗ-280):
 |---|---|---|
 | ТЗ-280: ручки `/api/market/*` + гейт `ai_fund` | `pulse-backend` (`627c6bc`+фиксы) | ✅ на проде, живой прогон §6 зелёный |
 | ТЗ-280: меню «Хедж-фонд» + гейт-страница `/hedge-fund` | `pulse-frontend` (`344bc42`) | ✅ на проде; `VITE_HEDGE_FUND_URL` проставим после поднятия терминала |
-| ТЗ-281: контейнер `pulse-terminal` | VPS `/opt/dsh-build` + `/opt/dsh-trading` | 🔧 сборка образа (vendor 78 tarball'ов готов, образ `pulse-terminal:latest`) |
-| ТЗ-282: RU-коннектор (pulse + moexiss + kit-ru) | в дереве форка | ⏳ не начат, после стабилизации ТЗ-281 |
+| ТЗ-281: контейнер `pulse-terminal` | VPS `/opt/dsh-build` + `/opt/dsh-trading` | ✅ на проде; бандлы профиля материализованы (`file:`-deps, §6.1) |
+| ТЗ-282: RU-коннектор (pulse + moexiss + kit-ru) | форк `integration-dsh-trading-pulse` | ✅ на проде: приёмка зелёная (ticker/klines/search через PULSE, fallback на MOEX ISS, 404 без подмены) |
 | ТЗ-284: изоляция per-user, отчёты → PULSE, push/TG, история | PULSE repos | ⏳ блокер открытия юзерам; стартует с оценки кода форка |
 
 ## 4. Доступ
@@ -67,6 +67,37 @@ PULSE-контур (задеплоено, ТЗ-280):
 
 ## 6. Эксплуатация терминала (VPS)
 
+### 6.1 Профиль trading-web и бандлы (включая ТЗ-282)
+
+Профиль — «пустой» dsh-профиль (`bundles` в `profiles/trading-web/package.json`), куда
+материализуются пакеты форка:
+
+- `profiles/trading-web/package.json` — `dependencies` со всеми `@dshtrading/*`-бандлами
+  через `file:/app/packages/*` (пути действуют внутри образа: `WORKDIR /app` + `COPY . .`),
+  `dsh.profile.bundles` = `dsh-base` → `@dshtrading/*` → `dsh-web-app`;
+- `pnpm install` в каталоге профиля (setup-контейнер: `-v /opt/dsh-trading:/opt/dsh-trading
+  -w <profile>`) — разворачивает `node_modules/@dshtrading/*` (symlink'и на `/app/packages/*`);
+- `file:`-override'ы в `pnpm-workspace.yaml` профиля (`node scripts/sync-profile-overrides.mjs
+  --profile trading-web` из `/opt/dsh-build`) — конвертируют `workspace:*`-deps форка
+  в `file:` при установке (иначе `ERR_PNPM_WORKSPACE_PKG_NOT_FOUND`);
+- рынок `ru`: настройка маршрутизации `dshtrading.markets.ru.provider: pulse` —
+  `/opt/dsh-trading/settings.yaml` (dsh импортирует файл в своё хранилище при boot,
+  оригинал переименовывается в `settings.yaml.imported`).
+
+⚠️ Установка бандлов через `dsh plugin add` с npm **не работает**: опубликованные
+`@dshtrading/*@0.12.8` требуют dsh `>=0.3.0-rc.1`, гейт версий их отклоняет
+(лог: `profiles/trading-web/.plugin-manager/logs/`). Только `file:`-путь (см. выше).
+
+### 6.2 TLS Минцифры для MOEX ISS (ТЗ-282 fallback)
+
+`iss.moex.com` отдаёт национальную цепочку Минцифры (корень отсутствует в CA-store Node —
+та же причина, что в `src/services/market/russianTrustedCa.ts` бэкенда). Решение без кода:
+PEM Russian Trusted Root CA лежит в `/opt/dsh-trading/russian-trusted-ca.pem` (chmod 644),
+контейнер стартует с `NODE_EXTRA_CA_CERTS=/opt/dsh-trading/russian-trusted-ca.pem`
+(Node читает переменную на старте и добавляет корень к системным).
+
+### 6.3 Сборка / запуск
+
 ```bash
 # Сборка образа (build context — /opt/dsh-build, Dockerfile там же)
 docker build -t pulse-terminal:latest /opt/dsh-build
@@ -79,11 +110,13 @@ docker build -t pulse-terminal:latest /opt/dsh-build
 # Запуск (контейнер). --network host ОБЯЗАТЕЛЕН: DSH web-хост принимает только
 # loopback-соединения (через -p/docker-proxy пакеты идут на eth0 — TCP рвётся).
 # --restart always: docker kill в Docker 29 не триггерит рестарт-политики.
+# NODE_EXTRA_CA_CERTS — MOEX ISS fallback (§6.2).
 docker run -d --name pulse-terminal --restart always \
   --network host \
+  -e NODE_EXTRA_CA_CERTS=/opt/dsh-trading/russian-trusted-ca.pem \
   -v /opt/dsh-trading:/opt/dsh-trading \
   pulse-terminal:latest
-# entrypoint: dsh --profile trading-web --port 8888 --no-open
+# entrypoint: sync-profile-overrides + dsh --profile trading-web --port 8888 --no-open
 # Проверка: curl http://127.0.0.1:8888/ → 401; с токеном из docker logs (строка
 # «dsh web: http://127.0.0.1:8888/?token=…») → 303 → 200 (шелл «DeepSeek Harness»)
 
@@ -100,12 +133,38 @@ docker ps | grep pulse-terminal
 
 **Сборка тяжёлая** (62 пакета + тесты): только серийно, не параллельно с другими тяжёлыми job'ами; на время сборки — swap 2–4 ГБ (сейчас на хосте swap 4 ГБ есть). Требование хоста Node 24 — в хост-систему НЕ устанавливать, всё внутри образа.
 
+### 6.4 Приёмка ТЗ-282 (2026-12-24, зелёная)
+
+Живой прогон внутри `pulse-terminal` (сервис-уровень `@dshtrading/connector-pulse`):
+
+| # | Проверка | Результат |
+|---|---|---|
+| 1 | `getTicker SBER@MISX` → PULSE | ✅ `provider=pulse`, price 277.15 RUB |
+| 2 | `getKlines 1d` → PULSE | ✅ `provider=pulse`, 3 свечи, ascending |
+| 3 | `searchInstruments «Сбер»` | ✅ `SBER@MISX`, `source=finam` |
+| 4 | mock PULSE 503 `finam_maintenance` → fallback | ✅ `provider=moex-iss`, price 276.57 (реальный MOEX ISS, TLS Минцифры через `NODE_EXTRA_CA_CERTS`) |
+| 5 | fallback klines `5m` | ✅ `provider=moex-iss`, 5 свечей |
+| 6 | mock 404 `finam_not_found` | ✅ `TRADING_UNSUPPORTED_SYMBOL`, без подмены |
+| 7 | preset `ru-trader` (installer contribution) | ✅ `market=ru`, строки pulse/moexiss/kit на месте; каталог пресета материализуется при первом preset-сессии (как у crypto/us/cn) |
+
+Регрессия рынков us/crypto/cn: бандлы материализованы единым `file:`-deps списком (§6.1),
+контейнер стартует без фатальных ошибок (единственная ошибка в логах — транзиентный
+file-lock индикаторов на первом буте, записи нет, ретрай ленивый). Полный прогон тестов
+форка (`pnpm --recursive --filter='!@dshtrading/client-ui-updater' test`) и `pnpm build` —
+зелёные (59 новых тестов коннекторов/kit-ru + базовая линия).
+
+Инструменты агента с пресетом `ru-trader`: `ru_get_ticker` / `ru_get_klines` /
+`ru_search` / `ru_place_order` (dry-run гейт) + skill `ru-risk-checklist`. Маршрутизация:
+`dshtrading.markets.ru.provider` (`pulse` активен, `moex-iss` — внутренний fallback-источник
+pulse-коннектора; смена provider'а на `moex-iss` делает его прямым источником).
+
 ## 7. Секреты (всё на VPS, вне git)
 
 | Секрет | Где | Статус |
 |---|---|---|
 | Basic-auth пароль терминала | `.vps-credentials` (локально у владельца) + хэш bcrypt в `deploy/Caddyfile` (git) | ✅ задан |
 | `PULSE_API_TOKEN` (сервисный JWT) | `/opt/dsh-trading/.credentials.yaml` | ✅ выпущен |
+| Russian Trusted Root CA (Минцифры) для MOEX ISS | `/opt/dsh-trading/russian-trusted-ca.pem` + `NODE_EXTRA_CA_CERTS` в контейнере | ✅ задан (§6.2) |
 | `DEEPSEEK_API_KEY` (новый) | `/opt/dsh-trading/.credentials.yaml` | ⏳ **заглушка `REPLACE_ME_NEW_DEEPSEEK_KEY` — ждём ключ от владельца** (прежний засвечен 20.12, ротация обязательна). Без ключа агентские сессии не отвечают, GUI и данные рынков работают |
 
 ## 8. Открытие пользователям — чек-лист (ТЗ-284)
