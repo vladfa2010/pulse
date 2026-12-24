@@ -165,7 +165,7 @@ pulse-коннектора; смена provider'а на `moex-iss` делает 
 | Basic-auth пароль терминала | `.vps-credentials` (локально у владельца) + хэш bcrypt в `deploy/Caddyfile` (git) | ✅ задан |
 | `PULSE_API_TOKEN` (сервисный JWT) | `/opt/dsh-trading/.credentials.yaml` | ✅ выпущен |
 | Russian Trusted Root CA (Минцифры) для MOEX ISS | `/opt/dsh-trading/russian-trusted-ca.pem` + `NODE_EXTRA_CA_CERTS` в контейнере | ✅ задан (§6.2) |
-| `DEEPSEEK_API_KEY` (новый) | `/opt/dsh-trading/.credentials.yaml` | ⏳ **заглушка `REPLACE_ME_NEW_DEEPSEEK_KEY` — ждём ключ от владельца** (прежний засвечен 20.12, ротация обязательна). Без ключа агентские сессии не отвечают, GUI и данные рынков работают |
+| `DEEPSEEK_API_KEY` (новый) | `/opt/dsh-trading/.credentials.yaml` | ✅ задан 2026-12-24 (проверен против api.deepseek.com — 200). Бэкап старого файла: `.credentials.yaml.bak-20261224` |
 
 ## 8. ТЗ-284 — изоляция per-user, отчёты, уведомления (✅ на проде, приёмка зелёная 2026-12-24)
 
@@ -222,8 +222,7 @@ JWT на запись → 401 · чужие отчёты не видны.
    (TLS Let’s Encrypt production, аноним → 401 диспетчера, SSO-вход через домен).
    Диспетчер живёт в compose-сети (`pulse_default`, алиас `pulse-terminal`) — Caddy ходит
    по имени; host:8888 закрыт UFW (INPUT DROP).
-4. Новый ключ DeepSeek (§7) — без него агентские сессии молчат (отчёты при этом работают:
-   bridge шлёт и по пустым сессиям остановки GUI).
+4. ~~Новый ключ DeepSeek~~ ✅ задан (§7).
 5. Нагрузочная проверка: RAM на инстанс (~0.5–1 ГБ) — кап 6 на текущем VPS 5.9 ГБ.
 
 ## 9. Риски и ограничения
