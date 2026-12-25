@@ -234,10 +234,10 @@ router.get('/tag-chart', authMiddleware, async (req: AuthRequest, res) => {
     if (USE_SQLITE) {
       markersRes = await query(
         `SELECT id, slug, title_ru AS title, source, published_at FROM news
-         WHERE matched_tags LIKE '%"${tagId}"%'
+         WHERE matched_tags LIKE ?
            AND published_at >= ? AND published_at <= ?
          ORDER BY published_at ASC LIMIT 30`,
-        [times[0] || new Date(0).toISOString(), endBound]
+        [`%"${tagId}"%`, times[0] || new Date(0).toISOString(), endBound]
       );
     } else {
       markersRes = await query(
