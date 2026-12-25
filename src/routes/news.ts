@@ -690,6 +690,64 @@ router.get('/tags/:tagId/unread', authMiddleware, async (req: AuthRequest, res) 
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
+// TZ-283 Задача 6.7 — «История» тег-ленты: прочитанные новости тега (auth).
+// Зеркало /tags/:tagId/unread с противоположным anti-join (только прочитанные),
+// LIMIT 50, тот же shape. Бакеты TZ-218 сюда не попадают (нет bucket-контекста).
+// ═══════════════════════════════════════════════════════════════════════════
+router.get('/tags/:tagId/history', authMiddleware, async (req: AuthRequest, res) => {
+  try {
+    const { tagId } = req.params;
+    const userId = req.user!.userId;
+    const timeFilter = timeFilterSql();
+    const readFilter = USE_SQLITE
+      ? `AND EXISTS (SELECT 1 FROM user_news_reads r WHERE r.user_id = $2 AND r.news_id = news.id)`
+      : `AND EXISTS (SELECT 1 FROM user_news_reads r WHERE r.user_id = $2 AND r.news_id = n.id)`;
+
+    let result;
+    if (USE_SQLITE) {
+      result = await query(
+        `SELECT id, title_ru, title_original, summary_ru, summary_original, source, url, published_at, sentiment, sentiment_score, sentiment_reasoning, sentiment_source, is_political, article_type, matched_tags,
+                tag_impact, source_count, all_sources, fact_check_status, fact_check_result, slug,
+                NULL AS cluster_id, NULL AS cluster_size, NULL AS cluster_position, NULL AS cluster_last_seen_at, 0 AS cluster_growing, 0 AS cluster_pending
+         FROM news
+         WHERE matched_tags LIKE $1 AND ${timeFilter} ${readFilter}
+         ORDER BY published_at DESC
+         LIMIT 50`,
+        [`%"${tagId}"%`, userId]
+      );
+    } else {
+      result = await query(
+        `WITH ranked AS (
+           SELECT id, ROW_NUMBER() OVER (PARTITION BY cluster_id ORDER BY published_at)::int AS cluster_position
+           FROM news
+           WHERE cluster_id IS NOT NULL
+         )
+         SELECT n.id, n.title_ru, n.title_original, n.summary_ru, n.summary_original, n.source, n.url, n.published_at, n.sentiment, n.sentiment_score, n.sentiment_reasoning, n.sentiment_source, n.is_political, n.article_type, n.matched_tags,
+                n.tag_impact, n.source_count, n.all_sources, n.fact_check_status, n.fact_check_result, n.slug,
+                n.cluster_id,
+                c.size AS cluster_size,
+                c.last_seen_at AS cluster_last_seen_at,
+                c.last_seen_at > now() - interval '2 hours' AS cluster_growing,
+                r.cluster_position,
+                CASE WHEN n.cluster_id IS NULL AND n.embedding IS NULL THEN TRUE ELSE FALSE END AS cluster_pending
+         FROM news n
+         LEFT JOIN clusters c ON c.id = n.cluster_id
+         LEFT JOIN ranked r ON r.id = n.id
+         WHERE n.matched_tags @> ARRAY[$1]::text[]
+         AND ${timeFilter} ${readFilter}
+         ORDER BY (n.published_at + INTERVAL '0 seconds') DESC
+         LIMIT 50`,
+        [tagId, userId]
+      );
+    }
+
+    res.json({ articles: result.rows });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to fetch tag history' });
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
 // TZ-283 Задача 5 — «Активность по тегу · 90 дней» (публичные обёртки админских
 // /admin/tags/:tagId/news-daily, articles-by-day — SQL в services/tagActivity)
 // ═══════════════════════════════════════════════════════════════════════════
