@@ -118,7 +118,11 @@ router.get('/leaders', optionalAuth, async (_req: AuthRequest, res) => {
   try {
     const data = timeMachineClient.getRows('leaders') as { rows: LeaderRow[]; updated_at: string | null };
     const newsMap = await loadNews24();
-    const rows = data.rows.map((r) => ({ ...r, news24: newsMap.get(r.symbol) ?? 0 }));
+    // Маппинг: leaders приходят как 'SBER@MISX', теги — как 'SBER' (риск №4 ТЗ-284
+    // подтвердился на проде) — ищем точное совпадение, затем тикер без '@MIC'.
+    const news24Of = (symbol: string): number =>
+      newsMap.get(symbol) ?? newsMap.get(symbol.split('@')[0]) ?? 0;
+    const rows = data.rows.map((r) => ({ ...r, news24: news24Of(r.symbol) }));
     res.json({ rows, updated_at: data.updated_at });
   } catch (err: any) {
     console.error('[MarketMap] /leaders failed:', err.message);
