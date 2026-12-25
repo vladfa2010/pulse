@@ -23,6 +23,7 @@ import {
   portfolioKey,
   quantile,
   spikeThreshold,
+  buildYearDates,
 } from '../services/heatmap/utils';
 import {
   getYearCells,
@@ -143,6 +144,24 @@ router.get('/', maybeAuth, async (req: AuthRequest, res) => {
     let payload: any;
 
     if (scale === 'year') {
+      // Гость с scope=portfolio (TZ-287 пускает гостей в годовом масштабе):
+      // портфеля нет — сразу пустой payload, без warn-шума от uuid-каста 'guest'
+      // и ensurePortfolioHistoryFresh.
+      if (scope === 'portfolio' && userId === 'guest') {
+        const cells = buildYearDates().map((date) => ({
+          date, stories: 0, pos: 0, neg: 0, resonance: 0, sentiment_sign: null, spike: false,
+        }));
+        payload = {
+          cells,
+          quantiles: [0, 0, 0],
+          instrument: null,
+          meta: { generated_at: new Date().toISOString(), stale: false, tz, empty: true, frozen_through: null },
+        };
+        setCached(cacheKey, payload, 5 * 60 * 1000);
+        res.setHeader('X-Cache', 'miss');
+        return res.json(payload);
+      }
+
       // Портфель: ленивая перестройка истории при смене состава (TZ 11.11 п.5.4).
       // Проверка дешёвая (1 SELECT в meta); rebuild — только при mismatch хеша.
       if (scope === 'portfolio') {
