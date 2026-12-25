@@ -73,6 +73,7 @@ import appRoutes from './routes/app';
 import adminEducationRoutes from './routes/adminEducation'; // ТЗ-101: админка LMS «Образование»
 import adminLlmRoutes from './routes/adminLlm'; // ТЗ-217: админка LLM-провайдеров
 import adminTimemachineRoutes from './routes/adminTimemachine'; // ТЗ-278: админка TimeMachine (WSS фабрики данных)
+import marketMapRoutes from './routes/marketMap'; // ТЗ-284: страница «Где активность» (публичная, monsters — гейт l2monsters)
 import { startTimeMachine, stopTimeMachine, getTimeMachineStatus } from './services/timemachine/client'; // ТЗ-278
 import { startCalendarSync, stopCalendarSync } from './services/timemachine/calendarFetcher'; // ТЗ-279
 import educationRoutes from './routes/education';           // ТЗ-100 Задача 2: публичный API LMS
@@ -3632,6 +3633,7 @@ app.use('/api/club', authMiddleware, clubRoutes); // TZ-197-club: закрыты
 app.use('/api/translate', translateRoutes);
 app.use('/api/webhook', webhookLimiter, webhookRoutes); // Высокий лимит для YuKassa
 app.use('/api/admin/timemachine', timemachineLimiter, adminTimemachineRoutes); // ТЗ-278: TimeMachine (память, свой лимитер)
+app.use('/api/market-map', timemachineLimiter, marketMapRoutes); // ТЗ-284: «Где активность» (тот же лимитер, без исключений)
 app.use('/api/admin', adminLimiter, adminRoutes);     // GET /api/admin/users, /stats
 app.use('/api/admin', adminLimiter, adminMetricsRoutes); // GET /api/admin/metrics?section=...
 app.use('/api/admin/radio/mp3-cache', adminLimiter, adminRadioCacheRoutes); // ТЗ-65: dashboard MP3-кеша (stats/history/top-keys/clear/prewarm)
@@ -4788,7 +4790,16 @@ async function start() {
         ? `UPDATE subscription_plans SET features = json_set(features, '$.ai_fund', json('true')), updated_at = datetime('now') WHERE id IN ('premium', 'club') AND json_extract(features, '$.ai_fund') IS NULL`
         : `UPDATE subscription_plans SET features = features || '{"ai_fund":true}'::jsonb, updated_at = ${_SQL_NOW} WHERE id IN ('premium', 'club') AND features->>'ai_fund' IS NULL`,
       name: 'subscription_plans_ai_fund' },
-    // ТЗ-284: отчёты и сессии терминала «ИИ хедж-фонд» (запись — сервисный токен, чтение — владелец)
+    // ТЗ-284 (market-map): фича-флаг монстров стакана — только premium/club
+    { sql: USE_SQLITE
+        ? `INSERT OR IGNORE INTO features_registry (id, label, description) VALUES ('l2monsters', 'Монстры стакана L2', 'Монстры стакана на странице «Где активность»')`
+        : `INSERT INTO features_registry (id, label, description, integration_status) VALUES ('l2monsters', 'Монстры стакана L2', 'Монстры стакана на странице «Где активность»', 'integrated') ON CONFLICT (id) DO NOTHING`,
+      name: 'features_registry_l2monsters' },
+    { sql: USE_SQLITE
+        ? `UPDATE subscription_plans SET features = json_set(features, '$.l2monsters', json('true')), updated_at = datetime('now') WHERE id IN ('premium','club') AND json_extract(features, '$.l2monsters') IS NULL`
+        : `UPDATE subscription_plans SET features = features || '{"l2monsters":true}'::jsonb, updated_at = ${_SQL_NOW} WHERE id IN ('premium','club') AND features->>'l2monsters' IS NULL`,
+      name: 'subscription_plans_l2monsters' },
+    // ТЗ-284 (старое): отчёты и сессии терминала «ИИ хедж-фонд» (запись — сервисный токен, чтение — владелец)
     { sql: `CREATE TABLE IF NOT EXISTS hedge_fund_reports (id ${USE_SQLITE ? 'TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(16))))' : 'UUID PRIMARY KEY DEFAULT uuid_generate_v4()'}, user_id ${USE_SQLITE ? 'TEXT' : 'UUID'} REFERENCES users(id) ON DELETE SET NULL, session_id VARCHAR(64) NOT NULL UNIQUE, status TEXT NOT NULL DEFAULT 'running', summary TEXT NOT NULL DEFAULT '', payload ${USE_SQLITE ? 'TEXT' : 'JSONB'} NOT NULL DEFAULT ${USE_SQLITE ? `'{}'` : `'{}'` + '::jsonb'}, created_at ${USE_SQLITE ? 'TEXT' : 'TIMESTAMPTZ'} DEFAULT ${_SQL_NOW}, updated_at ${USE_SQLITE ? 'TEXT' : 'TIMESTAMPTZ'} DEFAULT ${_SQL_NOW})`, name: 'hedge_fund_reports' },
     { sql: `CREATE INDEX IF NOT EXISTS idx_hedge_fund_reports_user_created ON hedge_fund_reports(user_id, created_at DESC)`, name: 'idx_hedge_fund_reports_user_created' },
     // ТЗ-209: многоразовые шеринговые ссылки на результат фактчека (TTL 7 дней, без сгорания)

@@ -249,8 +249,7 @@ export function applyLeadersRows(state: LeadersState, rows: unknown, onAnomaly?:
   return true;
 }
 
-export const monstersStream: StreamDefinition<MonsterState> = {
-  product: 'level2monsters',
+export const monstersStream: StreamDefinition<MonsterState> = {  product: 'level2monsters',
   version: 1,
   partition: 'all',
   createState: () => ({ rows: new Map(), updated_at: null, evictions_total: 0 }),
@@ -283,7 +282,119 @@ export const leadersStream: StreamDefinition<LeadersState> = {
   describe: () => ({ product: 'leaders', version: 1, partition: 'all', mode: 'snapshot + replace / 10 min' }),
 };
 
+// ─── Объёмные аномалии (ТЗ-284, Задача 1): volumeDay / volumeHour / volume15m ───
+// Строка фабрики: { symbol, ticker, name, volume, avg7d, dayRatio, hourVol,
+// hourRatio, m15Vol, m15Ratio }; дельта replace; порог отбора ≥ 2.0 к avg7d —
+// на стороне фабрики. Клиент только нормализует и капает.
+
+export const VOLUME_CAP = 1000;
+export const VOLUME_WARN_THRESHOLD = 500;
+
+export interface VolumeRow {
+  symbol: string;
+  ticker: string;
+  name: string;
+  volume: number;
+  avg7d: number;
+  dayRatio: number;
+  hourVol: number;
+  hourRatio: number;
+  m15Vol: number;
+  m15Ratio: number;
+}
+
+export interface VolumeState {
+  rows: VolumeRow[];
+  updated_at: string | null;
+}
+
+function isValidVolumeRow(row: any): row is VolumeRow {
+  return (
+    row !== null &&
+    typeof row === 'object' &&
+    typeof row.symbol === 'string' &&
+    row.symbol.length > 0 &&
+    typeof row.ticker === 'string' &&
+    typeof row.name === 'string' &&
+    isFiniteNumeric(row.volume) &&
+    isFiniteNumeric(row.avg7d) &&
+    isFiniteNumeric(row.dayRatio) &&
+    isFiniteNumeric(row.hourVol) &&
+    isFiniteNumeric(row.hourRatio) &&
+    isFiniteNumeric(row.m15Vol) &&
+    isFiniteNumeric(row.m15Ratio)
+  );
+}
+
+export function applyVolumeRows(state: VolumeState, rows: unknown, onAnomaly?: AnomalyHandler): boolean {
+  if (!Array.isArray(rows)) {
+    onAnomaly?.('bad_rows', 'volume rows is not an array');
+    return false;
+  }
+  if (rows.length > VOLUME_WARN_THRESHOLD) {
+    onAnomaly?.('over_guard', `volume rows=${rows.length} > ${VOLUME_WARN_THRESHOLD}`);
+  }
+  const valid: VolumeRow[] = [];
+  let invalid = 0;
+  for (const r of rows.slice(0, VOLUME_CAP * 2)) {
+    if (isValidVolumeRow(r)) {
+      valid.push({
+        symbol: r.symbol,
+        ticker: r.ticker,
+        name: r.name,
+        volume: Number(r.volume),
+        avg7d: Number(r.avg7d),
+        dayRatio: Number(r.dayRatio),
+        hourVol: Number(r.hourVol),
+        hourRatio: Number(r.hourRatio),
+        m15Vol: Number(r.m15Vol),
+        m15Ratio: Number(r.m15Ratio),
+      });
+    } else {
+      invalid += 1;
+    }
+  }
+  if (invalid > 0) onAnomaly?.('bad_row', `${invalid} invalid volume row(s)`);
+  if (valid.length > VOLUME_CAP) {
+    onAnomaly?.('cap_eviction', `volume valid=${valid.length} capped to ${VOLUME_CAP}`);
+    valid.length = VOLUME_CAP;
+  }
+  state.rows = valid;
+  state.updated_at = new Date().toISOString();
+  return true;
+}
+
+function createVolumeStream(product: string): StreamDefinition<VolumeState> {
+  return {
+    product,
+    version: 1,
+    partition: 'all',
+    createState: () => ({ rows: [], updated_at: null }),
+    onSnapshot: (payload: any, state, onAnomaly) => applyVolumeRows(state, payload?.rows, onAnomaly),
+    onDelta: (payload: any, state, onAnomaly) => {
+      if (payload?.action !== 'replace') {
+        onAnomaly?.('bad_action', `unknown ${product} action ${String(payload?.action)}`);
+        return false;
+      }
+      return applyVolumeRows(state, payload.rows, onAnomaly);
+    },
+    getRows: (state) => ({ rows: state.rows, updated_at: state.updated_at, row_count: state.rows.length }),
+    getMeta: (state) => ({ updated_at: state.updated_at, row_count: state.rows.length }),
+    describe: () => ({ product, version: 1, partition: 'all', mode: 'snapshot + replace' }),
+  };
+}
+
+export const volumeDayStream = createVolumeStream('volumeDay');
+export const volumeHourStream = createVolumeStream('volumeHour');
+export const volume15mStream = createVolumeStream('volume15m');
+
 // В общий WSS-сокет входят только real-time потоки. Поток calendar вынесен в
 // calendarFetcher.ts + calendarMapper.ts (ТЗ-279 v2): фабрика закрывает сокет
 // кодом 1013 через ~15 мс после тяжёлого снапшота calendar.
-export const STREAMS: StreamDefinition[] = [monstersStream, leadersStream];
+export const STREAMS: StreamDefinition[] = [
+  monstersStream,
+  leadersStream,
+  volumeDayStream,
+  volumeHourStream,
+  volume15mStream,
+];
