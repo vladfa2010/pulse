@@ -36,7 +36,14 @@ const USE_SQLITE = process.env.USE_SQLITE === 'true';
 
 // ── news24: «N новостей за 24 ч» по тегам-тикерам — кэш 60 с в памяти процесса ──
 
-let news24Cache: { at: number; map: Map<string, number> } | null = null;
+interface News24Bundle {
+  at: number;
+  /** ВЕРХНИЙ тикер → число новостей за 24 ч. */
+  counts: Map<string, number>;
+  /** ВЕРХНИЙ тикер → tag_name (платформенное имя тега для /feed?tag=). */
+  tagByTicker: Map<string, string>;
+}
+let news24Cache: News24Bundle | null = null;
 const NEWS24_CACHE_TTL_MS = 60_000;
 
 /**
@@ -44,10 +51,11 @@ const NEWS24_CACHE_TTL_MS = 60_000;
  * любой набор; фронт поллит раз в 60 с, кэш обязателен по ТЗ-284 §4).
  * Фолбэк маппинга «symbol = tag_name»: нет тега → 0 (frontend решает слой).
  */
-async function loadNews24(): Promise<Map<string, number>> {
+async function loadNews24(): Promise<News24Bundle> {
   const now = Date.now();
-  if (news24Cache && now - news24Cache.at < NEWS24_CACHE_TTL_MS) return news24Cache.map;
-  const map = new Map<string, number>();
+  if (news24Cache && now - news24Cache.at < NEWS24_CACHE_TTL_MS) return news24Cache;
+  const counts = new Map<string, number>();
+  const tagByTicker = new Map<string, string>();
   try {
     // Источник маппинга — платформенный: user_defined_tags.enriched_data.ticker.
     // Теги в новостях — имена/синонимы ('газпрнефть'), тикеры лидеров — 'GAZP@MISX'.
@@ -56,7 +64,11 @@ async function loadNews24(): Promise<Map<string, number>> {
       `SELECT tag_name, ${tickerExpr} AS ticker FROM user_defined_tags WHERE ${tickerExpr} IS NOT NULL AND ${tickerExpr} <> ''`
     );
     const tickerByTag = new Map<string, string>();
-    for (const row of tagRows.rows) tickerByTag.set(String(row.tag_name), String(row.ticker).toUpperCase());
+    for (const row of tagRows.rows) {
+      const ticker = String(row.ticker).toUpperCase();
+      tickerByTag.set(String(row.tag_name), ticker);
+      tagByTicker.set(ticker, String(row.tag_name));
+    }
 
     const countSql = USE_SQLITE
       ? `SELECT TRIM(j.value) AS tag, COUNT(*) AS cnt
@@ -71,14 +83,14 @@ async function loadNews24(): Promise<Map<string, number>> {
     for (const row of result.rows) {
       const ticker = tickerByTag.get(String(row.tag));
       if (!ticker) continue;
-      map.set(ticker, (map.get(ticker) ?? 0) + Number(row.cnt));
+      counts.set(ticker, (counts.get(ticker) ?? 0) + Number(row.cnt));
     }
   } catch (err: any) {
     // Деградация: без новостей показываем карту с news24 = 0, не 500.
     console.error('[MarketMap] news24 load failed:', err.message);
   }
-  news24Cache = { at: now, map };
-  return map;
+  news24Cache = { at: now, counts, tagByTicker };
+  return news24Cache;
 }
 
 // ── Гейт монстров: фича-флаг l2monsters, единый 403 для анонима и free ──
@@ -131,8 +143,10 @@ router.get('/leaders', optionalAuth, async (_req: AuthRequest, res) => {
     const newsMap = await loadNews24();
     // Маппинг: leaders 'SBER@MISX' → тикер 'SBER' (в верхнем регистре — как в БД тегов).
     const news24Of = (symbol: string): number =>
-      newsMap.get(symbol.split('@')[0].toUpperCase()) ?? 0;
-    const rows = data.rows.map((r) => ({ ...r, news24: news24Of(r.symbol) }));
+      newsMap.counts.get(symbol.split('@')[0].toUpperCase()) ?? 0;
+    const tagOf = (symbol: string): string | null =>
+      newsMap.tagByTicker.get(symbol.split('@')[0].toUpperCase()) ?? null;
+    const rows = data.rows.map((r) => ({ ...r, news24: news24Of(r.symbol), tag: tagOf(r.symbol) }));
     res.json({ rows, updated_at: data.updated_at });
   } catch (err: any) {
     console.error('[MarketMap] /leaders failed:', err.message);
