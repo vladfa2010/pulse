@@ -73,6 +73,7 @@ services:
     environment:
       PORT: 3001
       NODE_ENV: production
+      NODE_OPTIONS: --max-old-space-size=768
       DB_HOST: postgres
       DB_PORT: 5432
       DB_NAME: pulse
@@ -100,6 +101,9 @@ services:
       RSS_FETCH_INTERVAL: 15
       # ТЗ-115: темы только на VPS (на Render переменной нет)
       TOPICS_ENABLED: ${TOPICS_ENABLED:-false}
+      # ТЗ-107 v3 (граф знаний) и ТЗ-103 (мэтчинг курсов↔новости): включены 14.10
+      EDUCATION_GRAPH_ENABLED: ${EDUCATION_GRAPH_ENABLED:-false}
+      EDUCATION_MATCH_ENABLED: ${EDUCATION_MATCH_ENABLED:-false}
       FINNHUB_API_KEY: ${FINNHUB_API_KEY:-}
       FINAM_MARKET_SECRET: ${FINAM_MARKET_SECRET:-}
       SERPER_API_KEY: ${SERPER_API_KEY:-}
@@ -144,7 +148,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 448M
+          memory: 1G
     restart: unless-stopped
 
   # ТЗ-91 (этап 1) — TEI с Qwen3-Embedding-0.6B (dim 1024).
@@ -173,7 +177,7 @@ services:
     # токенизатор-воркеров и HTTP-слоя: раньше при 1.0 /health отвечал 6–21 с
     # под нагрузкой и healthcheck (timeout 5 с) мигал unhealthy, хотя сервис
     # был жив.
-    # RAM: хост 4 CPU / 6 ГБ (ресайз владельца 14.10.2026). Лимит 9G был
+    # RAM: хост 3 CPU / 6 ГБ (ресайз владельца 14.10.2026). Лимит 9G был
     # ошибкой — он выше физической памяти хоста: хостовый OOM-killer
     # уничтожал TEI (anon-rss 5.7GB) каждые ~25 мин под нагрузкой
     # (global_oom в dmesg, факт 14.10.2026). 4500m = warmup-спайк candle
@@ -181,7 +185,7 @@ services:
     # Воркеры бэкфилла при этом обязаны слать батч ≤ 8 (backfill-watchdog.sh):
     # батч 32 под длительной нагрузкой раздувает RSS candle выше лимита.
     environment:
-      - RAYON_NUM_THREADS=1
+      - RAYON_NUM_THREADS=2
     healthcheck:
       test: ["CMD-SHELL", "curl -f http://localhost:80/health || exit 1"]
       interval: 30s
@@ -193,8 +197,8 @@ services:
     deploy:
       resources:
         limits:
-          memory: 4500m
-          cpus: "1.5"
+          memory: 5000m
+          cpus: "2"
     restart: unless-stopped
 
   caddy:
