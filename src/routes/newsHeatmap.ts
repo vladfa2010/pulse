@@ -93,11 +93,13 @@ async function resolveTagInstrument(tagId: string): Promise<Instrument | null> {
   return null;
 }
 
-// scope=all публичен только в годовом масштабе (для мини-блока на главной);
-// дневной дайджест и почасовая сетка — только после входа.
+// Годовой масштаб публичен для всех скоупов: scope=all — мини-блок на главной,
+// scope=tag — «Активность за год» на странице тега (TZ-287, гость видит блок;
+// данные — замороженные агрегаты news_tag_daily, userId фолбэкается на 'guest').
+// Дневной дайджест и почасовая сетка — только после входа.
 function maybeAuth(req: AuthRequest, res: Response, next: NextFunction): void {
   const scale = (req.query.scale as string) || 'year';
-  if (req.query.scope === 'all' && scale === 'year') {
+  if (scale === 'year') {
     next();
     return;
   }
