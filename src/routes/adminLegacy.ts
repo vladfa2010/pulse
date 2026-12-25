@@ -495,6 +495,7 @@ router.get('/tags', adminMiddleware, async (req, res) => {
               t.is_verified,
               t.created_at,
               JSON_EXTRACT(t.enriched_data, '$._backfill') as backfill,
+              CASE WHEN JSON_EXTRACT(t.enriched_data, '$._auto') IS NOT NULL THEN 1 ELSE 0 END as is_auto,
               COUNT(DISTINCT p.user_id) as subscriber_count,
               COUNT(DISTINCT n.id) FILTER (WHERE n.published_at > datetime('now', '-${hours} hours')) as articles_24h,
               COUNT(DISTINCT n.id) FILTER (WHERE n.published_at > datetime('now', '-7 days')) as articles_7d,
@@ -542,6 +543,7 @@ router.get('/tags', adminMiddleware, async (req, res) => {
               t.is_verified,
               t.created_at,
               t.enriched_data->'_backfill' as backfill,
+              (t.enriched_data ? '_auto') as is_auto,
               COALESCE(s.subscriber_count, 0) as subscriber_count,
               COALESCE(a.articles_24h, 0) as articles_24h,
               COALESCE(a.articles_7d, 0) as articles_7d,
@@ -562,6 +564,7 @@ router.get('/tags', adminMiddleware, async (req, res) => {
       tag_type: row.tag_type,
       keywords: row.keywords || [],
       is_verified: row.is_verified === true || row.is_verified === 1,
+      is_auto: row.is_auto === true || row.is_auto === 1,
       created_at: row.created_at,
       backfill: (() => {
         if (!row.backfill) return null;
@@ -611,6 +614,154 @@ router.get('/tags', adminMiddleware, async (req, res) => {
   }
 });
 
+// ═══════════════════════════════════════════════════════════════════════════
+// TZ-286 Задача 6 — админ-витрина «Автотеги» (теги с маркером _auto)
+// ВАЖНО ПОРЯДОК: обе ручки обязаны быть ДО router.get('/tags/:tagId') (:620+)
+// и ДО router.use('/tags/:tagId', tagMarketRoutes) — иначе 'auto' сматчится
+// как :tagId и ручки окажутся мёртвыми (регрессионная проверка критерия №8).
+// ═══════════════════════════════════════════════════════════════════════════
+
+// GET /admin/tags/auto — реестр автотегов с оценочными колонками качества (v5):
+// llm_enriched (обогащение доехало?), backfill_matched (ретроскан), articles_24h/7d,
+// last_article_at, subscriber_count, sources/hidden из маркера _auto.
+router.get('/tags/auto', adminMiddleware, async (req, res) => {
+  try {
+    const tagsResult = USE_SQLITE
+      ? await query(`
+          SELECT
+            t.tag_id,
+            t.tag_name,
+            t.tag_type,
+            t.is_verified,
+            t.created_at,
+            json_extract(t.enriched_data, '$.ticker') AS ticker,
+            json_extract(t.enriched_data, '$._auto') AS auto,
+            json_extract(t.enriched_data, '$._backfill') AS backfill,
+            CASE WHEN COALESCE(json_extract(t.enriched_data, '$.description_ru'), '') <> '' THEN 1 ELSE 0 END AS llm_enriched,
+            COUNT(DISTINCT p.user_id) AS subscriber_count,
+            COUNT(DISTINCT n.id) FILTER (WHERE n.published_at > datetime('now', '-24 hours')) AS articles_24h,
+            COUNT(DISTINCT n.id) FILTER (WHERE n.published_at > datetime('now', '-7 days')) AS articles_7d,
+            MAX(n.published_at) AS last_article_at
+          FROM user_defined_tags t
+          LEFT JOIN portfolios p ON p.tag_id = t.tag_id
+          LEFT JOIN news n ON t.tag_id = ANY(n.matched_tags) AND n.published_at > datetime('now', '-30 days')
+          WHERE json_extract(t.enriched_data, '$._auto') IS NOT NULL
+          GROUP BY t.tag_id, t.tag_name, t.tag_type, t.is_verified, t.created_at, t.enriched_data
+          ORDER BY t.created_at DESC
+        `)
+      : await query(`
+          WITH auto_tags AS (
+            SELECT tag_id FROM user_defined_tags WHERE enriched_data ? '_auto'
+          ),
+          agg AS (
+            SELECT
+              m.tag AS tag_id,
+              COUNT(*) FILTER (WHERE n.published_at > NOW() - INTERVAL '24 hours') AS articles_24h,
+              COUNT(*) FILTER (WHERE n.published_at > NOW() - INTERVAL '7 days') AS articles_7d,
+              MAX(n.published_at) AS last_article_at
+            FROM news n
+            CROSS JOIN LATERAL unnest(n.matched_tags) AS m(tag)
+            WHERE n.published_at > NOW() - INTERVAL '30 days'
+              AND n.matched_tags && (SELECT array_agg(tag_id)::text[] FROM auto_tags)
+            GROUP BY m.tag
+          ),
+          subs AS (
+            SELECT tag_id, COUNT(DISTINCT user_id) AS subscriber_count
+            FROM portfolios
+            GROUP BY tag_id
+          )
+          SELECT
+            t.tag_id,
+            t.tag_name,
+            t.tag_type,
+            t.is_verified,
+            t.created_at,
+            t.enriched_data->>'ticker' AS ticker,
+            t.enriched_data->'_auto' AS auto,
+            t.enriched_data->'_backfill' AS backfill,
+            (t.enriched_data->>'description_ru' IS NOT NULL AND t.enriched_data->>'description_ru' <> '') AS llm_enriched,
+            COALESCE(s.subscriber_count, 0) AS subscriber_count,
+            COALESCE(a.articles_24h, 0) AS articles_24h,
+            COALESCE(a.articles_7d, 0) AS articles_7d,
+            a.last_article_at
+          FROM user_defined_tags t
+          LEFT JOIN agg a ON a.tag_id = t.tag_id
+          LEFT JOIN subs s ON s.tag_id = t.tag_id
+          WHERE t.enriched_data ? '_auto'
+          ORDER BY t.created_at DESC
+        `);
+
+    const parseJson = (v: any): any => {
+      if (!v) return null;
+      if (typeof v === 'string') {
+        try { return JSON.parse(v); } catch { return null; }
+      }
+      return v;
+    };
+
+    const tags = (tagsResult.rows || []).map((row: any) => {
+      const auto = parseJson(row.auto) || {};
+      const backfill = parseJson(row.backfill);
+      return {
+        tag_id: row.tag_id,
+        tag_name: row.tag_name,
+        tag_type: row.tag_type,
+        is_verified: row.is_verified === true || row.is_verified === 1,
+        created_at: row.created_at,
+        ticker: row.ticker || null,
+        sources: Array.isArray(auto.sources) ? auto.sources : [],
+        hidden: auto.hidden === true || auto.hidden === 1,
+        llm_enriched: row.llm_enriched === true || row.llm_enriched === 1,
+        backfill_matched: backfill?.matched_count ?? null,
+        backfill_status: backfill?.status ?? null,
+        subscriber_count: parseInt(row.subscriber_count) || 0,
+        articles_24h: parseInt(row.articles_24h) || 0,
+        articles_7d: parseInt(row.articles_7d) || 0,
+        last_article_at: row.last_article_at,
+      };
+    });
+
+    res.set('Cache-Control', 'private, no-store');
+    res.json({ total: tags.length, tags });
+  } catch (err: any) {
+    console.error('[AdminTags] auto list error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// PATCH /admin/tags/:tagId/auto-hide { hidden: boolean } — скрыть/показать автотег
+// на карте. Read-modify-write: меняем ТОЛЬКО _auto.hidden — соседний маркер
+// _backfill (пишет tagBackfill) сохраняется. Подписки и matched_tags не трогаем.
+router.patch('/tags/:tagId/auto-hide', adminMiddleware, async (req, res) => {
+  try {
+    const { tagId } = req.params;
+    const hidden = req.body?.hidden === true;
+    const current = await query(
+      'SELECT enriched_data FROM user_defined_tags WHERE tag_id = $1',
+      [tagId]
+    );
+    if (current.rows.length === 0) {
+      return res.status(404).json({ error: 'tag not found' });
+    }
+    let enriched = current.rows[0].enriched_data;
+    if (typeof enriched === 'string') {
+      try { enriched = JSON.parse(enriched); } catch { enriched = {}; }
+    }
+    if (!enriched || typeof enriched !== 'object' || !enriched._auto) {
+      return res.status(400).json({ error: 'not an auto tag' });
+    }
+    const merged = { ...enriched, _auto: { ...enriched._auto, hidden } };
+    await query(
+      'UPDATE user_defined_tags SET enriched_data = $1 WHERE tag_id = $2',
+      [JSON.stringify(merged), tagId]
+    );
+    console.log(`[AdminTags] auto-hide ${tagId} → hidden=${hidden}`);
+    res.json({ ok: true, tag_id: tagId, hidden });
+  } catch (err: any) {
+    console.error('[AdminTags] auto-hide error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
 
 // Market data routes (must be mounted BEFORE /tags/:tagId)
 router.use('/market', marketRoutes);

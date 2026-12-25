@@ -41,6 +41,13 @@ export function stripMic(symbol: string): string {
   return at > 0 ? symbol.slice(0, at) : symbol;
 }
 
+/** TZ-286 Задача 4: база тикера для маппинга news24/tag — со срезом суффикса
+ *  режима переговорных сделок: 'BABA-RM@MISX' → 'BABA'. Фабричный тег хранит
+ *  ticker='BABA' (а полный marketSymbol — в enriched_data.symbol для графика). */
+export function baseTicker(symbol: string): string {
+  return stripMic(symbol).toUpperCase().replace(/-RM$/, '');
+}
+
 // ── news24: «N новостей за 24 ч» по тегам-тикерам — кэш 60 с в памяти процесса ──
 
 interface News24Bundle {
@@ -77,8 +84,13 @@ async function loadNews24Inner(now: number): Promise<News24Bundle> {
     // Источник маппинга — платформенный: user_defined_tags.enriched_data.ticker.
     // Теги в новостях — имена/синонимы ('газпрнефть'), тикеры лидеров — 'GAZP@MISX'.
     const tickerExpr = USE_SQLITE ? "json_extract(enriched_data, '$.ticker')" : "enriched_data->>'ticker'";
+    // TZ-286: скрытые автотеги (_auto.hidden) не дают tag/news24 на карте,
+    // но остаются в реестре; подписки и matched_tags не затрагиваются.
+    const notHidden = USE_SQLITE
+      ? "COALESCE(json_extract(enriched_data, '$._auto.hidden'), 0) = 0"
+      : "(enriched_data->'_auto'->>'hidden') IS DISTINCT FROM 'true'";
     const tagRows = await query(
-      `SELECT tag_name, ${tickerExpr} AS ticker FROM user_defined_tags WHERE ${tickerExpr} IS NOT NULL AND ${tickerExpr} <> ''`
+      `SELECT tag_name, ${tickerExpr} AS ticker FROM user_defined_tags WHERE ${tickerExpr} IS NOT NULL AND ${tickerExpr} <> '' AND ${notHidden}`
     );
     const tickerByTag = new Map<string, string>();
     for (const row of tagRows.rows) {
@@ -160,9 +172,9 @@ router.get('/leaders', optionalAuth, async (_req: AuthRequest, res) => {
     const newsMap = await loadNews24();
     // Маппинг: leaders 'SBER@MISX' → тикер 'SBER' (в верхнем регистре — как в БД тегов).
     const news24Of = (symbol: string): number =>
-      newsMap.counts.get(symbol.split('@')[0].toUpperCase()) ?? 0;
+      newsMap.counts.get(baseTicker(symbol)) ?? 0;
     const tagOf = (symbol: string): string | null =>
-      newsMap.tagByTicker.get(symbol.split('@')[0].toUpperCase()) ?? null;
+      newsMap.tagByTicker.get(baseTicker(symbol)) ?? null;
     const rows = data.rows.map((r) => ({ ...r, ticker: stripMic(r.symbol), news24: news24Of(r.symbol), tag: tagOf(r.symbol) }));
     res.json({ rows, updated_at: data.updated_at });
   } catch (err: any) {

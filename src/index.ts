@@ -83,7 +83,7 @@ import { startVirusScanSweeper } from './services/education/virusScan'; // ТЗ-
 import { initEducationSeoBootHeal } from './services/education/seoRebuild'; // ТЗ-164: heal пропавших SEO-файлов после ручной заливки dist
 import { mediaGuard } from './services/storage/media';       // ТЗ-100 v15: отдача файлов /media
 import { apiLimiter, authLimiter, webhookLimiter, forgotPasswordLimiter, passwordResetFlowLimiter, promoValidateLimiter, adminLimiter, timemachineLimiter, checkRateLimit, ogRenderLimiter } from './middleware/rateLimit';
-import { startCron, startHeatmapFreezeCron, startClusteringCron, startTopicsNamingCron, startTagWeeklySummaryCron, startEducationMatchCron, startAnalyzeNewsCron, startKnowledgeGraphCron, startMcpCron, startViralityCron, startSourceStatsCron, startMcpSecurityCron, startClubAuditCron, startLessonReviewCron, startLessonTodoRemindersCron, startProactiveCron } from './services/cron';   // startCron (RSS) отключен (TZ_REMOVE_DUPLICATE_RSS_CRON); heatmap freeze — TZ-49; clustering — ТЗ-92 (флаг CLUSTERING_ENABLED); topics naming — ТЗ-115 (флаг TOPICS_ENABLED); tag weekly summary — TZ-283 (флаг TAG_WEEKLY_SUMMARY_ENABLED); education match catch-up — ТЗ-103 (флаг EDUCATION_MATCH_ENABLED); analyze news — ТЗ-150 задача 7 (без флага); knowledge graph — ТЗ-107 v3 (флаг EDUCATION_GRAPH_ENABLED); MCP-обслуживание — ТЗ-183 Задача 5; virality analytics — ТЗ-185; source stats daily — ТЗ-186; MCP security daily — ТЗ-190; club access audit — TZ-197-club; lesson todo reminders — ТЗ-251
+import { startCron, startHeatmapFreezeCron, startClusteringCron, startTopicsNamingCron, startTagWeeklySummaryCron, startTagFactoryCron, startEducationMatchCron, startAnalyzeNewsCron, startKnowledgeGraphCron, startMcpCron, startViralityCron, startSourceStatsCron, startMcpSecurityCron, startClubAuditCron, startLessonReviewCron, startLessonTodoRemindersCron, startProactiveCron } from './services/cron';   // startCron (RSS) отключен (TZ_REMOVE_DUPLICATE_RSS_CRON); heatmap freeze — TZ-49; clustering — ТЗ-92 (флаг CLUSTERING_ENABLED); topics naming — ТЗ-115 (флаг TOPICS_ENABLED); tag weekly summary — TZ-283 (флаг TAG_WEEKLY_SUMMARY_ENABLED); tag factory — TZ-286 (флаг TAG_FACTORY_ENABLED); education match catch-up — ТЗ-103 (флаг EDUCATION_MATCH_ENABLED); analyze news — ТЗ-150 задача 7 (без флага); knowledge graph — ТЗ-107 v3 (флаг EDUCATION_GRAPH_ENABLED); MCP-обслуживание — ТЗ-183 Задача 5; virality analytics — ТЗ-185; source stats daily — ТЗ-186; MCP security daily — ТЗ-190; club access audit — TZ-197-club; lesson todo reminders — ТЗ-251
 import { mountMcp } from './mcp/index'; // ТЗ-183 Задача 1: транспорт /mcp (streamable HTTP, токены)
 import { startMcpCounterFlush } from './mcp/counters'; // ТЗ-185 Задача 1: requests_count, flush раз в минуту
 import { startMcpSecurityFlush } from './mcp/securityStats'; // ТЗ-190: счётчики безопасности /mcp, flush раз в минуту
@@ -5125,6 +5125,14 @@ END $$`,
         ? `UPDATE user_defined_tags SET enriched_data = json_set(COALESCE(enriched_data, '{}'), '$.symbol', 'GOLD@SPBX') WHERE tag_name = 'Сырьё' AND json_extract(enriched_data, '$.symbol') IS NULL`
         : `UPDATE user_defined_tags SET enriched_data = COALESCE(enriched_data, '{}'::jsonb) || '{"symbol":"GOLD@SPBX"}'::jsonb WHERE tag_name = 'Сырьё' AND (enriched_data->>'symbol') IS NULL`,
       name: 'tag_instrument_seed_syryo' },
+    // TZ-286: служебный юзер System — владелец фабричных автотегов. Идемпотентно:
+    // не вставляем, если юзер с таким email уже есть (защита от users_username_lower_idx);
+    // ON CONFLICT (id) — от повторных бутов. Резолв id в рантайме — tagFactory.resolveSystemUserId.
+    { sql: `INSERT INTO users (id, email, username, password_hash, is_verified)
+      SELECT '00000000-0000-0000-0000-000000000001', 'system@pulse.internal', 'System', '!locked-no-login!', TRUE
+      WHERE NOT EXISTS (SELECT 1 FROM users WHERE email = 'system@pulse.internal')
+      ON CONFLICT (id) DO NOTHING`,
+      name: 'seed_system_user' },
   ];
   for (const m of migrations) {
     try {
@@ -5560,6 +5568,7 @@ END $$`,
       startClusteringCron({ isShuttingDown: () => shuttingDown }); // ТЗ-92: catch-up кластеризации (*/15) + сюжеты (ежечасно), флаг CLUSTERING_ENABLED
       startTopicsNamingCron({ isShuttingDown: () => shuttingDown }); // ТЗ-115: нейминг тем 04:10 МСК, флаг TOPICS_ENABLED
       startTagWeeklySummaryCron({ isShuttingDown: () => shuttingDown }); // TZ-283: «Итоги недели» по тегам, пн 06:30 МСК, флаг TAG_WEEKLY_SUMMARY_ENABLED
+      startTagFactoryCron({ isShuttingDown: () => shuttingDown }); // TZ-286: фабрика автотегов из аномалий рынка, */10 мин, флаг TAG_FACTORY_ENABLED
       startEducationMatchCron({ isShuttingDown: () => shuttingDown }); // ТЗ-103: catch-up мэтчинга курсов ежечасно, флаг EDUCATION_MATCH_ENABLED
       startLessonReviewCron({ isShuttingDown: () => shuttingDown }); // ТЗ-237: дэйли-ревью выделений, 09:00 МСК
       startLessonTodoRemindersCron({ isShuttingDown: () => shuttingDown }); // ТЗ-251: пуш-напоминания о делах урока, 10:00 МСК

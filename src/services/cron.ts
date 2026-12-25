@@ -41,6 +41,7 @@ import { pregenBucketSummaries, cleanupBucketSummaries } from './bucketSummary';
 import { sendBucketPushes } from './bucketPush'; // ТЗ-219
 import { runViralityAnalytics } from './viralityAnalytics'; // ТЗ-185: аналитика виральности 05:30 МСК
 import { runTagWeeklySummaryJob, isTagWeeklySummaryEnabled } from './tagWeeklySummary'; // TZ-283: «Итоги недели» по тегам, пн 06:30 МСК
+import { runTagFactoryScan, isTagFactoryEnabled } from './tagFactory'; // TZ-286: фабрика автотегов из аномалий рынка, */10 мин
 import { runSourceStatsDaily } from './sourceStatsDaily'; // ТЗ-186: срезы эффективности источников 05:40 МСК
 import { matchUnprocessedNews } from './education/match'; // ТЗ-103, задача 3: cron-страховка мэтчинга курсов
 import { rebuildKnowledgeGraph } from './education/knowledgeGraph'; // ТЗ-107 v3: ночной пересчёт графа знаний
@@ -776,6 +777,42 @@ export function startTagWeeklySummaryCron(opts?: { isShuttingDown?: () => boolea
     }
   }, { timezone: 'Europe/Moscow' });
   console.log('[Cron] Tag weekly summary scheduled Monday 06:30 Europe/Moscow');
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// TZ-286 — Фабрика тегов (автотеги из аномалий рынка, 5 потоков TimeMachine)
+// ═══════════════════════════════════════════════════════════════════════════
+// Скан каждые 10 мин (синхронно с циклом replace leaders) + первый прогон через
+// 60 с после старта (подхват живых снапшотов). Создания тегов — через
+// throttle-очередь (TAG_FACTORY_PER_MIN/мин), поэтому дочерняя работа (LLM-обогащение,
+// ретроскан) размазана и не штормит БД. Флаг TAG_FACTORY_ENABLED (default true).
+
+export function startTagFactoryCron(opts?: { isShuttingDown?: () => boolean }) {
+  if (!isTagFactoryEnabled()) {
+    console.log('[Cron] Tag factory disabled (TAG_FACTORY_ENABLED=false) — cron not scheduled, queue not initialized');
+    return;
+  }
+
+  const scan = async () => {
+    if (opts?.isShuttingDown?.()) return;
+    const acquired = await acquireCronLock('tag-factory');
+    if (!acquired) return;
+    try {
+      await runTagFactoryScan();
+    } catch (err: any) {
+      console.error('[Cron] Tag factory scan failed:', err.message);
+    }
+  };
+
+  // Первый прогон через 60 с после старта
+  const firstRun = setTimeout(() => {
+    if (opts?.isShuttingDown?.()) return;
+    scan();
+  }, 60_000);
+
+  cron.schedule('*/10 * * * *', scan);
+  console.log('[Cron] Tag factory scheduled every 10 minutes (first run in 60s)');
+  return () => clearTimeout(firstRun);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

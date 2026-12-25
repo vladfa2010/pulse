@@ -200,6 +200,79 @@ async function getTagUnreadCountsCached(userId: string, tagIds: string[]): Promi
   return counts;
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// TZ-286 Задача 5 — резолв платформенного тега по имени/тикеру (auth)
+// Точка входа гость-режима страницы тега: клик из «Где активность» открывает
+// тег, даже если юзер на него не подписан. Подписка/отписка — существующие
+// POST /tags и DELETE /tags/:tagId (тарифные лимиты сохраняются).
+// ═══════════════════════════════════════════════════════════════════════════
+router.get('/tags/resolve', authMiddleware, async (req: AuthRequest, res) => {
+  try {
+    const userId = req.user!.userId;
+    const name = ((req.query.name as string) || '').trim();
+    if (!name) {
+      return res.status(400).json({ error: 'name is required' });
+    }
+
+    // 1) точный матч по имени (регистронезависимо)
+    let row: any = null;
+    const byName = await query(
+      'SELECT tag_id, tag_name, tag_type, enriched_data FROM user_defined_tags WHERE LOWER(tag_name) = LOWER($1) LIMIT 1',
+      [name]
+    );
+    row = byName.rows[0] || null;
+
+    // 2) матч по нормализованному тикеру (срез -RM): 'BABA', 'BABA-RM', 'baba@misx'
+    if (!row) {
+      const norm = name.split('@')[0].replace(/-RM$/i, '').toUpperCase();
+      if (norm) {
+        const byTicker = USE_SQLITE
+          ? await query(
+              `SELECT tag_id, tag_name, tag_type, enriched_data FROM user_defined_tags
+               WHERE json_extract(enriched_data, '$.ticker') IS NOT NULL`
+            )
+          : await query(
+              `SELECT tag_id, tag_name, tag_type, enriched_data FROM user_defined_tags
+               WHERE UPPER(REGEXP_REPLACE(enriched_data->>'ticker', '-RM$', '')) = $1
+               LIMIT 1`,
+              [norm]
+            );
+        if (USE_SQLITE) {
+          row = (byTicker.rows || []).find((r: any) => {
+            const ed = typeof r.enriched_data === 'string' ? JSON.parse(r.enriched_data || '{}') : r.enriched_data;
+            return (ed?.ticker || '').toString().replace(/-RM$/i, '').toUpperCase() === norm;
+          }) || null;
+        } else {
+          row = byTicker.rows[0] || null;
+        }
+      }
+    }
+
+    if (!row) {
+      return res.json({ found: false });
+    }
+    let enriched = row.enriched_data;
+    if (typeof enriched === 'string') {
+      try { enriched = JSON.parse(enriched); } catch { enriched = {}; }
+    }
+    const sub = await query(
+      'SELECT 1 FROM portfolios WHERE user_id = $1 AND tag_id = $2 LIMIT 1',
+      [userId, row.tag_id]
+    );
+    res.json({
+      found: true,
+      tag_id: row.tag_id,
+      tag_name: row.tag_name,
+      tag_type: row.tag_type,
+      ticker: enriched?.ticker ?? null,
+      subscribed: sub.rows.length > 0,
+    });
+  } catch (err) {
+    console.error('[Tags] Resolve error:', err);
+    res.status(500).json({ error: 'Failed to resolve tag' });
+  }
+});
+
 // ТЗ-260 Задача 1: счётчики непрочитанных по тегам юзера (облако на главной).
 // Семантика «непрочитанное» — та же, что в ленте: отсутствие в
 // user_news_reads, окно 90 дней (как timeFilterSql). Один запрос на все
