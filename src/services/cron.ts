@@ -40,6 +40,7 @@ import { closedBucketsSince } from './bucketTime';        // ТЗ-218
 import { pregenBucketSummaries, cleanupBucketSummaries } from './bucketSummary'; // ТЗ-218
 import { sendBucketPushes } from './bucketPush'; // ТЗ-219
 import { runViralityAnalytics } from './viralityAnalytics'; // ТЗ-185: аналитика виральности 05:30 МСК
+import { runTagWeeklySummaryJob, isTagWeeklySummaryEnabled } from './tagWeeklySummary'; // TZ-283: «Итоги недели» по тегам, пн 06:30 МСК
 import { runSourceStatsDaily } from './sourceStatsDaily'; // ТЗ-186: срезы эффективности источников 05:40 МСК
 import { matchUnprocessedNews } from './education/match'; // ТЗ-103, задача 3: cron-страховка мэтчинга курсов
 import { rebuildKnowledgeGraph } from './education/knowledgeGraph'; // ТЗ-107 v3: ночной пересчёт графа знаний
@@ -747,6 +748,34 @@ export function startTopicsNamingCron(opts?: { isShuttingDown?: () => boolean })
     }
   }, { timezone: 'Europe/Moscow' });
   console.log('[Cron] Topics naming scheduled daily at 04:10 Europe/Moscow');
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// TZ-283, задача 3 — «Итоги недели» по тегам (LLM-саммари новостей недели)
+// ═══════════════════════════════════════════════════════════════════════════
+// Понедельник 06:30 МСК — после техокна Finam (05:00–06:15). Суммаризирует
+// предыдущую календарную неделю (пн–вс) по тегам с привязанным инструментом
+// (enriched_data.symbol), ≥5 новостей. Рубильник — TAG_WEEKLY_SUMMARY_ENABLED
+// (default true): выкл → роут 404, job не гоняется. Ручной прогон на проде:
+// docker exec pulse-backend node -e "import('./dist/services/tagWeeklySummary.js').then(m=>m.runTagWeeklySummaryJob()).then(r=>console.log(r)).catch(e=>{console.error(e);process.exit(1)})"
+
+export function startTagWeeklySummaryCron(opts?: { isShuttingDown?: () => boolean }) {
+  if (!isTagWeeklySummaryEnabled()) {
+    console.log('[Cron] Tag weekly summary disabled (TAG_WEEKLY_SUMMARY_ENABLED=false) — cron not scheduled');
+    return;
+  }
+
+  cron.schedule('30 6 * * 1', async () => {
+    if (opts?.isShuttingDown?.()) return;
+    const acquired = await acquireCronLock('tag-weekly-summary');
+    if (!acquired) return;
+    try {
+      await runTagWeeklySummaryJob();
+    } catch (err: any) {
+      console.error('[Cron] Tag weekly summary failed:', err.message);
+    }
+  }, { timezone: 'Europe/Moscow' });
+  console.log('[Cron] Tag weekly summary scheduled Monday 06:30 Europe/Moscow');
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

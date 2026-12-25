@@ -37,6 +37,10 @@ import type { BucketKey } from '../services/bucketTime';
 import { embedBatch } from '../services/embeddings';
 import { SEARCH_COURSES_ENABLED, SEARCH_LESSONS_ENABLED } from '../config/courseSearch';
 import { NEWS_MATERIALS_ENABLED } from '../config/newsMaterials'; // ТЗ-229
+import { getTagInstrument } from '../services/tagInstrument'; // TZ-283: маппинг тег→инструмент
+import { getTagNewsDaily, getTagArticlesByDay } from '../services/tagActivity'; // TZ-283 Задача 5
+import { isTagWeeklySummaryEnabled } from '../services/tagWeeklySummary'; // TZ-283 Задача 3
+import { getDailyCandles } from '../services/market/marketRouter'; // TZ-283 Задача 5: свечи активности
 import { checkRateLimit, newsMaterialsLimiter } from '../middleware/rateLimit'; // ТЗ-229: лимит тяжёлого батч-lookup
 import { materialsForVector, materialsCountsForNews, parseVectorText } from '../services/education/newsMaterials'; // ТЗ-229
 import { loadClubFlags, hasActiveClubSubscription } from '../services/education/club'; // ТЗ-277
@@ -682,6 +686,185 @@ router.get('/tags/:tagId/unread', authMiddleware, async (req: AuthRequest, res) 
     res.json({ articles: result.rows });
   } catch (err) {
     res.status(500).json({ error: 'Failed to fetch unread tag news' });
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// TZ-283 Задача 5 — «Активность по тегу · 90 дней» (публичные обёртки админских
+// /admin/tags/:tagId/news-daily, articles-by-day — SQL в services/tagActivity)
+// ═══════════════════════════════════════════════════════════════════════════
+
+const TAG_ACTIVITY_CACHE_TTL_MS = 5 * 60 * 1000;
+const TAG_ACTIVITY_CACHE_MAX_SIZE = 2000;
+const tagActivityCache = new Map<string, { at: number; payload: any }>();
+
+function evictTagActivityCache(): void {
+  if (tagActivityCache.size <= TAG_ACTIVITY_CACHE_MAX_SIZE) return;
+  const entries = [...tagActivityCache.entries()].sort((a, b) => a[1].at - b[1].at);
+  for (const [key] of entries.slice(0, Math.ceil(entries.length * 0.2))) {
+    tagActivityCache.delete(key);
+  }
+}
+
+const TAG_ACTIVITY_FINAM_ERROR_CODES = new Set([
+  'finam_no_key',
+  'finam_maintenance',
+  'finam_auth_failed',
+  'finam_rate_limited',
+]);
+
+/**
+ * GET /api/news/tags/:tagId/activity?days=90 (auth)
+ * Нет привязки тег→инструмент → 404 no_instrument (фронт блок не рендерит).
+ * Техокно Finam: есть кэш (даже протухший) — отдаём (X-Cache: stale), иначе 503.
+ */
+router.get('/tags/:tagId/activity', authMiddleware, async (req: AuthRequest, res) => {
+  try {
+    const { tagId } = req.params;
+    const days = Math.min(parseInt(req.query.days as string, 10) || 90, 365);
+    const mskToday = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Moscow', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    const cacheKey = `${tagId}:${days}:${mskToday}`;
+
+    const cached = tagActivityCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < TAG_ACTIVITY_CACHE_TTL_MS) {
+      res.setHeader('X-Cache', 'hit');
+      return res.json(cached.payload);
+    }
+
+    const instrument = await getTagInstrument(tagId);
+    if (!instrument) {
+      return res.status(404).json({ error: 'no_instrument' });
+    }
+
+    let candles;
+    try {
+      candles = (await getDailyCandles(instrument.mic, instrument.ticker, days)).candles;
+    } catch (err: any) {
+      if (TAG_ACTIVITY_FINAM_ERROR_CODES.has(err.code)) {
+        if (cached) {
+          res.setHeader('X-Cache', 'stale');
+          return res.json(cached.payload);
+        }
+        return res.status(503).json({ error: 'market_unavailable' });
+      }
+      throw err;
+    }
+
+    const newsDaily = await getTagNewsDaily(tagId, days);
+    const payload = {
+      ticker: instrument.ticker,
+      exchange: instrument.mic,
+      days,
+      times: candles.map((c) => c.time),
+      ohlc: candles.map((c) => [c.open, c.close, c.low, c.high]),
+      volumes: candles.map((c) => c.volume ?? 0),
+      news_daily: newsDaily,
+      total: newsDaily.reduce((sum, r) => sum + r.count, 0),
+    };
+
+    evictTagActivityCache();
+    tagActivityCache.set(cacheKey, { at: Date.now(), payload });
+    res.setHeader('X-Cache', 'miss');
+    return res.json(payload);
+  } catch (err: any) {
+    if (TAG_ACTIVITY_FINAM_ERROR_CODES.has(err.code)) {
+      return res.status(503).json({ error: 'market_unavailable' });
+    }
+    console.error('[TagActivity] activity error:', err.message);
+    return res.status(500).json({ error: 'Failed to fetch tag activity' });
+  }
+});
+
+/**
+ * GET /api/news/tags/:tagId/articles?date=YYYY-MM-DD (auth)
+ * Новости тега за день (MSK) — панель дня под графиком активности.
+ */
+router.get('/tags/:tagId/articles', authMiddleware, async (req: AuthRequest, res) => {
+  try {
+    const { tagId } = req.params;
+    const { date } = req.query;
+    if (!date || typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      return res.status(400).json({ error: 'date must be YYYY-MM-DD' });
+    }
+    const articles = await getTagArticlesByDay(tagId, date);
+    return res.json({ tagId, date, articles });
+  } catch (err: any) {
+    console.error('[TagActivity] articles error:', err.message);
+    return res.status(500).json({ error: 'Failed to fetch tag articles' });
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// TZ-283 Задача 3 — «Итоги недели»: свежая запись саммари для тега
+// ═══════════════════════════════════════════════════════════════════════════
+
+/**
+ * GET /api/news/tags/:tagId/weekly-summary (auth)
+ * Свежая запись (текущая неделя при наличии, иначе прошлая). Нет записи → 404.
+ * Флаг TAG_WEEKLY_SUMMARY_ENABLED=false → 404 (рубильник отката без редеплоя).
+ */
+router.get('/tags/:tagId/weekly-summary', authMiddleware, async (req: AuthRequest, res) => {
+  try {
+    if (!isTagWeeklySummaryEnabled()) {
+      return res.status(404).json({ error: 'not_found' });
+    }
+    const { tagId } = req.params;
+    const result = USE_SQLITE
+      ? await query(
+          `SELECT week_start, bullets
+           FROM tag_weekly_summaries
+           WHERE tag_id = $1
+           ORDER BY week_start DESC
+           LIMIT 1`,
+          [tagId]
+        )
+      : await query(
+          `SELECT to_char(week_start, 'YYYY-MM-DD') AS week_start, bullets
+           FROM tag_weekly_summaries
+           WHERE tag_id = $1
+           ORDER BY week_start DESC
+           LIMIT 1`,
+          [tagId]
+        );
+    if (result.rows.length === 0) {
+      return res.status(404).json({ error: 'not_found' });
+    }
+    const row = result.rows[0];
+    const bullets = typeof row.bullets === 'string' ? JSON.parse(row.bullets) : row.bullets;
+
+    const refIds = [...new Set((Array.isArray(bullets) ? bullets : []).flatMap((b: any) => Array.isArray(b.refs) ? b.refs.map(String) : []))];
+    const linksById = new Map<string, { slug: string | null; title: string | null }>();
+    if (refIds.length > 0) {
+      const linksRes = USE_SQLITE
+        ? await query(
+            `SELECT id, slug, title_ru AS title FROM news WHERE id IN (${refIds.map(() => '?').join(',')})`,
+            refIds
+          )
+        : await query(
+            `SELECT id, slug, title_ru AS title FROM news WHERE id = ANY($1::uuid[])`,
+            [refIds]
+          );
+      for (const r of linksRes.rows) {
+        linksById.set(String(r.id), { slug: r.slug, title: r.title });
+      }
+    }
+
+    const weekStart = row.week_start;
+    const weekEnd = new Date(new Date(`${weekStart}T00:00:00Z`).getTime() + 6 * 24 * 3600 * 1000).toISOString().slice(0, 10);
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    return res.json({
+      week_start: weekStart,
+      week_end: weekEnd,
+      bullets: (Array.isArray(bullets) ? bullets : []).map((b: any) => ({
+        text: b.text,
+        links: (Array.isArray(b.refs) ? b.refs.map(String) : [])
+          .map((id: string) => linksById.get(id))
+          .filter((l: any) => l && l.slug),
+      })),
+    });
+  } catch (err: any) {
+    console.error('[TagWeeklySummary] route error:', err.message);
+    return res.status(500).json({ error: 'Failed to fetch weekly summary' });
   }
 });
 

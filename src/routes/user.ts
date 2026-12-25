@@ -142,12 +142,63 @@ router.get('/tags', authMiddleware, async (req: AuthRequest, res) => {
   try {
     const userId = req.user!.userId;
     const tags = await getUserTagsFull(userId);
+    // TZ-283 Задача 4: счётчики непрочитанного для пилюлей тег-ленты.
+    // Семантика «непрочитанное» — как в ленте: нет в user_news_reads, окно 90 дней.
+    const tagIds = tags.map((t: any) => t.tag_id).filter(Boolean);
+    const counts = await getTagUnreadCountsCached(userId, tagIds);
+    for (const t of tags) {
+      t.unread_count = counts[t.tag_id] || 0;
+    }
     res.json({ tags });
   } catch (err) {
     console.error('[Tags] Fetch error:', err);
     res.status(500).json({ error: 'Failed to fetch tags' });
   }
 });
+
+// TZ-283 Задача 4: per-user кэш счётчиков 60 с (паттерн popularTagsCached) —
+// счётчик самообновляется после прочтений без реалтайма (допуск ≤60 с, критерий 5).
+const TAG_UNREAD_CACHE_TTL_MS = 60 * 1000;
+const TAG_UNREAD_CACHE_MAX_SIZE = 10000;
+const tagUnreadCache = new Map<string, { at: number; counts: Record<string, number> }>();
+
+async function computeTagUnreadCounts(userId: string, tagIds: string[]): Promise<Record<string, number>> {
+  const counts: Record<string, number> = {};
+  if (tagIds.length === 0) return counts;
+  if (USE_SQLITE) {
+    for (const tagId of tagIds) {
+      const r = await query(
+        `SELECT COUNT(*) AS cnt FROM news
+         WHERE published_at > datetime('now', '-90 days')
+           AND matched_tags LIKE ?
+           AND NOT EXISTS (SELECT 1 FROM user_news_reads unr WHERE unr.user_id = ? AND unr.news_id = news.id)`,
+        [`%"${tagId}"%`, userId]
+      );
+      counts[tagId] = Number(r.rows[0]?.cnt || 0);
+    }
+    return counts;
+  }
+  const r = await query(
+    `SELECT mt AS tag_id, COUNT(DISTINCT n.id) AS cnt
+     FROM news n, unnest(n.matched_tags) AS mt
+     WHERE n.published_at > NOW() - INTERVAL '90 days'
+       AND mt = ANY($1::text[])
+       AND NOT EXISTS (SELECT 1 FROM user_news_reads unr WHERE unr.user_id = $2 AND unr.news_id = n.id)
+     GROUP BY mt`,
+    [tagIds, userId]
+  );
+  for (const row of r.rows) counts[String(row.tag_id)] = Number(row.cnt);
+  return counts;
+}
+
+async function getTagUnreadCountsCached(userId: string, tagIds: string[]): Promise<Record<string, number>> {
+  const hit = tagUnreadCache.get(userId);
+  if (hit && Date.now() - hit.at < TAG_UNREAD_CACHE_TTL_MS) return hit.counts;
+  const counts = await computeTagUnreadCounts(userId, tagIds);
+  if (tagUnreadCache.size > TAG_UNREAD_CACHE_MAX_SIZE) tagUnreadCache.clear();
+  tagUnreadCache.set(userId, { at: Date.now(), counts });
+  return counts;
+}
 
 // ТЗ-260 Задача 1: счётчики непрочитанных по тегам юзера (облако на главной).
 // Семантика «непрочитанное» — та же, что в ленте: отсутствие в

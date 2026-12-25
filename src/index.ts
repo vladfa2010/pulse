@@ -83,7 +83,7 @@ import { startVirusScanSweeper } from './services/education/virusScan'; // ТЗ-
 import { initEducationSeoBootHeal } from './services/education/seoRebuild'; // ТЗ-164: heal пропавших SEO-файлов после ручной заливки dist
 import { mediaGuard } from './services/storage/media';       // ТЗ-100 v15: отдача файлов /media
 import { apiLimiter, authLimiter, webhookLimiter, forgotPasswordLimiter, passwordResetFlowLimiter, promoValidateLimiter, adminLimiter, timemachineLimiter, checkRateLimit, ogRenderLimiter } from './middleware/rateLimit';
-import { startCron, startHeatmapFreezeCron, startClusteringCron, startTopicsNamingCron, startEducationMatchCron, startAnalyzeNewsCron, startKnowledgeGraphCron, startMcpCron, startViralityCron, startSourceStatsCron, startMcpSecurityCron, startClubAuditCron, startLessonReviewCron, startLessonTodoRemindersCron, startProactiveCron } from './services/cron';   // startCron (RSS) отключен (TZ_REMOVE_DUPLICATE_RSS_CRON); heatmap freeze — TZ-49; clustering — ТЗ-92 (флаг CLUSTERING_ENABLED); topics naming — ТЗ-115 (флаг TOPICS_ENABLED); education match catch-up — ТЗ-103 (флаг EDUCATION_MATCH_ENABLED); analyze news — ТЗ-150 задача 7 (без флага); knowledge graph — ТЗ-107 v3 (флаг EDUCATION_GRAPH_ENABLED); MCP-обслуживание — ТЗ-183 Задача 5; virality analytics — ТЗ-185; source stats daily — ТЗ-186; MCP security daily — ТЗ-190; club access audit — TZ-197-club; lesson todo reminders — ТЗ-251
+import { startCron, startHeatmapFreezeCron, startClusteringCron, startTopicsNamingCron, startTagWeeklySummaryCron, startEducationMatchCron, startAnalyzeNewsCron, startKnowledgeGraphCron, startMcpCron, startViralityCron, startSourceStatsCron, startMcpSecurityCron, startClubAuditCron, startLessonReviewCron, startLessonTodoRemindersCron, startProactiveCron } from './services/cron';   // startCron (RSS) отключен (TZ_REMOVE_DUPLICATE_RSS_CRON); heatmap freeze — TZ-49; clustering — ТЗ-92 (флаг CLUSTERING_ENABLED); topics naming — ТЗ-115 (флаг TOPICS_ENABLED); tag weekly summary — TZ-283 (флаг TAG_WEEKLY_SUMMARY_ENABLED); education match catch-up — ТЗ-103 (флаг EDUCATION_MATCH_ENABLED); analyze news — ТЗ-150 задача 7 (без флага); knowledge graph — ТЗ-107 v3 (флаг EDUCATION_GRAPH_ENABLED); MCP-обслуживание — ТЗ-183 Задача 5; virality analytics — ТЗ-185; source stats daily — ТЗ-186; MCP security daily — ТЗ-190; club access audit — TZ-197-club; lesson todo reminders — ТЗ-251
 import { mountMcp } from './mcp/index'; // ТЗ-183 Задача 1: транспорт /mcp (streamable HTTP, токены)
 import { startMcpCounterFlush } from './mcp/counters'; // ТЗ-185 Задача 1: requests_count, flush раз в минуту
 import { startMcpSecurityFlush } from './mcp/securityStats'; // ТЗ-190: счётчики безопасности /mcp, flush раз в минуту
@@ -5101,6 +5101,30 @@ END $$`,
       PRIMARY KEY (user_id, tags_hash)
     )`, name: 'bucket_summaries' },
     { sql: `CREATE INDEX IF NOT EXISTS idx_bs_cleanup ON bucket_summaries(range_end)`, name: 'idx_bs_cleanup' },
+    // TZ-283: «Итоги недели» по тегу — саммари LLM (cron пн 06:30 МСК). Свежая установка и прод догоняются одним statement.
+    { sql: `CREATE TABLE IF NOT EXISTS tag_weekly_summaries (
+      tag_id VARCHAR(50) NOT NULL REFERENCES user_defined_tags(tag_id) ON DELETE CASCADE,
+      week_start ${USE_SQLITE ? 'TEXT' : 'DATE'} NOT NULL,
+      bullets ${USE_SQLITE ? 'TEXT' : 'JSONB'} NOT NULL,
+      model VARCHAR(32) NOT NULL,
+      created_at ${USE_SQLITE ? 'TEXT' : 'TIMESTAMPTZ'} NOT NULL DEFAULT ${_SQL_NOW},
+      PRIMARY KEY (tag_id, week_start)
+    )`, name: 'tag_weekly_summaries' },
+    // TZ-283 Задача 1: стартовый маппинг тег→инструмент. Источник истины — enriched_data.symbol
+    // (формат TICKER@MIC, резолвит buildInstrumentsForTags/marketPublic). Админ правит руками в БД.
+    // Тикеры сверены со справочником Finam: BZ (Brent, SPBX), USDRUB_TOM (MOEX), GOLD (SPBX).
+    { sql: USE_SQLITE
+        ? `UPDATE user_defined_tags SET enriched_data = json_set(COALESCE(enriched_data, '{}'), '$.symbol', 'BZ@SPBX') WHERE tag_name = 'Нефть' AND json_extract(enriched_data, '$.symbol') IS NULL`
+        : `UPDATE user_defined_tags SET enriched_data = COALESCE(enriched_data, '{}'::jsonb) || '{"symbol":"BZ@SPBX"}'::jsonb WHERE tag_name = 'Нефть' AND (enriched_data->>'symbol') IS NULL`,
+      name: 'tag_instrument_seed_neft' },
+    { sql: USE_SQLITE
+        ? `UPDATE user_defined_tags SET enriched_data = json_set(COALESCE(enriched_data, '{}'), '$.symbol', 'USDRUB_TOM@MISX') WHERE tag_name = 'Рубль' AND json_extract(enriched_data, '$.symbol') IS NULL`
+        : `UPDATE user_defined_tags SET enriched_data = COALESCE(enriched_data, '{}'::jsonb) || '{"symbol":"USDRUB_TOM@MISX"}'::jsonb WHERE tag_name = 'Рубль' AND (enriched_data->>'symbol') IS NULL`,
+      name: 'tag_instrument_seed_rubl' },
+    { sql: USE_SQLITE
+        ? `UPDATE user_defined_tags SET enriched_data = json_set(COALESCE(enriched_data, '{}'), '$.symbol', 'GOLD@SPBX') WHERE tag_name = 'Сырьё' AND json_extract(enriched_data, '$.symbol') IS NULL`
+        : `UPDATE user_defined_tags SET enriched_data = COALESCE(enriched_data, '{}'::jsonb) || '{"symbol":"GOLD@SPBX"}'::jsonb WHERE tag_name = 'Сырьё' AND (enriched_data->>'symbol') IS NULL`,
+      name: 'tag_instrument_seed_syryo' },
   ];
   for (const m of migrations) {
     try {
@@ -5535,6 +5559,7 @@ END $$`,
       startHeatmapFreezeCron({ isShuttingDown: () => shuttingDown }); // News heatmap freeze — ежедневно 00:05 MSK (TZ-49)
       startClusteringCron({ isShuttingDown: () => shuttingDown }); // ТЗ-92: catch-up кластеризации (*/15) + сюжеты (ежечасно), флаг CLUSTERING_ENABLED
       startTopicsNamingCron({ isShuttingDown: () => shuttingDown }); // ТЗ-115: нейминг тем 04:10 МСК, флаг TOPICS_ENABLED
+      startTagWeeklySummaryCron({ isShuttingDown: () => shuttingDown }); // TZ-283: «Итоги недели» по тегам, пн 06:30 МСК, флаг TAG_WEEKLY_SUMMARY_ENABLED
       startEducationMatchCron({ isShuttingDown: () => shuttingDown }); // ТЗ-103: catch-up мэтчинга курсов ежечасно, флаг EDUCATION_MATCH_ENABLED
       startLessonReviewCron({ isShuttingDown: () => shuttingDown }); // ТЗ-237: дэйли-ревью выделений, 09:00 МСК
       startLessonTodoRemindersCron({ isShuttingDown: () => shuttingDown }); // ТЗ-251: пуш-напоминания о делах урока, 10:00 МСК

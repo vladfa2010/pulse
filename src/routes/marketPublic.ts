@@ -19,6 +19,9 @@ import { sendMarketError } from '../services/market/sendMarketError';
 import { formatMskLocal } from '../services/market/utils';
 import { getIndexQuote } from '../services/market/moexIssAdapter';
 import { requireFeatureGate } from '../middleware/requireFeatureGate';
+import { getTagInstrument } from '../services/tagInstrument'; // TZ-283: маппинг тег→инструмент
+
+const USE_SQLITE = process.env.NODE_ENV !== 'production' && !process.env.DATABASE_URL;
 
 const router = Router();
 
@@ -146,6 +149,173 @@ router.get('/news-chart', async (req, res) => {
     return res.status(500).json({ error: 'market_unavailable' });
   }
 });
+
+// ═══════════════════════════════════════════════════════════════════════════
+// TZ-283 Задача 2 — график инструмента тега (тег-лента, карусель ТФ 5м/Д/М)
+// ═══════════════════════════════════════════════════════════════════════════
+
+const TAG_CHART_CACHE_TTL_MS = 5 * 60 * 1000;
+const TAG_CHART_CACHE_MAX_SIZE = 2000;
+// Ключ: tag_id:tf:date (date — торговый день снимка; меняется → перезапрос у Finam)
+const tagChartCache = new Map<string, { at: number; payload: any }>();
+
+const TAG_CHART_FINAM_ERROR_CODES = new Set([
+  'finam_no_key',
+  'finam_maintenance',
+  'finam_auth_failed',
+  'finam_rate_limited',
+]);
+
+function evictTagChartCache(): void {
+  if (tagChartCache.size <= TAG_CHART_CACHE_MAX_SIZE) return;
+  const entries = [...tagChartCache.entries()].sort((a, b) => a[1].at - b[1].at);
+  for (const [key] of entries.slice(0, Math.ceil(entries.length * 0.2))) {
+    tagChartCache.delete(key);
+  }
+}
+
+/**
+ * GET /api/market/tag-chart?tag_id=<id>&tf=5m|d|m  (auth)
+ * Маппинг тег→инструмент — enriched_data.symbol (сервис tagInstrument).
+ * Нет привязки → 404 no_instrument (фронт блок не рендерит).
+ * Техокно Finam 05:00–06:15 МСК: есть кэш (даже протухший) — отдаём его
+ * (X-Cache: stale); кэша нет — 503 market_unavailable.
+ */
+router.get('/tag-chart', authMiddleware, async (req: AuthRequest, res) => {
+  const tagId = req.query.tag_id as string;
+  const tf = (req.query.tf as string) || '5m';
+  if (!tagId || !['5m', 'd', 'm'].includes(tf)) {
+    return res.status(400).json({ error: 'tag_id and tf (5m|d|m) required' });
+  }
+
+  try {
+    const instrument = await getTagInstrument(tagId);
+    if (!instrument) {
+      return res.status(404).json({ error: 'no_instrument' });
+    }
+
+    let cacheDate: string;
+    if (tf === '5m') {
+      cacheDate = dateInTz(new Date().toISOString(), 'Europe/Moscow');
+    } else if (tf === 'd') {
+      cacheDate = dateInTz(new Date().toISOString(), 'Europe/Moscow').slice(0, 7);
+    } else {
+      cacheDate = String(dateInTz(new Date().toISOString(), 'Europe/Moscow').slice(0, 4));
+    }
+    const cacheKey = `${tagId}:${tf}:${cacheDate}`;
+
+    const cached = tagChartCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < TAG_CHART_CACHE_TTL_MS) {
+      res.setHeader('X-Cache', 'hit');
+      return res.json(cached.payload);
+    }
+
+    let candles: MarketCandle[];
+    try {
+      candles = await loadTagChartCandles(instrument.mic, instrument.ticker, tf);
+    } catch (err: any) {
+      if (TAG_CHART_FINAM_ERROR_CODES.has(err.code)) {
+        // Техокно Finam: отдаём устаревший снимок, если он есть
+        if (cached) {
+          res.setHeader('X-Cache', 'stale');
+          return res.json(cached.payload);
+        }
+        return res.status(503).json({ error: 'market_unavailable' });
+      }
+      throw err;
+    }
+
+    const times = candles.map((c) => c.time);
+    const endBound = candles.length
+      ? new Date(new Date(candles[candles.length - 1].time).getTime() + (tf === '5m' ? 5 * 60 * 1000 : 24 * 3600 * 1000)).toISOString()
+      : new Date().toISOString();
+
+    let markersRes;
+    if (USE_SQLITE) {
+      markersRes = await query(
+        `SELECT id, slug, title_ru AS title, source, published_at FROM news
+         WHERE matched_tags LIKE '%"${tagId}"%'
+           AND published_at >= ? AND published_at <= ?
+         ORDER BY published_at ASC LIMIT 30`,
+        [times[0] || new Date(0).toISOString(), endBound]
+      );
+    } else {
+      markersRes = await query(
+        `SELECT id, slug, title_ru AS title, source, published_at FROM news
+         WHERE matched_tags @> ARRAY[$1]::text[]
+           AND published_at >= $2 AND published_at <= $3
+         ORDER BY published_at ASC LIMIT 30`,
+        [tagId, times[0] || new Date(0).toISOString(), endBound]
+      );
+    }
+
+    const first = candles[0];
+    const last = candles[candles.length - 1];
+    const payload = {
+      ticker: instrument.ticker,
+      exchange: instrument.mic,
+      tf,
+      times,
+      ohlc: candles.map((c) => [c.open, c.close, c.low, c.high]),
+      volumes: candles.map((c) => c.volume ?? 0),
+      news_markers: (markersRes.rows || []).map((r: any) => ({
+        id: r.id,
+        slug: r.slug,
+        title: r.title,
+        source: r.source,
+        published_at: r.published_at,
+      })),
+      price: {
+        last: last ? last.close : null,
+        chg_pct: first && last && first.open ? Number((((last.close - first.open) / first.open) * 100).toFixed(2)) : null,
+      },
+    };
+
+    evictTagChartCache();
+    tagChartCache.set(cacheKey, { at: Date.now(), payload });
+    res.setHeader('X-Cache', 'miss');
+    return res.json(payload);
+  } catch (err: any) {
+    if (TAG_CHART_FINAM_ERROR_CODES.has(err.code)) {
+      return res.status(503).json({ error: 'market_unavailable' });
+    }
+    console.error('[marketPublic] tag-chart error:', err.message);
+    return res.status(500).json({ error: 'market_unavailable' });
+  }
+});
+
+/** Свечи для tf: 5м — сегодня МСК, фолбэк на ближайший торговый день (паттерн /news-chart). */
+async function loadTagChartCandles(mic: string, ticker: string, tf: string): Promise<MarketCandle[]> {
+  if (tf === 'd') {
+    const { candles } = await getDailyCandles(mic, ticker, 90);
+    return candles;
+  }
+  if (tf === 'm') {
+    const { candles } = await getWeeklyCandles(mic, ticker, 260);
+    return candles;
+  }
+  // 5m: сегодня в МСК; пусто (выходной/праздник/до открытия) — ближайший предшествующий торговый день
+  let day = dateInTz(new Date().toISOString(), 'Europe/Moscow');
+  let { candles } = await getIntraday5minRange(mic, ticker, day, day);
+  if (candles.length === 0) {
+    const { candles: daily } = await getDailyCandles(mic, ticker, 15);
+    const dailyMap = new Map(daily.map((c) => [c.time.slice(0, 10), c]));
+    const pubDate = day;
+    let nearestDate: string | null = null;
+    for (let i = 1; i <= 5; i++) {
+      const d = addDays(pubDate, -i);
+      if (dailyMap.has(d)) {
+        nearestDate = d;
+        break;
+      }
+    }
+    if (nearestDate) {
+      day = nearestDate;
+      candles = (await getIntraday5minRange(mic, ticker, day, day)).candles;
+    }
+  }
+  return candles;
+}
 
 /**
  * Построение свечных инструментов для списка тегов (до 3 с инструментом),
