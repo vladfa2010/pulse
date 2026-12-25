@@ -34,6 +34,13 @@ import type { AuthRequest } from '../middleware/auth';
 const router = Router();
 const USE_SQLITE = process.env.USE_SQLITE === 'true';
 
+/** ТЗ-285 Задача 1: нормализация символов фабрики — 'GTRK@MISX' → 'GTRK'.
+ *  Идемпотентна (символы без '@' проходят как есть). */
+export function stripMic(symbol: string): string {
+  const at = symbol.indexOf('@');
+  return at > 0 ? symbol.slice(0, at) : symbol;
+}
+
 // ── news24: «N новостей за 24 ч» по тегам-тикерам — кэш 60 с в памяти процесса ──
 
 interface News24Bundle {
@@ -156,7 +163,7 @@ router.get('/leaders', optionalAuth, async (_req: AuthRequest, res) => {
       newsMap.counts.get(symbol.split('@')[0].toUpperCase()) ?? 0;
     const tagOf = (symbol: string): string | null =>
       newsMap.tagByTicker.get(symbol.split('@')[0].toUpperCase()) ?? null;
-    const rows = data.rows.map((r) => ({ ...r, news24: news24Of(r.symbol), tag: tagOf(r.symbol) }));
+    const rows = data.rows.map((r) => ({ ...r, ticker: stripMic(r.symbol), news24: news24Of(r.symbol), tag: tagOf(r.symbol) }));
     res.json({ rows, updated_at: data.updated_at });
   } catch (err: any) {
     console.error('[MarketMap] /leaders failed:', err.message);
@@ -172,7 +179,8 @@ router.get('/volumes', optionalAuth, (_req: AuthRequest, res) => {
     const m15 = timeMachineClient.getRows('volume15m');
     const updated_at =
       [day.updated_at, hour.updated_at, m15.updated_at].filter(Boolean).sort().pop() ?? null;
-    res.json({ day: day.rows, hour: hour.rows, m15: m15.rows, updated_at });
+    const withTicker = (rows: unknown[]) => (rows as Array<{ symbol: string }>).map((r) => ({ ...r, ticker: stripMic(r.symbol) }));
+    res.json({ day: withTicker(day.rows), hour: withTicker(hour.rows), m15: withTicker(m15.rows), updated_at });
   } catch (err: any) {
     console.error('[MarketMap] /volumes failed:', err.message);
     res.status(500).json({ error: 'internal error' });
@@ -182,7 +190,8 @@ router.get('/volumes', optionalAuth, (_req: AuthRequest, res) => {
 /** Монстры стакана (гейт l2monsters). */
 router.get('/monsters', optionalAuth, requireL2Monsters, (_req: AuthRequest, res) => {
   try {
-    res.json(timeMachineClient.getRows('level2monsters'));
+    const data = timeMachineClient.getRows('level2monsters') as { rows: Array<{ symbol: string }>; updated_at: string | null; row_count: number };
+    res.json({ ...data, rows: data.rows.map((r) => ({ ...r, ticker: stripMic(r.symbol) })) });
   } catch (err: any) {
     console.error('[MarketMap] /monsters failed:', err.message);
     res.status(500).json({ error: 'internal error' });
@@ -213,7 +222,8 @@ router.get('/monsters/balance', optionalAuth, requireL2Monsters, (_req: AuthRequ
         return { symbol, bidVol: v.bid, askVol: v.ask, bidPct, askPct: Math.round((100 - bidPct) * 10) / 10 };
       })
       .sort((a, b) => b.bidVol + b.askVol - (a.bidVol + a.askVol))
-      .slice(0, 10);
+      .slice(0, 10)
+      .map((r) => ({ ...r, ticker: stripMic(r.symbol) }));
     res.json({ rows, updated_at: data.updated_at });
   } catch (err: any) {
     console.error('[MarketMap] /monsters/balance failed:', err.message);
