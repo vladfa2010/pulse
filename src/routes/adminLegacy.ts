@@ -644,7 +644,8 @@ router.get('/tags/auto', adminMiddleware, async (req, res) => {
             MAX(n.published_at) AS last_article_at
           FROM user_defined_tags t
           LEFT JOIN portfolios p ON p.tag_id = t.tag_id
-          LEFT JOIN news n ON t.tag_id = ANY(n.matched_tags) AND n.published_at > datetime('now', '-30 days')
+          LEFT JOIN news n ON n.published_at > datetime('now', '-30 days')
+            AND EXISTS (SELECT 1 FROM json_each(n.matched_tags) j WHERE j.value = t.tag_id)
           WHERE json_extract(t.enriched_data, '$._auto') IS NOT NULL
           GROUP BY t.tag_id, t.tag_name, t.tag_type, t.is_verified, t.created_at, t.enriched_data
           ORDER BY t.created_at DESC

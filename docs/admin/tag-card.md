@@ -126,12 +126,18 @@ GET /admin/tags/:tagId/articles-by-day?date=2026-08-20
 ### 4.3 Управление тегом
 
 ```
+GET    /admin/tags/auto             — реестр автотегов (маркер _auto), TZ-286
+PATCH  /admin/tags/:tagId/auto-hide — скрыть/показать автотег на карте ({ hidden }) — меняет только _auto.hidden, маркер _backfill сохраняется
 PUT    /admin/tags/:tagId        — inline editing
 POST   /admin/tags/:tagId/enrich — LLM enrichment
 POST   /admin/tags/:tagId/backfill-matches — keyword matching
 POST   /admin/backfill           — slug backfill
 DELETE /admin/tags/:tagId
 ```
+
+**Маркер `_auto` в `enriched_data`** (пишет фабрика TZ-286): `{ sources: string[], first_symbol, created_at, hidden }` — `sources` дополняется при повторном появлении тикера в других потоках; `hidden=true` исключает тег из маппинга карты «Где активность» (`/api/market-map/leaders`: `tag`/`news24` → null), но не из реестра и не из подписок. Общий список `GET /admin/tags` отдаёт флаг `is_auto` для бейджа «auto».
+
+**GET /admin/tags/auto** возвращает строки с оценочными полями качества: `ticker`, `sources`, `hidden`, `llm_enriched` (признак — непустой `description_ru`), `backfill_matched`/`backfill_status` (из соседнего маркера `_backfill`), `articles_24h`, `articles_7d`, `subscriber_count`, `last_article_at`. Ручка зарегистрирована ДО `/admin/tags/:tagId`, иначе Express сматчит 'auto' как tagId.
 
 **PUT /admin/tags/:tagId** принимает поля из `TAG_UPDATE_RULES`, включая `ticker`, `symbol`, `mic`, `exchange`, `isin`.
 

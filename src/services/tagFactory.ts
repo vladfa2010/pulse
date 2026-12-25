@@ -8,7 +8,8 @@
  * это: скан раз в 10 минут собирает символы из leaders/volumeDay/volumeHour/
  * volume15m/level2monsters и создаёт платформенный тег (владелец — служебный
  * юзер System) без порогов и дневного капа — шторм первого прогона сдерживаем
- * throttle-очередью (TAG_FACTORY_PER_MIN созданий/мин, дефолт 10).
+ * throttle-очередью (TAG_FACTORY_PER_MIN созданий на прогон скана, дефолт 10 —
+ * фактически ≤1 тег/мин).
  *
  * Ключевые решения (аудиты v2–v5 спеки):
  * - Дедуп по БАЗЕ тикера: `BABA-RM@MISX` → тег `BABA`, но enriched_data.symbol
@@ -183,11 +184,11 @@ async function findExistingByTicker(base: string): Promise<ExistingTag | null> {
 async function createAutoTag(candidate: FactoryCandidate, systemUserId: string): Promise<string> {
   const name = candidate.name || candidate.base;
   let tagId = slugifyTagId(name);
-  // коллизия PK → суффикс -2, -3, …
+  // коллизия PK → суффикс -2, -3, … (кап 50 = VARCHAR(50) колонки)
   for (let i = 2; ; i++) {
     const clash = await query('SELECT 1 FROM user_defined_tags WHERE tag_id = $1', [tagId]);
     if (clash.rows.length === 0) break;
-    tagId = `${slugifyTagId(name)}-${i}`.substring(0, 60);
+    tagId = `${slugifyTagId(name)}-${i}`.substring(0, 50);
   }
 
   const keywords = [...new Set([candidate.base.toLowerCase(), name.toLowerCase()])];
@@ -353,6 +354,8 @@ export interface TagFactoryScanResult {
  * Полный скан: собирает кандидатов, дедупит против словаря тегов, новые —
  * в throttle-очередь, существующие фабричные — дополняет sources. Идемпотентен:
  * пропущенные из-за лимита тикеры подхватятся следующим прогоном.
+ * Темп созданий: до TAG_FACTORY_PER_MIN на прогон скана (скан раз в 10 мин) —
+ * фактически ≤1 тег/мин, шторм первого прогона размазан по часам.
  */
 export async function runTagFactoryScan(): Promise<TagFactoryScanResult> {
   const candidates = await collectCandidates();
