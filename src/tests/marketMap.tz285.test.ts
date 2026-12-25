@@ -29,3 +29,5 @@ check('пустая строка', stripMic('') === '');
 
 console.log(`\n${failed === 0 ? 'ALL PASSED' : 'FAILED'} — ${passed} passed, ${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
+
+export {};
