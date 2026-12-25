@@ -324,7 +324,7 @@ FINAM_MARKET_SECRET=tapi_sk_... npx ts-node --transpile-only src/scripts/testFin
 
 ## Ручки рыночных данных (ТЗ-280)
 
-Read-only ручки `/api/market/search|candles|quote`. Изначально созданы для RU-коннектора терминала dsh-trading (ТЗ-282); **терминал свёрнут 25.12.2026, ручки остаются работать** как платформа рыночных данных (потребители — продуктовые фичи PULSE). Монтированы в `marketPublicRoutes`, гейт — фича-флаг `ai_fund` (только premium/club; `src/middleware/requireFeatureGate.ts` — обобщение `requirePremium`).
+Read-only ручки `/api/market/search|candles|quote`. Изначально созданы для RU-коннектора терминала dsh-trading (ТЗ-282); **терминал свёрнут 25.12.2026, ручки остаются работать** как платформа рыночных данных (потребители — продуктовые фичи PULSE). Монтированы в `marketPublicRoutes`. **Авторизация: обязательный JWT (`authMiddleware`) + тарифный гейт** — фича-флаг `ai_fund` (только premium/club; `src/middleware/requireFeatureGate.ts` — обобщение `requirePremium`). Аноним → 401, Free/Pro → 403 (upgrade-поля).
 
 | Ручка | Контракт | Кэш |
 |---|---|---|
