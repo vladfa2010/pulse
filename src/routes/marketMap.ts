@@ -49,7 +49,16 @@ async function loadNews24(): Promise<Map<string, number>> {
   if (news24Cache && now - news24Cache.at < NEWS24_CACHE_TTL_MS) return news24Cache.map;
   const map = new Map<string, number>();
   try {
-    const sql = USE_SQLITE
+    // Источник маппинга — платформенный: user_defined_tags.enriched_data.ticker.
+    // Теги в новостях — имена/синонимы ('газпрнефть'), тикеры лидеров — 'GAZP@MISX'.
+    const tickerExpr = USE_SQLITE ? "json_extract(enriched_data, '$.ticker')" : "enriched_data->>'ticker'";
+    const tagRows = await query(
+      `SELECT tag_name, ${tickerExpr} AS ticker FROM user_defined_tags WHERE ${tickerExpr} IS NOT NULL AND ${tickerExpr} <> ''`
+    );
+    const tickerByTag = new Map<string, string>();
+    for (const row of tagRows.rows) tickerByTag.set(String(row.tag_name), String(row.ticker).toUpperCase());
+
+    const countSql = USE_SQLITE
       ? `SELECT TRIM(j.value) AS tag, COUNT(*) AS cnt
          FROM news, json_each(news.matched_tags) j
          WHERE created_at > datetime('now', '-24 hours') AND TRIM(j.value) <> ''
@@ -58,9 +67,11 @@ async function loadNews24(): Promise<Map<string, number>> {
          FROM news, unnest(matched_tags) AS tag
          WHERE created_at > NOW() - INTERVAL '24 hours' AND tag <> ''
          GROUP BY tag`;
-    const result = await query(sql);
+    const result = await query(countSql);
     for (const row of result.rows) {
-      map.set(String(row.tag), Number(row.cnt));
+      const ticker = tickerByTag.get(String(row.tag));
+      if (!ticker) continue;
+      map.set(ticker, (map.get(ticker) ?? 0) + Number(row.cnt));
     }
   } catch (err: any) {
     // Деградация: без новостей показываем карту с news24 = 0, не 500.
@@ -118,10 +129,9 @@ router.get('/leaders', optionalAuth, async (_req: AuthRequest, res) => {
   try {
     const data = timeMachineClient.getRows('leaders') as { rows: LeaderRow[]; updated_at: string | null };
     const newsMap = await loadNews24();
-    // Маппинг: leaders приходят как 'SBER@MISX', теги — как 'SBER' (риск №4 ТЗ-284
-    // подтвердился на проде) — ищем точное совпадение, затем тикер без '@MIC'.
+    // Маппинг: leaders 'SBER@MISX' → тикер 'SBER' (в верхнем регистре — как в БД тегов).
     const news24Of = (symbol: string): number =>
-      newsMap.get(symbol) ?? newsMap.get(symbol.split('@')[0]) ?? 0;
+      newsMap.get(symbol.split('@')[0].toUpperCase()) ?? 0;
     const rows = data.rows.map((r) => ({ ...r, news24: news24Of(r.symbol) }));
     res.json({ rows, updated_at: data.updated_at });
   } catch (err: any) {
