@@ -6,8 +6,8 @@
 -- этот файл источник истины для свежих установок.
 -- ============================================================
 
-INSERT INTO features_registry (id, label, description)
-VALUES ('l2monsters', 'Монстры стакана L2', 'Монстры стакана на странице «Где активность»')
+INSERT INTO features_registry (id, label, description, integration_status)
+VALUES ('l2monsters', 'Монстры стакана L2', 'Монстры стакана на странице «Где активность»', 'integrated')
 ON CONFLICT (id) DO NOTHING;
 
 UPDATE subscription_plans

@@ -975,7 +975,10 @@ export async function getUserTagsFull(userId: string): Promise<any[]> {
          p.is_frozen,
          p.created_at,
          CASE WHEN udt.enriched_data IS NOT NULL THEN TRUE ELSE FALSE END AS enriched,
-         COALESCE(cnt.news_per_month, 0) AS news_per_month
+         COALESCE(cnt.news_per_month, 0) AS news_per_month,
+         CASE WHEN udt.enriched_data IS NOT NULL
+              THEN ${process.env.USE_SQLITE === 'true' ? "json_extract(udt.enriched_data, '$.ticker')" : "udt.enriched_data->>'ticker'"}
+              ELSE NULL END AS ticker
        FROM portfolios p
        LEFT JOIN user_defined_tags udt ON udt.tag_id = p.tag_id
        LEFT JOIN (

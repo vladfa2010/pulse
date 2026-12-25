@@ -4799,7 +4799,7 @@ async function start() {
         ? `UPDATE subscription_plans SET features = json_set(features, '$.l2monsters', json('true')), updated_at = datetime('now') WHERE id IN ('premium','club') AND json_extract(features, '$.l2monsters') IS NULL`
         : `UPDATE subscription_plans SET features = features || '{"l2monsters":true}'::jsonb, updated_at = ${_SQL_NOW} WHERE id IN ('premium','club') AND features->>'l2monsters' IS NULL`,
       name: 'subscription_plans_l2monsters' },
-    // ТЗ-284 (старое): отчёты и сессии терминала «ИИ хедж-фонд» (запись — сервисный токен, чтение — владелец)
+    // ТЗ-280-хеджфонд (контур свёрнут 2026-12-25, ручки dormant): отчёты/сессии терминала — запись сервисным токеном, чтение владельцем
     { sql: `CREATE TABLE IF NOT EXISTS hedge_fund_reports (id ${USE_SQLITE ? 'TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(16))))' : 'UUID PRIMARY KEY DEFAULT uuid_generate_v4()'}, user_id ${USE_SQLITE ? 'TEXT' : 'UUID'} REFERENCES users(id) ON DELETE SET NULL, session_id VARCHAR(64) NOT NULL UNIQUE, status TEXT NOT NULL DEFAULT 'running', summary TEXT NOT NULL DEFAULT '', payload ${USE_SQLITE ? 'TEXT' : 'JSONB'} NOT NULL DEFAULT ${USE_SQLITE ? `'{}'` : `'{}'` + '::jsonb'}, created_at ${USE_SQLITE ? 'TEXT' : 'TIMESTAMPTZ'} DEFAULT ${_SQL_NOW}, updated_at ${USE_SQLITE ? 'TEXT' : 'TIMESTAMPTZ'} DEFAULT ${_SQL_NOW})`, name: 'hedge_fund_reports' },
     { sql: `CREATE INDEX IF NOT EXISTS idx_hedge_fund_reports_user_created ON hedge_fund_reports(user_id, created_at DESC)`, name: 'idx_hedge_fund_reports_user_created' },
     // ТЗ-209: многоразовые шеринговые ссылки на результат фактчека (TTL 7 дней, без сгорания)

@@ -44,6 +44,8 @@ interface News24Bundle {
   tagByTicker: Map<string, string>;
 }
 let news24Cache: News24Bundle | null = null;
+/** Single-flight: при просрочке кэша N параллельных запросов ждут ОДИН прогон SQL. */
+let news24Inflight: Promise<News24Bundle> | null = null;
 const NEWS24_CACHE_TTL_MS = 60_000;
 
 /**
@@ -51,9 +53,17 @@ const NEWS24_CACHE_TTL_MS = 60_000;
  * любой набор; фронт поллит раз в 60 с, кэш обязателен по ТЗ-284 §4).
  * Фолбэк маппинга «symbol = tag_name»: нет тега → 0 (frontend решает слой).
  */
-async function loadNews24(): Promise<News24Bundle> {
+function loadNews24(): Promise<News24Bundle> {
   const now = Date.now();
-  if (news24Cache && now - news24Cache.at < NEWS24_CACHE_TTL_MS) return news24Cache;
+  if (news24Cache && now - news24Cache.at < NEWS24_CACHE_TTL_MS) return Promise.resolve(news24Cache);
+  if (news24Inflight) return news24Inflight;
+  news24Inflight = loadNews24Inner(now).finally(() => {
+    news24Inflight = null;
+  });
+  return news24Inflight;
+}
+
+async function loadNews24Inner(now: number): Promise<News24Bundle> {
   const counts = new Map<string, number>();
   const tagByTicker = new Map<string, string>();
   try {
