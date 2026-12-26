@@ -291,13 +291,9 @@ export async function enrichAutoTag(
       );
     }
 
-    invalidateUserTagsCache();
-    wakeUpNoTagsArticlesCoalesced().catch((err: any) =>
-      console.error('[TagFactory] wakeUpNoTagsArticlesCoalesced error:', err.message)
-    );
-    backfillTagMatches(tagId, { dryRun: false }).catch((err: any) =>
-      console.error('[TagFactory] backfillTagMatches error:', err.message)
-    );
+    // Side effects (invalidate/wakeUp/backfill) — НЕ здесь: безусловно в drainQueue
+    // после createAutoTag, иначе при выключенном/упавшем LLM тег остаётся без
+    // ретроскана (ревью TZ-286).
     console.log(`[TagFactory] enriched ${tagId}: type=${finalType}, keywords=${allKeywords.length}`);
   } catch (err: any) {
     console.error(`[TagFactory] enrich failed for ${tagId}:`, err.message);
@@ -327,12 +323,24 @@ async function drainQueue(): Promise<void> {
       queuedKeys.delete(item.candidate.base.toUpperCase());
       try {
         const tagId = await createAutoTag(item.candidate, systemUserId);
+        // Ревью TZ-286: side effects — БЕЗУСЛОВНО после создания тега, иначе при
+        // выключенном/упавшем LLM (enrichAutoTag ранний выход) ретроскан новостей
+        // никогда не запустится и страница тега останется исторически пустой.
+        // Порядок: invalidate → wakeUp → enrich (опционален) → backfill (маркер
+        // _backfill пишется ПОСЛЕ слияния обогащения).
+        invalidateUserTagsCache();
+        wakeUpNoTagsArticlesCoalesced().catch((err: any) =>
+          console.error('[TagFactory] wakeUpNoTagsArticlesCoalesced error:', err.message)
+        );
         await enrichAutoTag(tagId, item.name, {
           base: item.candidate.base,
           marketSymbol: item.candidate.marketSymbol,
           mic: 'MISX',
           companyName: item.candidate.name,
         });
+        backfillTagMatches(tagId, { dryRun: false }).catch((err: any) =>
+          console.error('[TagFactory] backfillTagMatches error:', err.message)
+        );
       } catch (err: any) {
         console.error(`[TagFactory] create/enrich failed for ${item.candidate.base}:`, err.message);
       }
