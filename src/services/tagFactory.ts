@@ -22,6 +22,7 @@
  */
 
 import { query } from '../config/db';
+import { scheduleCronOnDispatcher } from './bootSchedule';
 import { stripMic } from '../routes/marketMap';
 import { resolveTicker } from './market/finamMarketAdapter';
 import { timeMachineClient } from './timemachine/client';
@@ -455,8 +456,13 @@ export function startTagFactoryBackfillFlush(opts?: { isShuttingDown?: () => boo
     console.log('[Cron] Tag factory disabled (TAG_FACTORY_ENABLED=false) — backfill flush not scheduled');
     return;
   }
-  const intervalMs = backfillFlushMin() * 60_000;
-  const timer = setInterval(() => {
+  // ТЗ-290.5: был setInterval(15 мин) — первый тик 900 с мёртв от дефекта
+  // длинных таймеров окружения (находка ревизии 27.12, флуш молча не работал).
+  // → диспетчер: */15 минут. Период env сохранён только для совместимости
+  // лога; фактический ритм — cron-выражение (поддержаны 5/10/15/30 мин).
+  const flushMin = backfillFlushMin();
+  const cronExpr = flushMin <= 5 ? '*/5 * * * *' : flushMin <= 10 ? '*/10 * * * *' : flushMin <= 15 ? '*/15 * * * *' : '*/30 * * * *';
+  scheduleCronOnDispatcher(cronExpr, () => {
     if (opts?.isShuttingDown?.()) return;
     if (pendingBackfill.size === 0) return;
     if (isBackfillBusy()) {
@@ -470,7 +476,7 @@ export function startTagFactoryBackfillFlush(opts?: { isShuttingDown?: () => boo
     backfillTagsBatch(tagIds).catch((err: any) =>
       console.error('[TagFactory] backfillTagsBatch error:', err.message)
     );
-  }, intervalMs);
-  console.log(`[Cron] Tag factory backfill flush scheduled every ${backfillFlushMin()} min (batch cap ${backfillBatchCap()})`);
-  return () => clearInterval(timer);
+  }, { name: 'tag-factory-backfill-flush', isShuttingDown: opts?.isShuttingDown });
+  console.log(`[Cron] Tag factory backfill flush scheduled on dispatcher (${cronExpr}, batch cap ${backfillBatchCap()})`);
+  return undefined;
 }

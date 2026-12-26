@@ -5569,9 +5569,11 @@ END $$`,
   // стартует от первого тика.
   afterBootQuiet('warmPopularTagsCache', () => {
     warmPopularTagsCache();
-    setInterval(() => {
+    // ТЗ-290.5: был setInterval(14 мин) — первый тик 840 с мёртв от дефекта
+    // длинных таймеров (находка ревизии 27.12) → повторный прогрев на диспетчере.
+    scheduleCronOnDispatcher('*/14 * * * *', () => {
       if (!shuttingDown) warmPopularTagsCache();
-    }, 14 * 60 * 1000);
+    }, { name: 'popular-tags-cache-refresh', isShuttingDown: () => shuttingDown });
   }, 4, () => shuttingDown);
 
   // ─── Шаг 4b: Отложенный ANALYZE news ────────────────────────────────
