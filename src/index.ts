@@ -33,7 +33,7 @@ import factCheckRequestsRoutes from './routes/factCheckRequests';
 import { startFactCheckCron } from './services/factCheck';
 import { startFactCheckRequestCron } from './services/factCheckRequests';
 import { markProcessorShutdown } from './services/newsProcessor';
-import { afterBootQuiet, startQuietWindowMarkers, markBootEvent, scheduleBootReport, rotateCpuProfiles } from './services/bootSchedule';  // ТЗ-290: boot-окно (тихое окно первых тиков, boot-grace, BootReport)
+import { afterBootQuiet, startQuietWindowMarkers, markBootEvent, scheduleBootReport, rotateCpuProfiles, scheduleCronOnDispatcher, startPoolWatchdog } from './services/bootSchedule';  // ТЗ-290: boot-окно (тихое окно первых тиков, boot-grace, BootReport); ТЗ-290.5: расписания — на диспетчере (длинные таймеры окружения мертвы)
 import paymentRoutes from './routes/payment';
 import plansRoutes from './routes/plans';
 import promoRoutes from './routes/promo';
@@ -98,8 +98,8 @@ import { encryptionKeyConfigured } from './services/crypto';
 import notificationsRouter from './routes/notifications';
 import brokerKeysRouter from './routes/brokerKeys';
 import portfolioRouter from './routes/portfolio';
-import cron from 'node-cron';
 import { resetDailyWindows, refreshImoexCache } from './services/sentimentIndex';
+import { notifyAdminsSystemAlert } from './services/adminAlerts';
 import { sendSentimentVotePush } from './services/push';
 import { processScheduledDowngrades, processAutoRenewals, processTrialExpirations, getPlanById, sendExpiryNotifications, expireStalePendingPayments, requireFeature } from './services/subscription';
 import { isUserEventType } from './types/events';
@@ -4397,8 +4397,8 @@ async function start() {
 
   // ТЗ-290: boot-окно. Тихое окно (BOOT_QUIET_MIN) — первые тики тяжёлых
   // контуров переносим за него (afterBootQuiet), лог-маркеры читают шторм.
-  if (process.env.BOOT_CPU_PROF === 'true') {
-    rotateCpuProfiles(); // ротация .cpuprofile: держим 3 последних
+  if (process.env.BOOT_CPU_PROF_ENABLED === '1' || process.env.BOOT_CPU_PROF_ENABLED === 'true' || process.env.BOOT_CPU_PROF === 'true') {
+    rotateCpuProfiles(); // ротация .cpuprofile: держим 3 последних (включение — BOOT_CPU_PROF_ENABLED, см. compose)
   }
   startQuietWindowMarkers(() => shuttingDown);
 
@@ -5504,7 +5504,38 @@ END $$`,
   // и планируем разовый отчёт через ~25 мин (длительности фаз, max RSS, пулы).
   markBootEvent('migrations');
   console.log('[Boot] migrations done');
-  scheduleBootReport({ isShuttingDown: () => shuttingDown, getPoolMetrics });
+  scheduleBootReport({
+    isShuttingDown: () => shuttingDown,
+    getPoolMetrics,
+    // ТЗ-290.5: acquireTimeouts > 0 у любого пула — алерт админам (web-пул не
+    // доотдал соединения → юзеры могли видеть ошибки). Best-effort, в catch.
+    onAcquireTimeouts: (metrics) => {
+      try {
+        const parts = metrics
+          .filter((p) => p.acquireTimeouts > 0)
+          .map((p) => `${p.name}=${p.acquireTimeouts}`)
+          .join(' ');
+        notifyAdminsSystemAlert(
+          `[PULSE] acquireTimeouts у пулов БД: ${parts} — web-пул не доотдал соединения, юзеры могли видеть ошибки`
+        ).catch(() => {});
+      } catch {
+        // алерт — best effort, BootReport не должен падать из-за него
+      }
+    },
+  });
+  // ТЗ-289 (критерий приёмки): watchdog пулов — waitingCount>0 непрерывно ≥60с
+  // → Telegram-алерт (троттл 15 мин). На тике диспетчера (ТЗ-290.5).
+  startPoolWatchdog({
+    getPoolMetrics,
+    isShuttingDown: () => shuttingDown,
+    onAlert: (message) => {
+      try {
+        notifyAdminsSystemAlert(message).catch(() => {});
+      } catch {
+        // алерт — best effort
+      }
+    },
+  });
   try {
     const testResult = await query('SELECT NOW() as time');
     console.log('[DB] Connected successfully:', testResult.rows[0].time);
@@ -5656,52 +5687,52 @@ END $$`,
     }
 
     // Sentiment Index — daily reset of vote_count_today / streak at 00:00 MSK (21:00 UTC)
-    cron.schedule('0 21 * * *', () => {
+    scheduleCronOnDispatcher('0 21 * * *', () => {
       if (shuttingDown) return;
       resetDailyWindows().catch((e: any) => console.error('[Sentiment] daily reset error:', e.message));
-    });
+    }, { name: 'sentiment-daily-reset', isShuttingDown: () => shuttingDown });
 
     // IMOEX 5-min cache refresh during trading hours (MSK 10:00–23:00 → UTC 07:00–20:00)
-    cron.schedule('*/5 7-20 * * 1-5', () => {
+    scheduleCronOnDispatcher('*/5 7-20 * * 1-5', () => {
       if (shuttingDown) return;
       refreshImoexCache().catch((e: any) => console.error('[IMOEX] cron refresh error:', e.message));
-    });
+    }, { name: 'imoex-cache-refresh', isShuttingDown: () => shuttingDown });
 
     // Auto-renewal — daily at 09:00 UTC (process subscriptions expiring within 3 days)
-    cron.schedule('0 9 * * *', () => {
+    scheduleCronOnDispatcher('0 9 * * *', () => {
       if (shuttingDown) return;
       processAutoRenewals()
         .then((result) => console.log('[Cron] Auto-renew:', result))
         .catch((e: any) => console.error('[Cron] Auto-renew failed:', e.message));
-    });
+    }, { name: 'subscription-auto-renew', isShuttingDown: () => shuttingDown });
     console.log('[Cron] Auto-renew scheduled daily at 09:00 UTC');
 
     // Expiry email notifications — daily at 09:00 UTC (12:00 MSK)
-    cron.schedule('0 9 * * *', () => {
+    scheduleCronOnDispatcher('0 9 * * *', () => {
       if (shuttingDown) return;
       sendExpiryNotifications()
         .then((result) => console.log('[Cron] Expiry notifications:', result))
         .catch((e: any) => console.error('[Cron] Expiry notifications failed:', e.message));
-    });
+    }, { name: 'expiry-notifications', isShuttingDown: () => shuttingDown });
     console.log('[Cron] Expiry notifications scheduled daily at 09:00 UTC');
 
     // ТЗ-122 (Задача 1): TTL висящих pending-платежей — ежечасно, окно 24 ч.
     // Trade-off закрытия в failed до позднего webhook — см. expireStalePendingPayments.
-    cron.schedule('0 * * * *', () => {
+    scheduleCronOnDispatcher('0 * * * *', () => {
       if (shuttingDown) return;
       expireStalePendingPayments()
         .then((n) => { if (n > 0) console.log(`[Cron] Expired stale pending payments: ${n}`); })
         .catch((e: any) => console.error('[Cron] Expire stale pending payments failed:', e.message));
-    });
+    }, { name: 'stale-pending-payments', isShuttingDown: () => shuttingDown });
     console.log('[Cron] Stale pending payments TTL scheduled hourly');
 
     // Trial expirations — every 6 hours
-    cron.schedule('0 */6 * * *', () => {
+    scheduleCronOnDispatcher('0 */6 * * *', () => {
       if (shuttingDown) return;
       processTrialExpirations()
         .then((result) => console.log('[Cron] Trial expirations:', result))
         .catch((e: any) => console.error('[Cron] Trial expirations failed:', e.message));
-    });
+    }, { name: 'trial-expirations', isShuttingDown: () => shuttingDown });
     console.log('[Cron] Trial expirations scheduled every 6 hours');
 
     // ═══════════════════════════════════════════════════════════════════

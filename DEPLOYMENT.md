@@ -1061,18 +1061,40 @@ docker exec pulse-backend node -e "require('/app/dist/services/education/seoRebu
 - `[BootReport]` — разовый отчёт через ~25 мин после старта: длительности фаз,
   max RSS (VmHWM) и счётчики пулов web/bg (waiting/acquireTimeouts — см. ТЗ-289).
 
+**Дефект длинных таймеров окружения (27.12).** Факт, подтверждённый на проде:
+в этом контейнере `setTimeout` с задержкой > 600 000 мс (10 мин) НЕ срабатывает,
+≤10 мин — работает штатно. Погибло: afterBootQuiet +12/15/16/+25 мин, BootReport
+(25 мин), reschedule node-cron каждые 10 мин (ровно 600 с), все почасовые/
+суточные/недельные расписания (digest, weekly-report, clustering */15,
+portfolio sync */15, GlobalSummary */6ч). Короткие (≤10 мин) setTimeout и
+повторяющиеся короткие setInterval живы. Root cause — окружение Node, не код,
+не закрыт. До починки окружения действует закон: **НОВЫЕ setTimeout с delay
+> 9 мин запрещены** — использовать `scheduleCronOnDispatcher` / `afterBootQuiet`.
+
+Что сделано (ТЗ-290.5): ВСЕ `cron.schedule(...)` мигрированы на
+`scheduleCronOnDispatcher(expr, fn, {timezone, name, isShuttingDown})` — единый
+диспетчер `setInterval(BOOT_DISPATCH_TICK_MS, default 30 с)` + реестр задач +
+мини-cron-матчер (5 полей: `*`, `*/n`, `n`, `n,m`, `a-b`, `a-b/n`). afterBootQuiet,
+scheduleBootReport (включая алерт acquireTimeouts админам) и маркеры тихого окна
+живут в том же реестре (не setTimeout). Короткие setTimeout ≤9 мин и короткие
+setInterval допустимы. Реализация: `src/services/bootSchedule.ts`.
+
 **CPU-профиль boot-окна** (флаг выключен по умолчанию):
-1. В `/opt/pulse/.env` добавить `BOOT_CPU_PROF=true`.
+1. В `/opt/pulse/.env` добавить `BOOT_CPU_PROF_ENABLED=1`.
 2. Применить без пересборки (NODE_OPTIONS собирается compose-интерполяцией
-   `${BOOT_CPU_PROF:+...}`): `cd /opt/pulse && docker compose up -d --force-recreate backend`.
+   `${BOOT_CPU_PROF_ENABLED:+...}`): `cd /opt/pulse && docker compose up -d --force-recreate backend`.
+   Профайл включается `BOOT_CPU_PROF_ENABLED=1`, НЕ `BOOT_CPU_PROF=false`: для
+   интерполяции `${VAR:+...}` любое непустое значение (включая 'false') —
+   включение. `BOOT_CPU_PROF` (без ENABLED) — отдельный boolean приложения
+   (ротация .cpuprofile в index.ts), на NODE_OPTIONS не влияет.
 3. Через ~25 мин после старта забрать файл: `.cpuprofile` лежит в volume
    `/opt/pulse/data/prof` (на хосте тот же путь); ротация держит 3 последних.
    Забрать: `.kimi/vps-scp.exp` не умеет с сервера → на сервере
    `cp /opt/pulse/data/prof/*.cpuprofile /opt/pulse/` и scp оттуда.
 4. Открыть: https://www.speedscope.app (drag&drop) или `chrome://tracing`
    (загрузить как JSON — формат совместим).
-5. После расследования убрать переменную (или `BOOT_CPU_PROF=false`) и снова
-   `up -d --force-recreate backend`.
+5. После расследования УБРАТЬ переменную из .env (значение `=false` НЕ выключит
+   профайл — непустое = включено) и снова `up -d --force-recreate backend`.
 
 ### Обновление версии (процедура v2, проверена 2026-09-10)
 
@@ -1634,6 +1656,13 @@ BOOT_QUIET_MIN=10
 BOOT_GRACE_MIN=20
 NEWS_PROCESSOR_BOOT_CHUNK=5
 BOOT_PROCESSOR_DELAY_MS=2000
+# ТЗ-290.5 (диспетчер таймеров): тик диспетчера расписаний — обход дефекта
+# длинных setTimeout окружения (см. «Дефект длинных таймеров окружения (27.12)»)
+BOOT_DISPATCH_TICK_MS=30000
+# CPU-профиль включается BOOT_CPU_PROF_ENABLED=1 (НЕ BOOT_CPU_PROF=false —
+# для compose-интерполяции ${VAR:+...} непустое значение = включение);
+# BOOT_CPU_PROF (без ENABLED) — boolean приложения для ротации .cpuprofile
+BOOT_CPU_PROF_ENABLED=false
 BOOT_CPU_PROF=false
 
 # ТЗ-290 (readiness-гейт update-backend.sh): probe-учётка (monitoring-probe)

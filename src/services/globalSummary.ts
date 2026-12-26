@@ -3,6 +3,7 @@ import { nowSql } from '../utils/nowSql';
 import { primeMarketDialog } from './radioPodcast'; // аудит кеша F1: диалог в паре со сводкой
 import { chat } from './llm/client';
 import { listAdapters } from './llm/registry';
+import { scheduleCronOnDispatcher } from './bootSchedule'; // ТЗ-290.5: расписания — на диспетчере (длинные таймеры окружения мертвы)
 
 const USE_SQLITE = process.env.USE_SQLITE === 'true';
 
@@ -349,7 +350,6 @@ function isTimeoutOrNetworkError(err: any): boolean {
 
 export function startGlobalSummaryCron(options: { isShuttingDown: () => boolean }): void {
   const { isShuttingDown } = options;
-  const cron = require('node-cron');
   const JOB_NAME = 'global-summary';
 
   async function runOnce(): Promise<void> {
@@ -409,13 +409,13 @@ export function startGlobalSummaryCron(options: { isShuttingDown: () => boolean 
   }, 180 * 1000);
 
   // Every 6 hours at 00/06/12/18 MSK
-  cron.schedule(
+  scheduleCronOnDispatcher(
     '0 */6 * * *',
     () => {
       if (isShuttingDown()) return;
       runOnce().catch((e: any) => console.error('[GlobalSummaryCron] unhandled error:', e?.message));
     },
-    { timezone: 'Europe/Moscow' }
+    { timezone: 'Europe/Moscow', name: 'global-summary', isShuttingDown }
   );
 
   console.log('[GlobalSummaryCron] Scheduled every 6 hours at 00/06/12/18 Europe/Moscow');

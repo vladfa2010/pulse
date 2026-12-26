@@ -24,8 +24,8 @@
  */
 
 import { Router } from 'express';
-import cron from 'node-cron';
 import { query } from '../config/db';
+import { scheduleCronOnDispatcher } from '../services/bootSchedule'; // ТЗ-290.5: расписания — на диспетчере
 import { AuthRequest } from '../middleware/auth';
 import { validate } from '../middleware/validate';
 import { z } from 'zod';
@@ -489,7 +489,7 @@ export async function runAdvisorPrecompute(hourMsk?: number, opts?: PoolOptions)
 
 /** Регистрация cron: ежечасно на 7-й минуте, тайзона Europe/Moscow. */
 export function startAdvisorSummariesCron(opts?: { isShuttingDown?: () => boolean }): void {
-  cron.schedule('7 * * * *', async () => {
+  scheduleCronOnDispatcher('7 * * * *', async () => {
     if (opts?.isShuttingDown?.()) return;
     const acquired = await acquireCronLock('advisor-precompute');
     if (!acquired) return;
@@ -500,6 +500,6 @@ export function startAdvisorSummariesCron(opts?: { isShuttingDown?: () => boolea
     } finally {
       await releaseCronLock('advisor-precompute');
     }
-  }, { timezone: 'Europe/Moscow' });
+  }, { timezone: 'Europe/Moscow', name: 'advisor-summaries-precompute', isShuttingDown: opts?.isShuttingDown });
   console.log('[Cron] Advisor summaries precompute scheduled hourly at :07 Europe/Moscow');
 }

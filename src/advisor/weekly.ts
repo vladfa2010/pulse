@@ -22,8 +22,8 @@
  *   Лог: [AdvisorWeekly] users=A clients=B generated=C skipped_empty=D.
  */
 
-import cron from 'node-cron';
 import { query } from '../config/db';
+import { scheduleCronOnDispatcher } from '../services/bootSchedule'; // ТЗ-290.5: расписания — на диспетчере
 import { acquireCronLock, releaseCronLock } from '../services/cron';
 import { sendEmail } from '../services/email';
 import { hasFeature } from '../services/subscription';
@@ -246,7 +246,7 @@ export async function runAdvisorWeekly(): Promise<{ users: number; clients: numb
  * weekly-бродкаста (services/notifications/workers.ts).
  */
 export function startAdvisorWeeklyCron(opts?: { isShuttingDown?: () => boolean }): void {
-  cron.schedule('0 13 * * 0', async () => {
+  scheduleCronOnDispatcher('0 13 * * 0', async () => {
     if (opts?.isShuttingDown?.()) return;
     const acquired = await acquireCronLock('advisor-weekly');
     if (!acquired) return;
@@ -257,6 +257,6 @@ export function startAdvisorWeeklyCron(opts?: { isShuttingDown?: () => boolean }
     } finally {
       await releaseCronLock('advisor-weekly');
     }
-  }, { timezone: 'Europe/Moscow' });
+  }, { timezone: 'Europe/Moscow', name: 'advisor-weekly', isShuttingDown: opts?.isShuttingDown });
   console.log('[Cron] Advisor weekly scheduled Sunday at 13:00 Europe/Moscow (mirror of core weekly)');
 }

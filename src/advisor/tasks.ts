@@ -25,8 +25,8 @@
 
 import { Router, Response } from 'express';
 import { z } from 'zod';
-import cron from 'node-cron';
 import { query } from '../config/db';
+import { scheduleCronOnDispatcher } from '../services/bootSchedule'; // ТЗ-290.5: расписания — на диспетчере
 import { AuthRequest } from '../middleware/auth';
 import { validate } from '../middleware/validate';
 import { acquireCronLock, releaseCronLock } from '../services/cron';
@@ -547,7 +547,7 @@ export async function runAdvisorTaskReminders(): Promise<{ due: number; sent: nu
 
 /** Регистрация cron: каждые 5 минут, тайзона Europe/Moscow. */
 export function startAdvisorTaskRemindersCron(opts?: { isShuttingDown?: () => boolean }): void {
-  cron.schedule('*/5 * * * *', async () => {
+  scheduleCronOnDispatcher('*/5 * * * *', async () => {
     if (opts?.isShuttingDown?.()) return;
     const acquired = await acquireCronLock('advisor-task-reminders');
     if (!acquired) return;
@@ -558,6 +558,6 @@ export function startAdvisorTaskRemindersCron(opts?: { isShuttingDown?: () => bo
     } finally {
       await releaseCronLock('advisor-task-reminders');
     }
-  }, { timezone: 'Europe/Moscow' });
+  }, { timezone: 'Europe/Moscow', name: 'advisor-task-reminders', isShuttingDown: opts?.isShuttingDown });
   console.log('[Cron] Advisor task reminders scheduled every 5 minutes Europe/Moscow');
 }

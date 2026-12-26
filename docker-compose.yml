@@ -73,12 +73,15 @@ services:
     environment:
       PORT: 3001
       NODE_ENV: production
-      # ТЗ-290 (boot CPU-профилирование): при BOOT_CPU_PROF=true в /opt/pulse/.env
-      # к NODE_OPTIONS добавляются --cpu-prof --cpu-prof-dir=/opt/pulse/data/prof
-      # --cpu-prof-interval=1000 (интерполяция compose ${VAR:+...}). Флаг
-      # выключен по умолчанию; включается на расследование boot-штормов,
-      # профили забирать через ~25 мин после рестарта (см. DEPLOYMENT.md).
-      NODE_OPTIONS: --max-old-space-size=768${BOOT_CPU_PROF:+ --cpu-prof --cpu-prof-dir=/opt/pulse/data/prof --cpu-prof-interval=1000}
+      # ТЗ-290 (boot CPU-профилирование): профайл включается BOOT_CPU_PROF_ENABLED=1
+      # (НЕ BOOT_CPU_PROF=false — интерполяция ${VAR:+...} трактует любое непустое
+      # значение, включая 'false', как включение). При BOOT_CPU_PROF_ENABLED=1 к
+      # NODE_OPTIONS добавляются --cpu-prof --cpu-prof-dir=/opt/pulse/data/prof
+      # --cpu-prof-interval=1000. BOOT_CPU_PROF (без ENABLED) — отдельный boolean
+      # для приложения (ротация .cpuprofile в index.ts), на NODE_OPTIONS не влияет.
+      # Профили забирать через ~25 мин после рестарта (см. DEPLOYMENT.md).
+      NODE_OPTIONS: --max-old-space-size=768${BOOT_CPU_PROF_ENABLED:+ --cpu-prof --cpu-prof-dir=/opt/pulse/data/prof --cpu-prof-interval=1000}
+      BOOT_CPU_PROF_ENABLED: ${BOOT_CPU_PROF_ENABLED:-false}
       BOOT_CPU_PROF: ${BOOT_CPU_PROF:-false}
       DB_HOST: postgres
       DB_PORT: 5432
@@ -141,7 +144,7 @@ services:
       - /opt/pulse/uploads:/app/uploads
       # ТЗ-102 v2 (S4): unix-сокет clamd (общий volume с clamav, ro)
       - clamav_run:/run/clamav:ro
-      # ТЗ-290 (boot CPU-профилирование): каталог .cpuprofile (BOOT_CPU_PROF=true).
+      # ТЗ-290 (boot CPU-профилирование): каталог .cpuprofile (включение — BOOT_CPU_PROF_ENABLED=1).
       # Ротация — 3 последних файла, делает boot-скрипт (bootSchedule.rotateCpuProfiles).
       - /opt/pulse/data/prof:/opt/pulse/data/prof
       # ТЗ-164: та же статика, что у caddy — backend перегенерирует SEO-файлы

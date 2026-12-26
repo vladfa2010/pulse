@@ -18,7 +18,6 @@
  * First run: через 2 минуты после старта сервера
  */
 
-import cron from 'node-cron';
 import axios from 'axios';
 import jwt from 'jsonwebtoken';
 import { fetchAllRSS } from './rssFetcher';
@@ -38,7 +37,7 @@ import { embedAndClusterBatch } from './clustering';      // ТЗ-92, задач
 import { runStoryGrouping } from './storyGrouper';        // ТЗ-92, задача 5
 import { closedBucketsSince } from './bucketTime';        // ТЗ-218
 import { pregenBucketSummaries, cleanupBucketSummaries } from './bucketSummary'; // ТЗ-218
-import { afterBootQuiet, logBootGraceOnce, bootGraceBatchCap } from './bootSchedule';  // ТЗ-290: первый тик фабрики после тихого окна; boot-grace cap LLM-батчей
+import { afterBootQuiet, logBootGraceOnce, bootGraceBatchCap, scheduleCronOnDispatcher } from './bootSchedule';  // ТЗ-290: первый тик фабрики после тихого окна; boot-grace cap LLM-батчей; ТЗ-290.5: все расписания — на диспетчере (длинные таймеры окружения мертвы)
 import { sendBucketPushes } from './bucketPush'; // ТЗ-219
 import { runViralityAnalytics } from './viralityAnalytics'; // ТЗ-185: аналитика виральности 05:30 МСК
 import { runTagWeeklySummaryJob, isTagWeeklySummaryEnabled } from './tagWeeklySummary'; // TZ-283: «Итоги недели» по тегам, пн 06:30 МСК
@@ -456,28 +455,28 @@ export function startCron() {
   console.log('[Cron] RSS aggregator scheduled every 5 minutes');
 
   // Subscription reminders & scheduled downgrades — once a day at 10:00 UTC
-  cron.schedule('0 10 * * *', async () => {
+  scheduleCronOnDispatcher('0 10 * * *', async () => {
     try {
       const stats = await sendSubscriptionReminders();
       console.log('[Cron] Subscription reminders:', stats);
     } catch (err: any) {
       console.error('[Cron] Subscription reminders failed:', err.message);
     }
-  });
+  }, { name: 'subscription-reminders' });
   console.log('[Cron] Subscription reminders scheduled daily at 10:00 UTC');
 
-  cron.schedule('*/5 * * * *', async () => {
+  scheduleCronOnDispatcher('*/5 * * * *', async () => {
     try {
       await processArticles();
     } catch (err: any) {
       console.error('[Cron] RSS process failed:', err.message);
     }
-  });
+  }, { name: 'rss-process' });
 
   // ТЗ-218: прегенерация саммари бакетов на границах 06/12/18/00 МСК
   // (UTC+3 круглый год, DST отменён) = 03/09/15/21 UTC. CronLock не нужен —
   // один node-процесс; идемпотентность обеспечивает PK (user_id, tags_hash).
-  cron.schedule('0 3,9,15,21 * * *', async () => {
+  scheduleCronOnDispatcher('0 3,9,15,21 * * *', async () => {
     try {
       const now = new Date();
       const closed = closedBucketsSince(now, new Date(now.getTime() - 24 * 3600 * 1000));
@@ -501,7 +500,7 @@ export function startCron() {
     } catch (err: any) {
       console.error('[Cron] bucket pregen failed:', err.message);
     }
-  });
+  }, { name: 'bucket-summary-pregen' });
   console.log('[Cron] Bucket summary pregen scheduled at 03/09/15/21 UTC (06/12/18/00 MSK)');
 
   // Delayed first run: wait 2 minutes after startup
@@ -513,13 +512,13 @@ export function startCron() {
 
   // DEFERRED PROCESSOR: retry failed articles every 10 minutes
   console.log('[Cron] Deferred processor scheduled every 10 minutes');
-  cron.schedule('*/10 * * * *', async () => {
+  scheduleCronOnDispatcher('*/10 * * * *', async () => {
     try {
       await processDeferredArticles();
     } catch (err: any) {
       console.error('[Cron] Deferred processor failed:', err.message);
     }
-  });
+  }, { name: 'deferred-processor' });
 }
 
 // News heatmap freeze: recalculate the last 3 days of aggregates at 00:05 MSK.
@@ -527,7 +526,7 @@ export function startCron() {
 // Идемпотентно (ON CONFLICT DO UPDATE), под cron-локом news_heatmap_freeze (TTL 10 мин).
 export function startHeatmapFreezeCron(opts?: { isShuttingDown?: () => boolean }) {
   console.log('[Cron] News heatmap freeze scheduled daily at 00:05 Europe/Moscow');
-  cron.schedule('5 0 * * *', async () => {
+  scheduleCronOnDispatcher('5 0 * * *', async () => {
     if (opts?.isShuttingDown?.()) return;
     const acquired = await acquireCronLock('news_heatmap_freeze');
     if (!acquired) {
@@ -541,7 +540,7 @@ export function startHeatmapFreezeCron(opts?: { isShuttingDown?: () => boolean }
     } finally {
       await releaseCronLock('news_heatmap_freeze');
     }
-  }, { timezone: 'Europe/Moscow' });
+  }, { timezone: 'Europe/Moscow', name: 'news-heatmap-freeze', isShuttingDown: opts?.isShuttingDown });
 }
 
 
@@ -567,7 +566,7 @@ export function startClusteringCron(opts?: { isShuttingDown?: () => boolean }) {
     return;
   }
 
-  cron.schedule('*/15 * * * *', async () => {
+  scheduleCronOnDispatcher('*/15 * * * *', async () => {
     if (opts?.isShuttingDown?.()) return;
     const acquired = await acquireCronLock('clustering-catchup');
     if (!acquired) return;
@@ -595,10 +594,10 @@ export function startClusteringCron(opts?: { isShuttingDown?: () => boolean }) {
     } catch (err: any) {
       console.error('[Cron] Clustering catch-up failed:', err.message);
     }
-  });
+  }, { name: 'clustering-catchup', isShuttingDown: opts?.isShuttingDown });
   console.log('[Cron] Clustering catch-up scheduled every 15 minutes');
 
-  cron.schedule('0 * * * *', async () => {
+  scheduleCronOnDispatcher('0 * * * *', async () => {
     if (opts?.isShuttingDown?.()) return;
     const acquired = await acquireCronLock('story-grouping');
     if (!acquired) return;
@@ -607,7 +606,7 @@ export function startClusteringCron(opts?: { isShuttingDown?: () => boolean }) {
     } catch (err: any) {
       console.error('[Cron] Story grouping failed:', err.message);
     }
-  });
+  }, { name: 'story-grouping', isShuttingDown: opts?.isShuttingDown });
   console.log('[Cron] Story grouping scheduled hourly');
 }
 
@@ -724,7 +723,7 @@ export function startTopicsNamingCron(opts?: { isShuttingDown?: () => boolean })
     return;
   }
 
-  cron.schedule('10 4 * * *', async () => {
+  scheduleCronOnDispatcher('10 4 * * *', async () => {
     if (opts?.isShuttingDown?.()) return;
     const acquired = await acquireCronLock('topics-naming');
     if (!acquired) return;
@@ -755,7 +754,7 @@ export function startTopicsNamingCron(opts?: { isShuttingDown?: () => boolean })
     } catch (err: any) {
       console.error('[Cron] Topics naming failed:', err.message);
     }
-  }, { timezone: 'Europe/Moscow' });
+  }, { timezone: 'Europe/Moscow', name: 'topics-naming', isShuttingDown: opts?.isShuttingDown });
   console.log('[Cron] Topics naming scheduled daily at 04:10 Europe/Moscow');
 }
 
@@ -774,7 +773,7 @@ export function startTagWeeklySummaryCron(opts?: { isShuttingDown?: () => boolea
     return;
   }
 
-  cron.schedule('30 6 * * 1', async () => {
+  scheduleCronOnDispatcher('30 6 * * 1', async () => {
     if (opts?.isShuttingDown?.()) return;
     const acquired = await acquireCronLock('tag-weekly-summary');
     if (!acquired) return;
@@ -783,7 +782,7 @@ export function startTagWeeklySummaryCron(opts?: { isShuttingDown?: () => boolea
     } catch (err: any) {
       console.error('[Cron] Tag weekly summary failed:', err.message);
     }
-  }, { timezone: 'Europe/Moscow' });
+  }, { timezone: 'Europe/Moscow', name: 'tag-weekly-summary', isShuttingDown: opts?.isShuttingDown });
   console.log('[Cron] Tag weekly summary scheduled Monday 06:30 Europe/Moscow');
 }
 
@@ -813,11 +812,11 @@ export function startTagFactoryCron(opts?: { isShuttingDown?: () => boolean }) {
   };
 
   // ТЗ-290: первый прогон — после тихого окна (+1 мин), не в boot-стадо
-  const firstRun = afterBootQuiet('tag-factory', scan, 1, opts?.isShuttingDown);
+  // (ТЗ-290.5: afterBootQuiet возвращает void — очистка через реестр диспетчера не нужна)
+  afterBootQuiet('tag-factory', scan, 1, opts?.isShuttingDown);
 
-  cron.schedule('*/10 * * * *', scan);
+  scheduleCronOnDispatcher('*/10 * * * *', scan, { name: 'tag-factory', isShuttingDown: opts?.isShuttingDown });
   console.log('[Cron] Tag factory scheduled every 10 minutes (first run after quiet window +1min)');
-  return () => clearTimeout(firstRun);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -830,7 +829,7 @@ export function startTagFactoryCron(opts?: { isShuttingDown?: () => boolean }) {
 // (try/catch внутри сервиса), старый отчёт при сбое LLM остаётся (fail-closed).
 
 export function startViralityCron(opts?: { isShuttingDown?: () => boolean }) {
-  cron.schedule('30 5 * * *', async () => {
+  scheduleCronOnDispatcher('30 5 * * *', async () => {
     if (opts?.isShuttingDown?.()) return;
     const acquired = await acquireCronLock('virality-analytics');
     if (!acquired) return;
@@ -841,7 +840,7 @@ export function startViralityCron(opts?: { isShuttingDown?: () => boolean }) {
     } finally {
       await releaseCronLock('virality-analytics');
     }
-  }, { timezone: 'Europe/Moscow' });
+  }, { timezone: 'Europe/Moscow', name: 'virality-analytics', isShuttingDown: opts?.isShuttingDown });
   console.log('[Cron] Virality analytics scheduled daily at 05:30 Europe/Moscow');
 }
 
@@ -854,7 +853,7 @@ export function startViralityCron(opts?: { isShuttingDown?: () => boolean }) {
 // последние 3 среза (каскады дорисовываются часами — см. sourceStatsDaily).
 
 export function startSourceStatsCron(opts?: { isShuttingDown?: () => boolean }) {
-  cron.schedule('40 5 * * *', async () => {
+  scheduleCronOnDispatcher('40 5 * * *', async () => {
     if (opts?.isShuttingDown?.()) return;
     const acquired = await acquireCronLock('source-stats-daily');
     if (!acquired) return;
@@ -865,7 +864,7 @@ export function startSourceStatsCron(opts?: { isShuttingDown?: () => boolean }) 
     } finally {
       await releaseCronLock('source-stats-daily');
     }
-  }, { timezone: 'Europe/Moscow' });
+  }, { timezone: 'Europe/Moscow', name: 'source-stats-daily', isShuttingDown: opts?.isShuttingDown });
   console.log('[Cron] Source stats daily scheduled daily at 05:40 Europe/Moscow');
 }
 
@@ -886,7 +885,7 @@ export function startEducationMatchCron(opts?: { isShuttingDown?: () => boolean 
     return;
   }
 
-  cron.schedule('0 * * * *', async () => {
+  scheduleCronOnDispatcher('0 * * * *', async () => {
     if (opts?.isShuttingDown?.()) return;
     const acquired = await acquireCronLock('education-match-catchup');
     if (!acquired) return;
@@ -897,7 +896,7 @@ export function startEducationMatchCron(opts?: { isShuttingDown?: () => boolean 
     } finally {
       await releaseCronLock('education-match-catchup');
     }
-  });
+  }, { name: 'education-match-catchup', isShuttingDown: opts?.isShuttingDown });
   console.log('[Cron] Education match catch-up scheduled hourly');
 }
 
@@ -909,7 +908,7 @@ export function startEducationMatchCron(opts?: { isShuttingDown?: () => boolean 
  * Email-канал — отдельной подзадачей (форматтер дайджеста, план этапа 3).
  */
 export function startLessonReviewCron(opts?: { isShuttingDown?: () => boolean }) {
-  cron.schedule('0 6 * * *', async () => {
+  scheduleCronOnDispatcher('0 6 * * *', async () => {
     if (opts?.isShuttingDown?.()) return;
     const acquired = await acquireCronLock('lesson-review-daily');
     if (!acquired) return;
@@ -943,9 +942,8 @@ export function startLessonReviewCron(opts?: { isShuttingDown?: () => boolean })
     } finally {
       await releaseCronLock('lesson-review-daily');
     }
-  });
-  console.log('[Cron] Lesson review daily scheduled at 06:00 UTC (09:00 MSK)');
-}
+  }, { name: 'lesson-review-daily', isShuttingDown: opts?.isShuttingDown });
+  console.log('[Cron] Lesson review daily scheduled at 06:00 UTC (09:00 MSK)');}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // ТЗ-251 Задача 5 — ежедневные пуш-напоминания о «делах урока» (10:00 МСК).
@@ -976,7 +974,7 @@ function todoReminderMs(value: any): number {
 }
 
 export function startLessonTodoRemindersCron(opts?: { isShuttingDown?: () => boolean }) {
-  cron.schedule('0 10 * * *', async () => {
+  scheduleCronOnDispatcher('0 10 * * *', async () => {
     if (opts?.isShuttingDown?.()) return;
     const acquired = await acquireCronLock('lesson-todo-reminders');
     if (!acquired) return;
@@ -1118,7 +1116,7 @@ export function startLessonTodoRemindersCron(opts?: { isShuttingDown?: () => boo
     } finally {
       await releaseCronLock('lesson-todo-reminders');
     }
-  }, { timezone: 'Europe/Moscow' });
+  }, { timezone: 'Europe/Moscow', name: 'lesson-todo-reminders', isShuttingDown: opts?.isShuttingDown });
   console.log('[Cron] Lesson todo reminders scheduled daily at 10:00 Europe/Moscow');
 }
 
@@ -1143,7 +1141,7 @@ function parseTodoItemsJson(raw: unknown): { id: string; text: string; deadline_
 // колонок (полный) — валиден и в SQLite, и в PostgreSQL.
 
 export function startAnalyzeNewsCron(opts?: { isShuttingDown?: () => boolean }) {
-  cron.schedule('30 4 * * *', async () => {
+  scheduleCronOnDispatcher('30 4 * * *', async () => {
     if (opts?.isShuttingDown?.()) return;
     const logId = await logCronStart('analyze_news');
     try {
@@ -1155,7 +1153,7 @@ export function startAnalyzeNewsCron(opts?: { isShuttingDown?: () => boolean }) 
       console.error('[Cron] ANALYZE news failed:', err.message);
       await logCronFinish(logId, 0, 0, 0, [err.message]);
     }
-  }, { timezone: 'Europe/Moscow' });
+  }, { timezone: 'Europe/Moscow', name: 'analyze-news', isShuttingDown: opts?.isShuttingDown });
   console.log('[Cron] ANALYZE news scheduled daily at 04:30 Europe/Moscow');
 }
 
@@ -1173,7 +1171,7 @@ export function startKnowledgeGraphCron(opts?: { isShuttingDown?: () => boolean 
     return;
   }
 
-  cron.schedule('50 4 * * *', async () => {
+  scheduleCronOnDispatcher('50 4 * * *', async () => {
     if (opts?.isShuttingDown?.()) return;
     const acquired = await acquireCronLock('education-knowledge-graph');
     if (!acquired) return;
@@ -1185,7 +1183,7 @@ export function startKnowledgeGraphCron(opts?: { isShuttingDown?: () => boolean 
     } finally {
       await releaseCronLock('education-knowledge-graph');
     }
-  }, { timezone: 'Europe/Moscow' });
+  }, { timezone: 'Europe/Moscow', name: 'knowledge-graph-rebuild', isShuttingDown: opts?.isShuttingDown });
   console.log('[Cron] Knowledge graph rebuild scheduled daily at 04:50 Europe/Moscow');
 }
 
@@ -1199,7 +1197,7 @@ export function startKnowledgeGraphCron(opts?: { isShuttingDown?: () => boolean 
  */
 export function startMcpCron(opts?: { isShuttingDown?: () => boolean }) {
   // 06:20 МСК — после ночных джоб, до утреннего трафика
-  cron.schedule('20 6 * * *', async () => {
+  scheduleCronOnDispatcher('20 6 * * *', async () => {
     if (opts?.isShuttingDown?.()) return;
     const acquired = await acquireCronLock('mcp-maintenance');
     if (!acquired) return;
@@ -1246,14 +1244,14 @@ export function startMcpCron(opts?: { isShuttingDown?: () => boolean }) {
     } finally {
       await releaseCronLock('mcp-maintenance');
     }
-  }, { timezone: 'Europe/Moscow' });
+  }, { timezone: 'Europe/Moscow', name: 'mcp-maintenance', isShuttingDown: opts?.isShuttingDown });
   console.log('[Cron] MCP maintenance scheduled daily at 06:20 Europe/Moscow');
 }
 
 // ТЗ-190: ежедневная оценка безопасности /mcp — базовая линия, алертинг
 export function startMcpSecurityCron(opts?: { isShuttingDown?: () => boolean }) {
   // 06:40 МСК — после MCP-обслуживания (06:20), до утреннего трафика
-  cron.schedule('40 6 * * *', async () => {
+  scheduleCronOnDispatcher('40 6 * * *', async () => {
     if (opts?.isShuttingDown?.()) return;
     const acquired = await acquireCronLock('mcp-security-daily');
     if (!acquired) return;
@@ -1264,7 +1262,7 @@ export function startMcpSecurityCron(opts?: { isShuttingDown?: () => boolean }) 
     } finally {
       await releaseCronLock('mcp-security-daily');
     }
-  }, { timezone: 'Europe/Moscow' });
+  }, { timezone: 'Europe/Moscow', name: 'mcp-security-daily', isShuttingDown: opts?.isShuttingDown });
   console.log('[Cron] MCP security daily scheduled at 06:40 Europe/Moscow');
 }
 
@@ -1277,7 +1275,7 @@ export function startMcpSecurityCron(opts?: { isShuttingDown?: () => boolean }) 
 // errors } уходит в cron_log через logCronStart/logCronFinish.
 
 export function startClubAuditCron(opts?: { isShuttingDown?: () => boolean }) {
-  cron.schedule('7 10 * * *', async () => {
+  scheduleCronOnDispatcher('7 10 * * *', async () => {
     if (opts?.isShuttingDown?.()) return;
     if (!isClubConfigured()) {
       console.log('[Club] TELEGRAM_CLUB_CHAT_ID not set — access audit skipped');
@@ -1296,7 +1294,7 @@ export function startClubAuditCron(opts?: { isShuttingDown?: () => boolean }) {
     } finally {
       await releaseCronLock('club_access_audit');
     }
-  });
+  }, { name: 'club-access-audit', isShuttingDown: opts?.isShuttingDown });
   console.log('[Cron] Club access audit scheduled daily at 10:07 UTC');
 }
 
@@ -1311,7 +1309,7 @@ export function startProactiveCron(opts?: { isShuttingDown?: () => boolean }) {
     console.log('[Cron] Proactive engine disabled (PROACTIVE_ENABLED != true) — cron not scheduled');
     return;
   }
-  cron.schedule('*/30 * * * *', async () => {
+  scheduleCronOnDispatcher('*/30 * * * *', async () => {
     if (opts?.isShuttingDown?.()) return;
     const { runProactiveCycle } = await import('./proactiveEngine');
     const acquired = await acquireCronLock('proactive-engine');
@@ -1323,6 +1321,6 @@ export function startProactiveCron(opts?: { isShuttingDown?: () => boolean }) {
     } finally {
       await releaseCronLock('proactive-engine');
     }
-  });
+  }, { name: 'proactive-engine', isShuttingDown: opts?.isShuttingDown });
   console.log('[Cron] Proactive engine scheduled every 30 minutes');
 }

@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { adminMiddleware } from './admin';
 import { AuthRequest } from '../middleware/auth';
 import { query, pool } from '../config/db';
+import { runInBg } from '../config/db-pool-context'; // ТЗ-289: fire-and-forget из HTTP — в bg-пул, не в web-пул
 import { adminCached, adminCacheInvalidate } from '../utils/adminCache';
 import { setCachedPopularTags } from '../utils/tagCache';
 import marketRoutes from './market';
@@ -1383,7 +1384,8 @@ router.put('/tags/:tagId', adminMiddleware, async (req, res) => {
     // If keywords changed, retro-scan existing articles for the updated tag
     if (JSON.stringify(oldKeywords) !== JSON.stringify(newKeywords)) {
       const { backfillTagMatches } = await import('../services/tagBackfill');
-      backfillTagMatches(tagId, { dryRun: false, priority: true }).catch((err: any) => {
+      // ТЗ-289: ILIKE-скан news — в bg-пул, не в web-пул HTTP-запроса
+      runInBg(() => backfillTagMatches(tagId, { dryRun: false, priority: true })).catch((err: any) => {
         console.error('[AdminTags] backfillTagMatches error:', err.message);
       });
     }
@@ -1432,7 +1434,8 @@ router.put('/tags/:tagId', adminMiddleware, async (req, res) => {
     invalidateUserTagsCache();
     adminCacheInvalidate('admin-tags');
     adminCacheInvalidate('llm-');
-    wakeUpNoTagsArticlesCoalesced().catch((err: any) => {
+    // ТЗ-289: батчевый UPDATE по news — в bg-пул, не в web-пул HTTP-запроса
+    runInBg(() => wakeUpNoTagsArticlesCoalesced()).catch((err: any) => {
       console.error('[AdminTags] wakeUpNoTagsArticlesCoalesced error:', err.message);
     });
 
@@ -1491,13 +1494,15 @@ router.post('/tags/:tagId/enrich', adminMiddleware, async (req, res) => {
     invalidateUserTagsCache();
     adminCacheInvalidate('admin-tags');
     adminCacheInvalidate('llm-');
-    wakeUpNoTagsArticlesCoalesced().catch((err: any) => {
+    // ТЗ-289: батчевый UPDATE по news — в bg-пул, не в web-пул HTTP-запроса
+    runInBg(() => wakeUpNoTagsArticlesCoalesced()).catch((err: any) => {
       console.error('[AdminEnrich] wakeUpNoTagsArticlesCoalesced error:', err.message);
     });
 
     // Ретро-скан существующих новостей по обновлённым keywords
     const { backfillTagMatches } = await import('../services/tagBackfill');
-    backfillTagMatches(tagId, { dryRun: false, priority: true }).catch((err: any) => {
+    // ТЗ-289: ILIKE-скан news — в bg-пул, не в web-пул HTTP-запроса
+    runInBg(() => backfillTagMatches(tagId, { dryRun: false, priority: true })).catch((err: any) => {
       console.error('[AdminEnrich] backfillTagMatches error:', err.message);
     });
 
@@ -1574,8 +1579,9 @@ router.post('/backfill-matches-all', adminMiddleware, async (req, res) => {
   try {
     const { backfillAllTags } = await import('../services/tagBackfill');
     const adminUserId = (req as any).user?.userId;
-    // Run in background so the HTTP request doesn't time out
-    backfillAllTags(adminUserId).then(result => {
+    // Run in background so the HTTP request doesn't time out.
+    // ТЗ-289: полный ретро-скан всех тегов — в bg-пул, не в web-пул HTTP-запроса.
+    runInBg(() => backfillAllTags(adminUserId)).then(result => {
       console.log('[AdminBackfillAll] completed:', result);
     }).catch(err => {
       console.error('[AdminBackfillAll] failed:', err.message);

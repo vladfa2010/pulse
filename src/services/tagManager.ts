@@ -10,6 +10,7 @@
  */
 
 import { query } from '../config/db';
+import { runInBg } from '../config/db-pool-context'; // ТЗ-289: fire-and-forget из HTTP — в bg-пул, не в web-пул
 import { invalidateUserTagsCache } from './smartTagMatcher';
 import { backfillTagMatches } from './tagBackfill';
 import { getPlanById } from './subscription';
@@ -740,8 +741,10 @@ export async function resolveRegistryTag(userId: string, tagId: string, tagName:
         backgroundEnrichmentStarted = true;
         console.log(`[TagManager] Created tag "${tagId}": type=${finalType}, keywords=${keywords.length}, background enrichment started`);
 
-        // Fire-and-forget background enrichment (use finalTagId in case it was resolved)
-        backgroundEnrichTag(finalTagId, tagName).catch(err => {
+        // Fire-and-forget background enrichment (use finalTagId in case it was resolved).
+        // ТЗ-289: цепочка LLM-обогащения + backfillTagMatches живёт в bg-пуле,
+        // а не в web-пуле HTTP-запроса.
+        runInBg(() => backgroundEnrichTag(finalTagId, tagName)).catch(err => {
           console.error(`[TagEnrich] Background enrichment failed for "${tagName}":`, err.message);
         });
       } catch (err: any) {
@@ -868,7 +871,8 @@ export async function createUserTag(userId: string, tagId: string, tagName: stri
     // 7. Wake up no-tags articles только если тег был действительно создан сейчас
     if (r.isNewTag) {
       invalidateUserTagsCache();
-      wakeUpNoTagsArticlesCoalesced().catch((err: any) => {
+      // ТЗ-289: батчевый UPDATE по news — в bg-пул, не в web-пул HTTP-запроса
+      runInBg(() => wakeUpNoTagsArticlesCoalesced()).catch((err: any) => {
         console.error('[TagManager] wakeUpNoTagsArticlesCoalesced error:', err.message);
       });
     }

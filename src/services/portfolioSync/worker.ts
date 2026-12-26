@@ -6,8 +6,8 @@
  * invalid after 3 consecutive failures or on 401.
  */
 
-import cron from 'node-cron';
 import { query } from '../../config/db';
+import { scheduleCronOnDispatcher } from '../bootSchedule'; // ТЗ-290.5: расписания — на диспетчере
 import * as crypto from '../crypto';
 import { getBrokerAdapter, BrokerPosition } from '../brokerApi';
 import {
@@ -167,12 +167,12 @@ async function getPortfolioPositionsCount(portfolioId: string): Promise<number> 
 }
 
 export function startPortfolioSyncWorker(): void {
-  cron.schedule('*/15 * * * *', () => {
+  scheduleCronOnDispatcher('*/15 * * * *', () => {
     runSyncCycle().catch(err => {
       console.error('[PortfolioSyncWorker] Unhandled cycle error:', err.message);
       logCron('portfolio_sync', 'error', 0, 0, err.message).catch(() => {});
     });
-  }, { timezone: 'Europe/Moscow' });
+  }, { timezone: 'Europe/Moscow', name: 'portfolio-sync' });
   console.log('[PortfolioSyncWorker] Scheduled every 15 minutes Europe/Moscow');
 }
 
