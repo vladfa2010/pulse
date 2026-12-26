@@ -1,6 +1,10 @@
 # PULSE — Deployment Guide
 
 > Единый документ по инфраструктуре, деплою и окружению.
+> 2026-12-27: ТЗ-288/291/289/290 выкатаны — закрыт класс инцидентов «после
+> обновления VDS пользователи не могут залогиниться 15–28 минут» (корень:
+> smartTagMatcher 73.4% CPU + единый пул БД под фоновым стадом). Подробности —
+> статус-блок 2026-12-27 ниже и раздел «Расследование boot-штормов».
 > 2026-11-13: ТЗ-215 — runbook чистой установки PostgreSQL (бутовый раннер
 > schema.sql ломает свежий кластер; workaround — psql вручную). Выявлено при
 > чистой установке тестового контура на VPS 217.114.7.184.
@@ -14,6 +18,21 @@
 > До того: 2026-10-01 (инцидент «git pull снёс ручные правки
 > compose» → compose унифицирован: боевой конфиг в git, на сервере symlinks,
 > см. раздел «Инцидент 2026-10-01»; compose теперь безопасен из любого каталога).
+>
+> **⚡ СТАТУС (2026-12-27):** boot-окно закрыто пакетом ТЗ-288→291 (все в main,
+> выкатаны на VPS 27.12, HEAD `dfd7e3f`). Диагноз класса «после рестарта логин
+> лежит 15–28 минут»: (1) smartTagMatcher перемечивал no-tags статьи regex'ами
+> на каждый вызов — 73.4% CPU main-thread (ТЗ-291: предкомпиляция + includes-гейт,
+> бенч 6093→37 мс, в проде regex-тесты на 1000 статей ~3.3M → ~550);
+> (2) единый пул БД (40/50) выжимался фоновым стадом первых тиков (ТЗ-289: пулы
+> web 10/bg 25 через AsyncLocalStorage, application_name pulse-web/pulse-bg,
+> getPoolMetrics, /debug/pools); (3) все контуры просыпались разом (ТЗ-290:
+> quiet 10 мин + фазовые сдвиги тиков, grace 20 мин, boot CPU-профилирование
+> BOOT_CPU_PROF, [Boot]/[BootGrace]/[BootReport] маркеры). Readiness-гейт
+> update-backend.sh: login-probe + feed-probe (probe-учётка LOGIN_PROBE_*)
+> — скрипт больше не «молчит о готовности». Три деплоя подряд (26–27.12) прошли
+> без единого таймаута БД и без деградации login. ТЗ-292 (админ-таба «Система»
+> с визуализацией метрик) — в очереди на реализацию.
 >
 > **⚡ СТАТУС (2026-11-21):** **основная и единственная продуктовая среда — VPS**
 > `217.114.7.184` (переезд 15.11.2026 со старого 155.212.216.142 — тот умер ~06.11:
@@ -1599,6 +1618,27 @@ EDU_SEO_DIST=/opt/pulse/frontend/dist
 EDUCATION_MATCH_ENABLED=false
 SEARCH_COURSES_ENABLED=true
 SEARCH_LESSONS_ENABLED=true
+
+# ТЗ-288 (ретроскан тегов): глубина авто-тегов по маркеру _auto (дней), дренаж фабрики
+TAG_AUTO_LOOKBACK_DAYS=180
+TAG_FACTORY_BACKFILL_FLUSH_MIN=15
+TAG_FACTORY_BACKFILL_BATCH_CAP=100
+TAG_BACKFILL_CHUNK_SIZE=5000
+
+# ТЗ-289 (пулы web/bg): размеры пулов (сумма ≤ PG max_connections=50 с резервом)
+DB_POOL_WEB_MAX=10
+DB_POOL_BG_MAX=25
+
+# ТЗ-290 (boot-окно): тихое окно / grace, чанки процессора в grace, CPU-профиль
+BOOT_QUIET_MIN=10
+BOOT_GRACE_MIN=20
+NEWS_PROCESSOR_BOOT_CHUNK=5
+BOOT_PROCESSOR_DELAY_MS=2000
+BOOT_CPU_PROF=false
+
+# ТЗ-290 (readiness-гейт update-backend.sh): probe-учётка (monitoring-probe)
+LOGIN_PROBE_EMAIL=probe@pulse.local
+LOGIN_PROBE_PASSWORD=***
 ```
 
 ---
