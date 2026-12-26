@@ -5,6 +5,7 @@ import { promises as fs } from 'fs';
 import * as path from 'path';
 import { AuthRequest } from '../middleware/auth';
 import { query } from '../config/db';
+import { runInBg } from '../config/db-pool-context'; // ТЗ-289: fire-and-forget уходит в bg-пул
 import { validate } from '../middleware/validate';
 import {
   CreatePlanSchema,
@@ -143,7 +144,8 @@ router.post('/proactive/run', adminMiddleware, async (_req, res) => {
     if (!acquired) {
       return res.status(409).json({ error: 'already_running', status: getProactiveStatus() });
     }
-    void runProactiveCycle()
+    // ТЗ-289: цикл уходит в bg-пул (fire-and-forget, иначе унаследует web-контекст)
+    void runInBg(() => runProactiveCycle())
       .catch((err: any) => console.error('[Proactive] manual run failed:', err?.message))
       .finally(() => releaseCronLock('proactive-engine'));
     res.status(202).json({ started: true, status: getProactiveStatus() });
@@ -733,10 +735,10 @@ router.post('/users/:id/change-plan', adminMiddleware, async (req: AuthRequest, 
     logAdminChangedPlan(req.user!.userId, targetUserId, previousPlan, planId, frozenTags).catch(() => {});
 
     // ПРАВКА-2 к ТЗ-197: админская выдача идёт мимо activateSubscription —
-    // крючок автовыдачи ссылки в Клуб вызываем и здесь (fire-and-forget)
-    void import('../services/club')
-      .then(m => m.maybeAutoInviteToClub(targetUserId, planId))
-      .catch(() => {});
+    // крючок автовыдачи ссылки в Клуб вызываем и здесь (fire-and-forget, ТЗ-289: bg-пул)
+    void runInBg(() =>
+      import('../services/club').then(m => m.maybeAutoInviteToClub(targetUserId, planId))
+    ).catch(() => {});
 
     res.json({
       success: true,
@@ -796,13 +798,13 @@ router.post('/users/:id/extend-subscription', adminMiddleware, async (req: AuthR
     );
 
     // ПРАВКА-2 к ТЗ-197: продление админом — тоже сценарий возврата в Клуб
-    // (план не меняется — читаем текущий; fire-and-forget)
-    void (async () => {
+    // (план не меняется — читаем текущий; fire-and-forget, ТЗ-289: bg-пул)
+    void runInBg(async () => {
       const { getUserSubscription } = await import('../services/subscription');
       const { maybeAutoInviteToClub } = await import('../services/club');
       const sub = await getUserSubscription(targetUserId);
       if (sub?.plan) await maybeAutoInviteToClub(targetUserId, sub.plan);
-    })().catch(() => {});
+    }).catch(() => {});
 
     await query(
       `DELETE FROM subscription_notifications_sent

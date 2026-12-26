@@ -8,6 +8,7 @@
  */
 
 import { query } from '../config/db';
+import { runInBg } from '../config/db-pool-context'; // ТЗ-289: события пишутся через bg-пул
 import { notifyAdmins } from './adminAlerts';
 import { UserEventType } from '../types/events';
 
@@ -16,28 +17,34 @@ const USE_SQLITE = process.env.USE_SQLITE === 'true';
 /**
  * Записать событие пользователя в лог.
  * Не пробрасывает ошибки — silently fail.
+ *
+ * ТЗ-289: вся запись (INSERT + TG-алерты админам) выполняется в runInBg —
+ * fire-and-forget вызовы из HTTP-роутов не наследуют web-контекст и не
+ * съедают web-пул. Единая точка покрывает все типизированные log*-хелперы.
  */
 export async function logUserEvent(
   userId: string,
   eventType: UserEventType,
   eventData: Record<string, any> = {}
 ): Promise<void> {
-  try {
-    const dataJson = USE_SQLITE ? JSON.stringify(eventData) : eventData;
-    await query(
-      `INSERT INTO user_events (user_id, event_type, event_data)
-       VALUES ($1, $2, $3)`,
-      [userId, eventType, dataJson]
-    );
+  return runInBg(async () => {
+    try {
+      const dataJson = USE_SQLITE ? JSON.stringify(eventData) : eventData;
+      await query(
+        `INSERT INTO user_events (user_id, event_type, event_data)
+         VALUES ($1, $2, $3)`,
+        [userId, eventType, dataJson]
+      );
 
-    console.log(`[ActivityLog] event logged: ${eventType} for user ${userId}`);
-    // Отправляем TG-алерты админам асинхронно (не ждём)
-    notifyAdmins(eventType, eventData, userId).catch((err) => {
-      console.error('[ActivityLog] notifyAdmins failed for event', eventType, err);
-    });
-  } catch (err) {
-    console.error('[ActivityLog] Failed to log event:', eventType, 'for user', userId, err);
-  }
+      console.log(`[ActivityLog] event logged: ${eventType} for user ${userId}`);
+      // Отправляем TG-алерты админам асинхронно (не ждём)
+      notifyAdmins(eventType, eventData, userId).catch((err) => {
+        console.error('[ActivityLog] notifyAdmins failed for event', eventType, err);
+      });
+    } catch (err) {
+      console.error('[ActivityLog] Failed to log event:', eventType, 'for user', userId, err);
+    }
+  });
 }
 
 // ─── Типизированные хелперы ───────────────────────────────────────────────

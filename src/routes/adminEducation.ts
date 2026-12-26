@@ -22,6 +22,7 @@ import crypto from 'crypto';
 import fileType from 'file-type';
 
 import { query, pool } from '../config/db';
+import { runInBg } from '../config/db-pool-context'; // ТЗ-289: fire-and-forget уходит в bg-пул
 import { nowSql } from '../utils/nowSql';
 import { slugify } from '../utils/slugify';
 import { decodeUploadName } from '../utils/filename';
@@ -988,9 +989,10 @@ router.put('/courses/:id', h(async (req, res) => {
   }
 
   // ТЗ-177: смена порога косинуса → повторный ретроскан, чтобы предложения
-  // по новому порогу появились без ручной перепубликации (асинхронно)
+  // по новому порогу появились без ручной перепубликации (асинхронно;
+  // ТЗ-289: тяжёлый пересчёт — fire-and-forget в bg-пуле)
   if (thresholdChanged && isEducationMatchEnabled()) {
-    void retroscanCourse(courseId).catch((err: any) => {
+    void runInBg(() => retroscanCourse(courseId)).catch((err: any) => {
       console.warn(`[EducationMatch] retroscan after threshold change ${courseId} failed:`, err?.message);
     });
   }

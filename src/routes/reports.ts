@@ -25,6 +25,7 @@
 
 import { Router } from 'express';
 import { query } from '../config/db';
+import { runInBg } from '../config/db-pool-context'; // ТЗ-289: фоновый refresh — в bg-пул
 import { optionalAuth } from '../middleware/optionalAuth';
 import type { AuthRequest } from '../middleware/auth';
 import * as marketRouter from '../services/market/marketRouter';
@@ -516,7 +517,8 @@ router.get('/weekly/platform-summary', async (_req: AuthRequest, res) => {
   }
   const staleEntry = platformSummaryCache.get('platform');
   if (staleEntry) {
-    void refreshPlatformSummary().catch((err: any) =>
+    // ТЗ-289: refresh отдаёт stale-ответ сразу, пересчёт — fire-and-forget в bg-пуле
+    void runInBg(() => refreshPlatformSummary()).catch((err: any) =>
       console.warn('[Reports] platform-summary background refresh failed:', err?.message),
     );
     res.setHeader('X-Cache', 'stale');

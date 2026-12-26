@@ -19,7 +19,8 @@ import express from 'express';
 import cors from 'cors';
 import crypto from 'crypto';
 import axios from 'axios';
-import { query, pool } from './config/db';  // ← query + pool (for transactions)
+import { query, pool, getPoolMetrics } from './config/db';  // ← query + pool (for transactions) + poolMetrics (ТЗ-289)
+import { webPoolMiddleware, runInBg } from './config/db-pool-context';  // ТЗ-289: ALS-маршрутизация web/bg пулов
 import { setCachedPopularTags, popularTagsCached } from './utils/tagCache';
 import { computePopularTags } from './services/popularTags';
 import { adminCached, adminCacheInvalidate } from './utils/adminCache';
@@ -183,6 +184,11 @@ app.use(express.json({
 
 // Health endpoints — before rate limiter, so monitoring can always reach them
 // ═══════════════════════════════════════════════════════════════════════════
+// ТЗ-289: webPoolMiddleware ставит ALS-контекст {pool:'web'} на всё дерево
+// обработки (роуты, SSE, лимитеры) — HTTP-трафик идёт через выделенный
+// web-пул и не конкурирует за соединения с фоновым стадом (bg-пул).
+app.use(webPoolMiddleware);
+
 app.get('/health', async (req, res) => {
   // Check cron health
   let cronStatus = 'unknown';
@@ -285,6 +291,28 @@ app.get('/debug/version', async (req, res) => {
     res.json({ commit, full: commit === 'unknown' ? null : fs.readFileSync(gitPath, 'utf-8').trim(), ip: req.ip });
   } catch {
     res.json({ commit: 'unknown', full: null });
+  }
+});
+
+// ТЗ-289: метрики пулов БД (web/bg) + распределение pg_stat_activity по
+// application_name. Защита — общий debugGuard выше (ТЗ-186): без валидного
+// x-debug-secret (DEBUG_SECRET_KEY || CRON_SECRET_KEY) → 404.
+// Сам замер pg_stat_activity выполняем через runInBg — запрос уходит в bg-пул
+// и не искажает замер web-пула (критерий 4 ТЗ-289).
+app.get('/debug/pools', async (_req, res) => {
+  try {
+    const pgActivity = await runInBg(async () => {
+      const r = await query(
+        `SELECT application_name, COUNT(*)::int AS count
+         FROM pg_stat_activity
+         GROUP BY application_name
+         ORDER BY count DESC`
+      );
+      return r.rows;
+    });
+    res.json({ pools: getPoolMetrics(), pg_stat_activity: pgActivity });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
   }
 });
 

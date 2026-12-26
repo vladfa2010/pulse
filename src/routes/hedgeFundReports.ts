@@ -14,6 +14,7 @@
 import { Router, type NextFunction, type Response } from 'express';
 import crypto from 'crypto';
 import { query } from '../config/db';
+import { runInBg } from '../config/db-pool-context'; // ТЗ-289: fire-and-forget уходит в bg-пул
 import { authMiddleware, type AuthRequest } from '../middleware/auth';
 import { requireFeatureGate } from '../middleware/requireFeatureGate';
 import { hasFeature } from '../services/subscription';
@@ -109,8 +110,9 @@ router.post('/reports', authMiddleware, requireServiceToken, async (req: AuthReq
     );
 
     // silent: системное закрытие (диспетчер по TTL/эвикции) — без уведомления
+    // ТЗ-289: нотификации (push) — fire-and-forget, выполняем в bg-пуле
     if (!wasTerminal && effectiveUserId && req.body?.silent !== true) {
-      void sendHedgeFundNotifications({ userId: effectiveUserId, sessionId, status, summary });
+      void runInBg(() => sendHedgeFundNotifications({ userId: effectiveUserId, sessionId, status, summary }));
     }
 
     return res.json({ ok: true, session_id: sessionId, status, notified: !wasTerminal && Boolean(effectiveUserId) });
