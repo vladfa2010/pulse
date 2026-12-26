@@ -1096,6 +1096,20 @@ setInterval допустимы. Реализация: `src/services/bootSchedule
 5. После расследования УБРАТЬ переменную из .env (значение `=false` НЕ выключит
    профайл — непустое = включено) и снова `up -d --force-recreate backend`.
 
+### Админ-таба «Система» (ТЗ-292, выкатана 2026-12-27)
+
+Единый экран системных метрик (админка → «Система», автообновление 10 с):
+- **Карточки**: uptime, RSS, heap, event loop lag, boot-статус (quiet/grace/normal), acquireTimeouts web/bg.
+- **Пулы БД** (ТЗ-289): занятость web/bg, idle/waiting; жёлтый при waiting>0, красный бейдж при acquireTimeouts>0.
+- **PG-активность**: counts по application_name/state.
+- **Таймеры** (ТЗ-290.5): реестр диспетчера — имя, тип (once/recur), dueAt/cron-expr, lastFiredAt, fireCount; мёртвые расписания красным (recur: fireCount=0 и >3×периода; once: dueAt в прошлом и pending), живые зелёным. Регрессионный датчик класса «длинные таймеры мертвы» — проверять первым при «новости не приходят».
+- **Графики** (recharts): web/bg waiting, RSS, heap — история 30 мин (ring buffer в памяти).
+
+Backend: `GET /api/admin/system/snapshot` (снапшот всех провайдеров, кэш 5 с, сбор
+в runInBg — не ест web-пул) и `GET /api/admin/system/series?points=N` (≤60 точек).
+Реестр провайдеров `src/services/systemMetrics.ts` — новая метрика = одна регистрация
+`registerMetricProvider` + карточка в `SystemTab.tsx`.
+
 ### Обновление версии (процедура v2, проверена 2026-09-10)
 
 > ⚠️ В отличие от Render, push в `main` **сам VPS не обновляет** — выкатка только вручную
