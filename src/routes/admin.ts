@@ -121,6 +121,8 @@ import {
   FINDINGS_DECISIONS,
 } from '../services/proactiveEngine';
 import { acquireCronLock, releaseCronLock } from '../services/cron';
+// ТЗ-292: админ-таба «Система» — реестр провайдеров метрик + ring buffer
+import { collectSnapshot, getSeries } from '../services/systemMetrics';
 
 const router = Router();
 const USE_SQLITE = process.env.USE_SQLITE === 'true';
@@ -260,6 +262,34 @@ router.get('/proactive/stats', adminMiddleware, async (_req, res) => {
     });
 
     res.json({ tags });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// ТЗ-292: админ-таба «Система» — снапшот системных метрик + ring buffer
+// ═══════════════════════════════════════════════════════════════════════════
+
+// GET /api/admin/system/snapshot — актуальный снапшот всех провайдеров.
+// Сбор через runInBg внутри сервиса (ТЗ-289): запросы уходят в bg-пул,
+// кэш 5 с — авторефреш админки не долбит сбор (критерий 6 ТЗ-292).
+router.get('/system/snapshot', adminMiddleware, async (_req, res) => {
+  try {
+    const snapshot = await collectSnapshot();
+    res.json(snapshot);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /api/admin/system/series?points=N — последние N (≤60) точек ring buffer
+// для sparkline (web/bg waiting, RSS, heap, tagMatcher.regexTests).
+router.get('/system/series', adminMiddleware, (req, res) => {
+  try {
+    const raw = parseInt(String(req.query.points ?? '60'), 10);
+    const points = Number.isInteger(raw) ? raw : 60;
+    res.json({ points: getSeries(points) });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }

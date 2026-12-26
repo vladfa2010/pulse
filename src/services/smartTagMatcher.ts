@@ -139,9 +139,19 @@ export function getTagMatcherMetrics(): { articles: number; uniqueKw: number; re
   return { articles: metricArticles, uniqueKw: compiledIndex.keywords.size, regexTests: metricRegexTests, timeMs: metricTimeMs };
 }
 
+// ТЗ-292: последний сводный прогон для провайдера tagMatcher (админ-таба
+// «Система») — живём рядом со счётчиками, обновляется в report.
+let lastMetrics: { articles: number; uniqueKw: number; regexTests: number; timeMs: number } | null = null;
+
+/** Последние метрики завершённого окна прогона (null — прогона ещё не было). */
+export function getLastTagMatcherMetrics(): { articles: number; uniqueKw: number; regexTests: number; timeMs: number } | null {
+  return lastMetrics;
+}
+
 export function reportTagMatcherMetrics(): void {
   if (metricArticles === 0) return;
   const m = getTagMatcherMetrics();
+  lastMetrics = m;
   console.log(`[TagMatcher] articles=${m.articles} uniqueKw=${m.uniqueKw} regexTests=${m.regexTests} timeMs=${m.timeMs}`);
   resetTagMatcherMetrics();
 }

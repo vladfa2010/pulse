@@ -34,6 +34,7 @@ import { startFactCheckCron } from './services/factCheck';
 import { startFactCheckRequestCron } from './services/factCheckRequests';
 import { markProcessorShutdown } from './services/newsProcessor';
 import { afterBootQuiet, startQuietWindowMarkers, markBootEvent, scheduleBootReport, rotateCpuProfiles, scheduleCronOnDispatcher, startPoolWatchdog } from './services/bootSchedule';  // ТЗ-290: boot-окно (тихое окно первых тиков, boot-grace, BootReport); ТЗ-290.5: расписания — на диспетчере (длинные таймеры окружения мертвы)
+import { startSeriesCollector } from './services/systemMetrics'; // ТЗ-292: ring buffer для админ-табы «Система»
 import paymentRoutes from './routes/payment';
 import plansRoutes from './routes/plans';
 import promoRoutes from './routes/promo';
@@ -4401,6 +4402,10 @@ async function start() {
     rotateCpuProfiles(); // ротация .cpuprofile: держим 3 последних (включение — BOOT_CPU_PROF_ENABLED, см. compose)
   }
   startQuietWindowMarkers(() => shuttingDown);
+
+  // ТЗ-292: фоновый сбор ring buffer (раз в 30 с, 60 точек в памяти) — история
+  // для sparkline админ-табы «Система». unref — не держит процесс.
+  startSeriesCollector();
 
   // ТЗ-100 v15 §1а: bootstrap каталогов uploads (courses/ materials/ ugc/ tmp/
   // quarantine/) + очистка сирот/просроченного trash. Fire-and-forget —
