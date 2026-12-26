@@ -5242,10 +5242,24 @@ END $$`,
     console.log('[DB] Migration subscription_plans seed warning:', e.message);
   }
 
-  // Critical: free plan must exist
-  const freePlan = await getPlanById('free');
+  // Critical: free plan must exist.
+  // 2026-12-26 (инцидент рестарт-лупа): exit(1) при транзиентном сбое БД в первые
+  // секунды после старта контейнера (сеть/docker DNS ещё не готовы → "Connection
+  // terminated due to connection timeout") давал crash-loop: unless-stopped рестартовал
+  // контейнер, гонка повторялась. Вместо немедленного выхода — ретраи с паузой.
+  let freePlan = null;
+  for (let attempt = 1; attempt <= 6 && !freePlan; attempt++) {
+    try {
+      freePlan = await getPlanById('free');
+    } catch (err: any) {
+      console.error(`[CRITICAL] free plan check attempt ${attempt} failed:`, err.message);
+    }
+    if (!freePlan && attempt < 6) {
+      await new Promise((r) => setTimeout(r, 3000 * attempt));
+    }
+  }
   if (!freePlan) {
-    console.error('[CRITICAL] Free plan not found! System cannot function.');
+    console.error('[CRITICAL] Free plan not found after retries! System cannot function.');
     process.exit(1);
   }
   console.log(`[OK] Free plan loaded: tag_limit=${freePlan.tag_limit}`);
