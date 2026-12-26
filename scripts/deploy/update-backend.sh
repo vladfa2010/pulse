@@ -11,6 +11,16 @@
 
 set -euo pipefail
 
+# Само-инъекция: скрипт делает git pull, который перезаписывает этот же файл.
+# bash читает скрипт по байтовому смещению — длинный прогон с заменённым
+# файлом может пропустить/исказить хвост (факт 27.12.2026: readiness-гейт
+# не отработал на первом прогоне). Решение: ре-экзек из неизменяемой копии.
+if [ -z "${DEPLOY_SELF_COPY:-}" ]; then
+  SELF_COPY=$(mktemp /tmp/update-backend.XXXXXX.sh)
+  cp "$0" "$SELF_COPY"
+  DEPLOY_SELF_COPY=1 exec bash "$SELF_COPY" "$@"
+fi
+
 BRANCH=${1:-main}
 REPO=/opt/pulse/pulse
 
@@ -162,7 +172,7 @@ else
     TOKEN=$(printf '%s' "$LOGIN_RESP" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
     if [ -n "$TOKEN" ]; then
       FEED_CODE=$(curl -s -o /dev/null -w '%{http_code}' -m 8 \
-        "https://pulse.inside-trade.ru/api/news/feed?limit=1" \
+        "https://pulse.inside-trade.ru/api/news?limit=1&all=true" \
         -H "Authorization: Bearer $TOKEN" 2>/dev/null || echo "000")
       if [ "$FEED_CODE" = "200" ]; then
         echo "[deploy-backend] ✅ readiness: login + feed 200 (попытка $attempt, +$((SECONDS - GATE_START))s)"
