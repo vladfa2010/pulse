@@ -85,6 +85,7 @@ import { mediaGuard } from './services/storage/media';       // ТЗ-100 v15: о
 import { apiLimiter, authLimiter, webhookLimiter, forgotPasswordLimiter, passwordResetFlowLimiter, promoValidateLimiter, adminLimiter, timemachineLimiter, checkRateLimit, ogRenderLimiter } from './middleware/rateLimit';
 import { startCron, startHeatmapFreezeCron, startClusteringCron, startTopicsNamingCron, startTagWeeklySummaryCron, startTagFactoryCron, startEducationMatchCron, startAnalyzeNewsCron, startKnowledgeGraphCron, startMcpCron, startViralityCron, startSourceStatsCron, startMcpSecurityCron, startClubAuditCron, startLessonReviewCron, startLessonTodoRemindersCron, startProactiveCron } from './services/cron';   // startCron (RSS) отключен (TZ_REMOVE_DUPLICATE_RSS_CRON); heatmap freeze — TZ-49; clustering — ТЗ-92 (флаг CLUSTERING_ENABLED); topics naming — ТЗ-115 (флаг TOPICS_ENABLED); tag weekly summary — TZ-283 (флаг TAG_WEEKLY_SUMMARY_ENABLED); tag factory — TZ-286 (флаг TAG_FACTORY_ENABLED); education match catch-up — ТЗ-103 (флаг EDUCATION_MATCH_ENABLED); analyze news — ТЗ-150 задача 7 (без флага); knowledge graph — ТЗ-107 v3 (флаг EDUCATION_GRAPH_ENABLED); MCP-обслуживание — ТЗ-183 Задача 5; virality analytics — ТЗ-185; source stats daily — ТЗ-186; MCP security daily — ТЗ-190; club access audit — TZ-197-club; lesson todo reminders — ТЗ-251
 import { mountMcp } from './mcp/index'; // ТЗ-183 Задача 1: транспорт /mcp (streamable HTTP, токены)
+import { startTagFactoryBackfillFlush } from './services/tagFactory'; // TZ-288: батч-дренаж ретроскана фабрики (паттерн start*Cron, isShuttingDown инъекцией)
 import { startMcpCounterFlush } from './mcp/counters'; // ТЗ-185 Задача 1: requests_count, flush раз в минуту
 import { startMcpSecurityFlush } from './mcp/securityStats'; // ТЗ-190: счётчики безопасности /mcp, flush раз в минуту
 import { sendWeeklyReportForUser } from './services/reports'; // ← Еженедельные репорты (manual + API)
@@ -5583,6 +5584,7 @@ END $$`,
       startTopicsNamingCron({ isShuttingDown: () => shuttingDown }); // ТЗ-115: нейминг тем 04:10 МСК, флаг TOPICS_ENABLED
       startTagWeeklySummaryCron({ isShuttingDown: () => shuttingDown }); // TZ-283: «Итоги недели» по тегам, пн 06:30 МСК, флаг TAG_WEEKLY_SUMMARY_ENABLED
       startTagFactoryCron({ isShuttingDown: () => shuttingDown }); // TZ-286: фабрика автотегов из аномалий рынка, */10 мин, флаг TAG_FACTORY_ENABLED
+      startTagFactoryBackfillFlush({ isShuttingDown: () => shuttingDown }); // TZ-288: пакетный ретроскан созданных автотегов — один проход на пачку, каждые TAG_FACTORY_BACKFILL_FLUSH_MIN мин (дефолт 15), флаг TAG_FACTORY_ENABLED
       startEducationMatchCron({ isShuttingDown: () => shuttingDown }); // ТЗ-103: catch-up мэтчинга курсов ежечасно, флаг EDUCATION_MATCH_ENABLED
       startLessonReviewCron({ isShuttingDown: () => shuttingDown }); // ТЗ-237: дэйли-ревью выделений, 09:00 МСК
       startLessonTodoRemindersCron({ isShuttingDown: () => shuttingDown }); // ТЗ-251: пуш-напоминания о делах урока, 10:00 МСК

@@ -34,7 +34,10 @@ import {
   wakeUpNoTagsArticlesCoalesced,
 } from './tagManager';
 import { invalidateUserTagsCache } from './smartTagMatcher';
-import { backfillTagMatches } from './tagBackfill';
+// TZ-288: фабрика не запускает пер-теговый ретро-скан — created tagId кладётся
+// в pendingBackfill, пакетный проход гоняет startTagFactoryBackfillFlush
+// (N тегов = один проход по news, а не N seq scan'ов).
+import { backfillTagsBatch, isBackfillBusy } from './tagBackfill';
 
 const USE_SQLITE = process.env.NODE_ENV !== 'production' && !process.env.DATABASE_URL;
 
@@ -51,6 +54,18 @@ function perMinLimit(): number {
 
 function isEnrichEnabled(): boolean {
   return (process.env.TAG_FACTORY_ENRICH_ENABLED || 'true').toLowerCase() !== 'false';
+}
+
+/** TZ-288: интервал дренажа pendingBackfill, мин (дефолт 15). */
+function backfillFlushMin(): number {
+  const n = parseInt(process.env.TAG_FACTORY_BACKFILL_FLUSH_MIN || '15', 10);
+  return Number.isFinite(n) && n > 0 ? n : 15;
+}
+
+/** TZ-288: cap тегов за один батч-проход (остаток — следующим прогоном). */
+function backfillBatchCap(): number {
+  const n = parseInt(process.env.TAG_FACTORY_BACKFILL_BATCH_CAP || '100', 10);
+  return Number.isFinite(n) && n > 0 ? n : 100;
 }
 
 // ─── Служебный юзер System (Задача 1) ──────────────────────────────────────
@@ -311,6 +326,10 @@ const pendingQueue: QueueItem[] = [];
 const queuedKeys = new Set<string>();
 let draining = false;
 
+/** TZ-288: tagId созданных автотегов, ожидающих пакетный ретро-скан.
+ *  State in-memory per-process (как и backfill-очередь, lock не нужен). */
+const pendingBackfill = new Set<string>();
+
 async function drainQueue(): Promise<void> {
   if (draining) return;
   draining = true;
@@ -326,8 +345,9 @@ async function drainQueue(): Promise<void> {
         // Ревью TZ-286: side effects — БЕЗУСЛОВНО после создания тега, иначе при
         // выключенном/упавшем LLM (enrichAutoTag ранний выход) ретроскан новостей
         // никогда не запустится и страница тега останется исторически пустой.
-        // Порядок: invalidate → wakeUp → enrich (опционален) → backfill (маркер
-        // _backfill пишется ПОСЛЕ слияния обогащения).
+        // Порядок: invalidate → wakeUp → enrich (опционален) → pendingBackfill
+        // (TZ-288: пакетный ретро-скан по расписанию, маркер _backfill пишется
+        // ПОСЛЕ слияния обогащения).
         invalidateUserTagsCache();
         wakeUpNoTagsArticlesCoalesced().catch((err: any) =>
           console.error('[TagFactory] wakeUpNoTagsArticlesCoalesced error:', err.message)
@@ -338,9 +358,10 @@ async function drainQueue(): Promise<void> {
           mic: 'MISX',
           companyName: item.candidate.name,
         });
-        backfillTagMatches(tagId, { dryRun: false }).catch((err: any) =>
-          console.error('[TagFactory] backfillTagMatches error:', err.message)
-        );
+        // TZ-288: не backfillTagMatches на каждый тег (N тегов = N полных
+        // проходов news), а накопление в pendingBackfill — один пакетный
+        // проход по расписанию startTagFactoryBackfillFlush.
+        pendingBackfill.add(tagId);
       } catch (err: any) {
         console.error(`[TagFactory] create/enrich failed for ${item.candidate.base}:`, err.message);
       }
@@ -415,4 +436,41 @@ export async function resolveCompanyName(base: string, marketSymbol: string): Pr
     console.warn(`[TagFactory] resolveTicker(${base}) failed: ${err.message?.slice(0, 80)}`);
   }
   return null;
+}
+
+// ─── TZ-288: батч-дренаж ретроскана ────────────────────────────────────────
+
+/**
+ * Таймер-дренаж pendingBackfill — по паттерну бизнес-кронов проекта (как
+ * startTagFactoryCron в cron.ts, а не «голый» setInterval без wiring):
+ * стартует из index.ts, shuttingDown — инъекцией (локальная переменная
+ * index.ts; статический импорт index.ts в сервис дал бы цикл). Раз в
+ * TAG_FACTORY_BACKFILL_FLUSH_MIN (дефолт 15 мин): если очередь непуста и
+ * isBackfillBusy() == false — backfillTagsBatch с текущим содержимым (cap
+ * TAG_FACTORY_BACKFILL_BATCH_CAP, дефолт 100; остаток — следующим прогоном).
+ * CronLock не нужен — очередь in-memory per-process.
+ */
+export function startTagFactoryBackfillFlush(opts?: { isShuttingDown?: () => boolean }): (() => void) | undefined {
+  if (!isTagFactoryEnabled()) {
+    console.log('[Cron] Tag factory disabled (TAG_FACTORY_ENABLED=false) — backfill flush not scheduled');
+    return;
+  }
+  const intervalMs = backfillFlushMin() * 60_000;
+  const timer = setInterval(() => {
+    if (opts?.isShuttingDown?.()) return;
+    if (pendingBackfill.size === 0) return;
+    if (isBackfillBusy()) {
+      console.log(`[TagFactory] backfill flush deferred: backfill busy (pending=${pendingBackfill.size})`);
+      return;
+    }
+    const tagIds = [...pendingBackfill].slice(0, backfillBatchCap());
+    tagIds.forEach(t => pendingBackfill.delete(t));
+    const rest = pendingBackfill.size;
+    console.log(`[TagFactory] backfill flush: batch tags=${tagIds.length}${rest > 0 ? ` (rest=${rest})` : ''}`);
+    backfillTagsBatch(tagIds).catch((err: any) =>
+      console.error('[TagFactory] backfillTagsBatch error:', err.message)
+    );
+  }, intervalMs);
+  console.log(`[Cron] Tag factory backfill flush scheduled every ${backfillFlushMin()} min (batch cap ${backfillBatchCap()})`);
+  return () => clearInterval(timer);
 }
