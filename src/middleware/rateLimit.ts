@@ -29,7 +29,19 @@ export const authLimiter = rateLimit({
   skip: (req) => {
     // У этих путей свои лимитеры, /me — обычный авторизованный GET
     const path = req.path || '';
-    return ['/forgot-password', '/verify-code', '/reset-password', '/me'].includes(path);
+    if (['/forgot-password', '/verify-code', '/reset-password', '/me'].includes(path)) return true;
+    // Readiness-гейт деплоя (update-backend.sh) и incident-watch логинятся
+    // probe-учёткой каждые 5–15с/мин — без пропуска гейт сам себя добивает
+    // 429 и делиет бакет с мониторингом (факт 27.12). Пропуск — строго для
+    // технической учётки из env (registration_source='monitoring-probe',
+    // без привилегий, исключена из админ-алертов).
+    if (path === '/login') {
+      const email = (req.body?.email || '').toLowerCase();
+      const probes = [process.env.LOGIN_PROBE_EMAIL, process.env.READINESS_PROBE_LOGIN]
+        .filter(Boolean).map((e) => String(e).toLowerCase());
+      if (email && probes.includes(email)) return true;
+    }
+    return false;
   },
 });
 
