@@ -54,12 +54,54 @@ let userTagsCache: Record<string, string[]> = {};
 let userTagsCacheTime = 0;
 const USER_TAGS_CACHE_TTL = 60 * 1000;
 
-// Cache compiled regexes for keyword matching (invalidated with userTagsCache)
-const compiledKw = new Map<string, RegExp>();
+// ТЗ-291: предкомпилированный индекс. Один regex на УНИКАЛЬНЫЙ keyword
+// (дедуп между тегами: «нефть»/«бензин» из сидов встречаются в нескольких тегах),
+// kwLower — уже lowercase, re=null → fallback без lookbehind (lower.includes).
+export interface CompiledKeyword { kwLower: string; re: RegExp | null; tagIds: string[] }
+export interface CompiledKeywordIndex { keywords: Map<string, CompiledKeyword>; tagOrder: string[] }
+
+let compiledIndex: CompiledKeywordIndex = { keywords: new Map(), tagOrder: [] };
+
+function escapeRegex(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// Плоская компиляция набора тегов: kw.toLowerCase() и escapeRegex — ТОЛЬКО здесь,
+// один раз на пересборку кэша (раньше — на каждый keyword каждой статьи).
+export function compileKeywords(userTags: Record<string, string[]>): CompiledKeywordIndex {
+  const keywords = new Map<string, CompiledKeyword>();
+  const tagOrder: string[] = [];
+  for (const [tagId, kws] of Object.entries(userTags)) {
+    tagOrder.push(tagId);
+    if (!Array.isArray(kws)) continue;
+    for (const kw of kws) {
+      if (typeof kw !== 'string' || kw.length === 0) continue;
+      const kwLower = kw.toLowerCase();
+      const entry = keywords.get(kwLower);
+      if (entry) {
+        if (!entry.tagIds.includes(tagId)) entry.tagIds.push(tagId);
+        continue;
+      }
+      let re: RegExp | null;
+      try {
+        re = new RegExp(`(?<![\\p{L}\\p{N}])${escapeRegex(kw)}(?![\\p{L}\\p{N}])`, 'iu');
+      } catch {
+        // Fallback для окружений без lookbehind/unicode — семантика: lower.includes(kwLower)
+        re = null;
+      }
+      keywords.set(kwLower, { kwLower, re, tagIds: [tagId] });
+    }
+  }
+  return { keywords, tagOrder };
+}
+
+function rebuildCompiledIndex(): void {
+  compiledIndex = compileKeywords(userTagsCache);
+}
 
 export function invalidateUserTagsCache(): void {
   userTagsCacheTime = 0;
-  compiledKw.clear();
+  compiledIndex = { keywords: new Map(), tagOrder: [] };
 }
 
 async function getCachedUserTags(): Promise<Record<string, string[]>> {
@@ -67,44 +109,82 @@ async function getCachedUserTags(): Promise<Record<string, string[]>> {
   if (now - userTagsCacheTime > USER_TAGS_CACHE_TTL) {
     userTagsCache = await getAllUserDefinedTags();
     userTagsCacheTime = now;
-    compiledKw.clear();
+    rebuildCompiledIndex(); // ТЗ-291: перекомпиляция regex — здесь и в invalidate
   }
   return userTagsCache;
 }
 
-function escapeRegex(str: string): string {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+// ТЗ-291 (отладка/тесты): доступ к индексу без БД
+export function getCompiledKeywordIndex(): CompiledKeywordIndex {
+  return compiledIndex;
 }
 
-function keywordMatches(text: string, keyword: string): boolean {
-  // Word-boundary match: keyword must not be preceded/followed by a letter or digit.
-  // Supports both Latin and Cyrillic via Unicode properties.
-  const pattern = escapeRegex(keyword);
-  let re = compiledKw.get(pattern);
-  if (!re) {
-    try {
-      re = new RegExp(`(?<![\\p{L}\\p{N}])${pattern}(?![\\p{L}\\p{N}])`, 'iu');
-      compiledKw.set(pattern, re);
-    } catch {
-      // Fallback for environments without lookbehind/unicode support
-      return text.includes(keyword);
+export function __setUserTagsCacheTimeForTests(t: number): void {
+  userTagsCacheTime = t;
+}
+
+// ТЗ-291: метрики горячего пути — сводный лог по итогам прогона NewsProcessor
+const TAG_MATCHER_METRICS_EVERY = 1000;
+let metricArticles = 0;
+let metricRegexTests = 0;
+let metricTimeMs = 0;
+
+export function resetTagMatcherMetrics(): void {
+  metricArticles = 0;
+  metricRegexTests = 0;
+  metricTimeMs = 0;
+}
+
+export function getTagMatcherMetrics(): { articles: number; uniqueKw: number; regexTests: number; timeMs: number } {
+  return { articles: metricArticles, uniqueKw: compiledIndex.keywords.size, regexTests: metricRegexTests, timeMs: metricTimeMs };
+}
+
+export function reportTagMatcherMetrics(): void {
+  if (metricArticles === 0) return;
+  const m = getTagMatcherMetrics();
+  console.log(`[TagMatcher] articles=${m.articles} uniqueKw=${m.uniqueKw} regexTests=${m.regexTests} timeMs=${m.timeMs}`);
+  resetTagMatcherMetrics();
+}
+
+// Синхронное ядро матчинга (ТЗ-291): один text.toLowerCase() на статью,
+// дешёвый includes-фильтр на каждый уникальный keyword, regex.test — только
+// прошедшим includes (гейт точности: «газ» в «погасить» не матчит). Порядок
+// выдачи = порядок тегов в индексе (идентично старому обходу).
+export function matchKeywordsCompiled(text: string, index: CompiledKeywordIndex): string[] {
+  const lower = text.toLowerCase();
+  const hit = new Set<string>();
+  for (const entry of index.keywords.values()) {
+    if (!lower.includes(entry.kwLower)) continue;
+    if (entry.re === null) {
+      // fallback без lookbehind: includes уже прошёл — матч
+      for (const tagId of entry.tagIds) hit.add(tagId);
+      continue;
+    }
+    metricRegexTests++;
+    if (entry.re.test(lower)) {
+      for (const tagId of entry.tagIds) hit.add(tagId);
     }
   }
-  return re.test(text);
+  const matched: string[] = [];
+  for (const tagId of index.tagOrder) {
+    if (hit.has(tagId)) matched.push(tagId);
+  }
+  return matched;
 }
 
 export async function matchTagsByKeywords(text: string): Promise<string[]> {
-  const lower = text.toLowerCase();
-  const matched: string[] = [];
-
   // Only user-defined tags from DB — no hardcoded keywords
-  const userTags = await getCachedUserTags();
-  for (const [tagId, keywords] of Object.entries(userTags)) {
-    if (keywords.some(kw => keywordMatches(lower, kw.toLowerCase()))) {
-      if (!matched.includes(tagId)) {
-        matched.push(tagId);
-      }
-    }
+  await getCachedUserTags(); // TTL-перечитка + перекомпиляция индекса внутри
+
+  metricArticles++;
+  const start = Date.now();
+  const matched = matchKeywordsCompiled(text, compiledIndex);
+  metricTimeMs += Date.now() - start;
+
+  // Длительные прогоны (wakeUp-хвост после рестарта) — промежуточный вывод,
+  // чтобы шторм мерился, а не гадался
+  if (metricArticles % TAG_MATCHER_METRICS_EVERY === 0) {
+    reportTagMatcherMetrics();
   }
 
   return matched;

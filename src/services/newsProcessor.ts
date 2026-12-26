@@ -16,7 +16,7 @@
 import { query } from '../config/db';
 import { translateBatch } from './translate';
 import { isGarbageText } from '../utils/translationGuard';
-import { smartMatchTagsBatch, analyzeUnifiedBatch, UnifiedResult, matchTagsByKeywords } from './smartTagMatcher';
+import { smartMatchTagsBatch, analyzeUnifiedBatch, UnifiedResult, matchTagsByKeywords, reportTagMatcherMetrics } from './smartTagMatcher';
 import { getAllTagNames } from './tagManager';
 import { sendNewArticlePush } from './push';
 import { broadcastNews } from './sse';
@@ -132,6 +132,9 @@ async function processRawArticlesLocked(signal: AbortSignal): Promise<void> {
         withoutTags.push(article);
       }
     }
+
+    // ТЗ-291: сводная метрика горячего пути матчера за прогон (лог + сброс счётчиков)
+    reportTagMatcherMetrics();
 
     console.log(`[NewsProcessor] Tag pre-filter: withTags=${withTags.length}, withoutTags=${withoutTags.length}`);
 
