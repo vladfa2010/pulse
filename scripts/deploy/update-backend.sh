@@ -106,6 +106,84 @@ else
   echo "[deploy-backend] логи: docker logs pulse-backend --tail 30"
 fi
 
+# ─── Readiness-гейт: login-probe + feed-probe (ТЗ-290, §4 DEPLOYMENT.md) ────
+# Readiness = /api/health + login-probe (POST /api/auth/login) + feed-probe
+# (GET /api/news/feed?limit=1 с токеном). /api/health отвечает OK уже в начале
+# бута (listen стартует до миграций) — реальную готовность ловит только
+# полноценный логин + лента (инцидент 26.12: скрипт «повис и промолчал»).
+#
+# Учётка probe: LOGIN_PROBE_EMAIL / LOGIN_PROBE_PASSWORD из /opt/pulse/.env
+# (fallback — READINESS_PROBE_LOGIN / READINESS_PROBE_PASSWORD). Учётка
+# техническая, registration_source='monitoring-probe', исключена из
+# админ-алертов. КАЖДАЯ успешная попытка логина пишет строки в
+# user_logins/users (activity_log) — число попыток минимизируем: строгий
+# backoff 15с между попытками, максимум 20, прогресс каждые 30с, глобальный
+# таймаут блока 8 мин (SECONDS). Без env — warn + skip (старое поведение).
+PROBE_LOGIN=""
+PROBE_PASSWORD=""
+
+# Снять окружающие кавычки и CR со значения строки KEY=VALUE из env-файла
+strip_env_value() {
+  local v="$1"
+  v="${v%$'\r'}"
+  case "$v" in
+    \"*\") v="${v#\"}"; v="${v%\"}" ;;
+    \'*\') v="${v#\'}"; v="${v%\'}" ;;
+  esac
+  printf '%s' "$v"
+}
+
+if [ -f /opt/pulse/.env ]; then
+  PROBE_LOGIN=$(strip_env_value "$(grep -E '^LOGIN_PROBE_EMAIL=' /opt/pulse/.env | tail -1 | cut -d= -f2-)")
+  PROBE_PASSWORD=$(strip_env_value "$(grep -E '^LOGIN_PROBE_PASSWORD=' /opt/pulse/.env | tail -1 | cut -d= -f2-)")
+  if [ -z "$PROBE_LOGIN" ]; then
+    PROBE_LOGIN=$(strip_env_value "$(grep -E '^READINESS_PROBE_LOGIN=' /opt/pulse/.env | tail -1 | cut -d= -f2-)")
+  fi
+  if [ -z "$PROBE_PASSWORD" ]; then
+    PROBE_PASSWORD=$(strip_env_value "$(grep -E '^READINESS_PROBE_PASSWORD=' /opt/pulse/.env | tail -1 | cut -d= -f2-)")
+  fi
+fi
+
+if [ -z "$PROBE_LOGIN" ] || [ -z "$PROBE_PASSWORD" ]; then
+  echo "[deploy-backend] ⚠️  readiness probe: LOGIN_PROBE_EMAIL/LOGIN_PROBE_PASSWORD (или READINESS_PROBE_*) не заданы в /opt/pulse/.env — пропускаю (старое поведение)"
+else
+  echo "[deploy-backend] readiness-гейт: login-probe + feed-probe (до 20×15с, таймаут 8 мин)"
+  PROBE_OK=0
+  GATE_START=$SECONDS
+  LAST_PROGRESS=0
+  for attempt in $(seq 1 20); do
+    if [ $((SECONDS - GATE_START)) -ge 480 ]; then
+      echo "[deploy-backend] ⏱ readiness-гейт: глобальный таймаут 8 мин"
+      break
+    fi
+    LOGIN_RESP=$(curl -sS -m 8 -X POST https://pulse.inside-trade.ru/api/auth/login \
+      -H 'Content-Type: application/json' \
+      -d "{\"email\":\"$PROBE_LOGIN\",\"password\":\"$PROBE_PASSWORD\"}" 2>/dev/null || true)
+    TOKEN=$(printf '%s' "$LOGIN_RESP" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+    if [ -n "$TOKEN" ]; then
+      FEED_CODE=$(curl -s -o /dev/null -w '%{http_code}' -m 8 \
+        "https://pulse.inside-trade.ru/api/news/feed?limit=1" \
+        -H "Authorization: Bearer $TOKEN" 2>/dev/null || echo "000")
+      if [ "$FEED_CODE" = "200" ]; then
+        echo "[deploy-backend] ✅ readiness: login + feed 200 (попытка $attempt, +$((SECONDS - GATE_START))s)"
+        PROBE_OK=1
+        break
+      fi
+    fi
+    ELAPSED=$((SECONDS - GATE_START))
+    if [ "$attempt" = "1" ] || [ $((ELAPSED - LAST_PROGRESS)) -ge 30 ]; then
+      echo "[deploy-backend] readiness: попытка $attempt/20 не удалась, жду 15с (прошло ${ELAPSED}s)"
+      LAST_PROGRESS=$ELAPSED
+    fi
+    sleep 15
+  done
+  if [ "$PROBE_OK" != "1" ]; then
+    echo "[deploy-backend] ❌ ДЕПЛОЙ НЕ ГОТОВ — трафик не готов (login-probe/feed-probe FAIL после $((SECONDS - GATE_START))s)"
+    docker logs pulse-backend --tail 50 || true
+    exit 1
+  fi
+fi
+
 # 4.3.1 SEO dist mount (ТЗ-164)
 if docker exec pulse-backend ls /opt/pulse/frontend/dist/index.html >/dev/null 2>&1; then
   echo "[deploy-backend] ✅ SEO dist mount: OK"

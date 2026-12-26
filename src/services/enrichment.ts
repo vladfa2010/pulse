@@ -9,6 +9,12 @@
 // - Try/catch в cron — при ошибке статья доступна через JSONB fallback
 
 import { pool, query } from '../config/db';
+import { bootGraceBatchCap, logBootGraceOnce } from './bootSchedule';  // ТЗ-290: boot-grace cap LLM-батчей
+
+// ТЗ-290: референс cap — CATCHUP_BATCH кластеризации (cron.ts, 200) → cap 100;
+// обычный батч сюда приходит из NewsProcessor (≤15), поэтому cap в grace
+// формально min(15, 100) — держим helper на случай больших вызывающих стеков.
+const ENRICH_GRACE_REFERENCE_BATCH = 200;
 
 export interface TagImpact {
   tag: string;
@@ -40,6 +46,13 @@ export interface EnrichmentTask {
 export async function populateNewsTagLinksBatch(
   tasks: EnrichmentTask[],
 ): Promise<void> {
+  // ТЗ-290 (boot-grace): cap размера батча в первые BOOT_GRACE_MIN минут
+  const cappedTasks = tasks.slice(0, bootGraceBatchCap(tasks.length, ENRICH_GRACE_REFERENCE_BATCH));
+  if (cappedTasks.length < tasks.length) {
+    logBootGraceOnce('enrichment', ` batch=${cappedTasks.length}/${tasks.length}`);
+  }
+  tasks = cappedTasks;
+
   // SQLite не поддерживает pool.connect() — пропускаем
   if (!pool) {
     console.log(`[Enrichment] SQLite mode — skipping batch enrichment for ${tasks.length} tasks`);

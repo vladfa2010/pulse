@@ -1025,6 +1025,36 @@ docker exec pulse-backend node -e "require('/app/dist/services/education/seoRebu
 операциями с volumes делать дамп:
 `docker exec pulse-postgres pg_dump -U pulse_user -d pulse | gzip > /opt/pulse/backup-$(date +%F).sql.gz`
 
+### Расследование boot-штормов (ТЗ-290, 2026-12-26)
+
+Инцидент 26.12: после каждого рестарта бэкенда login/лента лежали 15–28 минут
+(все фоновые контуры просыпались одновременно → пул выжат, CPU 100%). ТЗ-290
+ввёл наблюдаемость и развод первых тиков; инструменты расследования:
+
+**Маркеры в логе контейнера** (`docker logs pulse-backend | grep -E '\[Boot|\[BootGrace|\[BootReport]'`):
+- `[Boot] listen` / `[Boot] migrations done` — длительности фаз старта;
+- `[Boot] quiet window start/end` — тихое окно (BOOT_QUIET_MIN, default 10 мин):
+  HTTP живёт сразу, первые тики тяжёлых контуров перенесены за окно;
+- `[Boot] first tick <контур> at +Tmin` — фактическое время первого тика каждого
+  контура (warm-пересчёты, фабрика тегов, NSM, NewsProcessor, FactCheck, …);
+- `[BootGrace] active (<контур>)` — контур тикает в boot-grace (BOOT_GRACE_MIN,
+  default 20 мин) и работает щадяще (батчи вдвое меньше, паузы между чанками);
+- `[BootReport]` — разовый отчёт через ~25 мин после старта: длительности фаз,
+  max RSS (VmHWM) и счётчики пулов web/bg (waiting/acquireTimeouts — см. ТЗ-289).
+
+**CPU-профиль boot-окна** (флаг выключен по умолчанию):
+1. В `/opt/pulse/.env` добавить `BOOT_CPU_PROF=true`.
+2. Применить без пересборки (NODE_OPTIONS собирается compose-интерполяцией
+   `${BOOT_CPU_PROF:+...}`): `cd /opt/pulse && docker compose up -d --force-recreate backend`.
+3. Через ~25 мин после старта забрать файл: `.cpuprofile` лежит в volume
+   `/opt/pulse/data/prof` (на хосте тот же путь); ротация держит 3 последних.
+   Забрать: `.kimi/vps-scp.exp` не умеет с сервера → на сервере
+   `cp /opt/pulse/data/prof/*.cpuprofile /opt/pulse/` и scp оттуда.
+4. Открыть: https://www.speedscope.app (drag&drop) или `chrome://tracing`
+   (загрузить как JSON — формат совместим).
+5. После расследования убрать переменную (или `BOOT_CPU_PROF=false`) и снова
+   `up -d --force-recreate backend`.
+
 ### Обновление версии (процедура v2, проверена 2026-09-10)
 
 > ⚠️ В отличие от Render, push в `main` **сам VPS не обновляет** — выкатка только вручную
@@ -1160,6 +1190,18 @@ curl -s "https://pulse.inside-trade.ru/$REMOTE" | grep -c "pulse-api-bsov.onrend
 
 # 4.3. Backend жив через caddy:
 curl -s https://pulse.inside-trade.ru/api/health   # {"ok":true,...}
+
+# 4.3.0 Readiness-гейт (ТЗ-290): update-backend.sh после /api/health сам гоняет
+# login-probe + feed-probe (POST /api/auth/login с probe-учёткой, затем
+# GET /api/news/feed?limit=1 с токеном; оба 200). До 20 попыток × 15с с
+# прогресс-выводом каждые 30с, глобальный таймаут 8 мин. FAIL → логи
+# контейнера (--tail 50) + exit 1: деплой признаётся НЕ готовым, а не
+# «молча повисает» (инцидент 26.12). Учётка probe: LOGIN_PROBE_EMAIL /
+# LOGIN_PROBE_PASSWORD в /opt/pulse/.env (та же, что у incident-watch.sh;
+# в БД registration_source='monitoring-probe' — исключена из админ-алертов;
+# каждая успешная попытка пишет user_logins/activity_log, поэтому backoff
+# строгий). Fallback-имена — READINESS_PROBE_LOGIN / READINESS_PROBE_PASSWORD.
+# Env не задан → warn + skip (обратная совместимость).
 
 # 4.3.1 SEO-пересборка курсов видит dist (ТЗ-164):
 # backend-контейнер должен видеть /opt/pulse/frontend/dist/index.html;

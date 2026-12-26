@@ -33,6 +33,7 @@ import factCheckRequestsRoutes from './routes/factCheckRequests';
 import { startFactCheckCron } from './services/factCheck';
 import { startFactCheckRequestCron } from './services/factCheckRequests';
 import { markProcessorShutdown } from './services/newsProcessor';
+import { afterBootQuiet, startQuietWindowMarkers, markBootEvent, scheduleBootReport, rotateCpuProfiles } from './services/bootSchedule';  // ТЗ-290: boot-окно (тихое окно первых тиков, boot-grace, BootReport)
 import paymentRoutes from './routes/payment';
 import plansRoutes from './routes/plans';
 import promoRoutes from './routes/promo';
@@ -4394,6 +4395,13 @@ app.use((req, res) => {
 async function start() {
   let shuttingDown = false;
 
+  // ТЗ-290: boot-окно. Тихое окно (BOOT_QUIET_MIN) — первые тики тяжёлых
+  // контуров переносим за него (afterBootQuiet), лог-маркеры читают шторм.
+  if (process.env.BOOT_CPU_PROF === 'true') {
+    rotateCpuProfiles(); // ротация .cpuprofile: держим 3 последних
+  }
+  startQuietWindowMarkers(() => shuttingDown);
+
   // ТЗ-100 v15 §1а: bootstrap каталогов uploads (courses/ materials/ ugc/ tmp/
   // quarantine/) + очистка сирот/просроченного trash. Fire-and-forget —
   // не блокируем listen (healthcheck Render'а).
@@ -4410,6 +4418,8 @@ async function start() {
   // Start HTTP server immediately so /health is available and Render can route traffic
   // before migrations finish. Migrations and background jobs run in parallel.
   const server = app.listen(PORT, () => {
+    markBootEvent('listen');
+    console.log(`[Boot] listen on port ${PORT}`);
     console.log(`PULSE backend running on port ${PORT}`);
     console.log(`Routes: /api/auth, /api/news, /api/payment, /api/user, /api/translate, /api/webhook, /api/admin`);
 
@@ -4431,13 +4441,14 @@ async function start() {
       console.log('[market] FINAM_MARKET_SECRET not set; assets warmup skipped.');
     }
 
-    // ТЗ-57: прогрев публичного «Объёма информации» — первый хит гостя всегда из кэша
-    setTimeout(() => {
-      if (shuttingDown) return;
+    // ТЗ-57: прогрев публичного «Объёма информации» — первый хит гостя всегда из кэша.
+    // ТЗ-290: первый прогрев — после тихого окна (+3 мин), warm-пересчёт (~68с CPU)
+    // не должен попадать в boot-стадо (инцидент 26.12).
+    afterBootQuiet('warmPublicEfficiency', () => {
       import('./routes/publicStats').then((m) =>
         m.warmPublicEfficiency().catch((e: any) => console.warn('[PublicStats] warm failed:', e.message))
       );
-    }, 30 * 1000);
+    }, 3, () => shuttingDown);
 
     // ТЗ-278: WSS-клиент фабрики TimeMachine — fire-and-forget после открытия порта,
     // чтобы недоступная фабрика не задерживала /health и старт приложения.
@@ -5489,6 +5500,11 @@ END $$`,
   }
 
   // ─── Шаг 3: Проверка подключения ──────────────────────────────────────
+  // ТЗ-290: весь блок миграций/сидов позади — фиксируем фазу для BootReport
+  // и планируем разовый отчёт через ~25 мин (длительности фаз, max RSS, пулы).
+  markBootEvent('migrations');
+  console.log('[Boot] migrations done');
+  scheduleBootReport({ isShuttingDown: () => shuttingDown, getPoolMetrics });
   try {
     const testResult = await query('SELECT NOW() as time');
     console.log('[DB] Connected successfully:', testResult.rows[0].time);
@@ -5498,8 +5514,8 @@ END $$`,
 
   // ─── Шаг 4: Фоновый прогрев кэша популярных тегов ─────────────────────
   // TZ-7.7.1: обновляем кэш каждые 14 минут, чтобы первый запрос /tags/popular
-  // никогда не ждал SQL. Первый прогрев — через 2 минуты после старта,
-  // чтобы не мешать миграциям и RSS-циклам.
+  // никогда не ждал SQL. Первый прогрев — после тихого окна (ТЗ-290, +4 мин),
+  // чтобы не мешать миграциям и не попадать в boot-стадо.
   async function warmPopularTagsCache(): Promise<void> {
     for (const period of ['24h', '7d', '30d'] as const) {
       if (shuttingDown) return;
@@ -5513,19 +5529,20 @@ END $$`,
     }
   }
 
-  setTimeout(() => {
-    if (shuttingDown) return;
+  // ТЗ-290: первый прогрев — после тихого окна (+4 мин); интервал 14 мин
+  // стартует от первого тика.
+  afterBootQuiet('warmPopularTagsCache', () => {
     warmPopularTagsCache();
     setInterval(() => {
       if (!shuttingDown) warmPopularTagsCache();
     }, 14 * 60 * 1000);
-  }, 120 * 1000);
+  }, 4, () => shuttingDown);
 
   // ─── Шаг 4b: Отложенный ANALYZE news ────────────────────────────────
   // TZ-7.6: в бут-миграциях `ANALYZE news` падал по statement_timeout 30s
-  // (инстанс занят schema-init + миграциями + RSS-старт). Запускаем через
-  // 180с, когда инстанс свободен. Анализируем только колонки, влияющие на
-  // планы ленты: matched_tags (GIN) и published_at (окна + ORDER BY).
+  // (инстанс занят schema-init + миграциями + RSS-старт). ТЗ-290: запускаем
+  // после тихого окна (+6 мин), когда инстанс свободен. Анализируем только
+  // колонки, влияющие на планы ленты: matched_tags (GIN) и published_at (окна + ORDER BY).
   async function deferredAnalyzeNews(attempt = 1): Promise<void> {
     if (shuttingDown) return;
     try {
@@ -5548,9 +5565,11 @@ END $$`,
     }
   }
 
-  setTimeout(() => {
-    if (!shuttingDown) deferredAnalyzeNews();
-  }, 180 * 1000);
+  // ТЗ-290: отложенный ANALYZE — после тихого окна (+6 мин), когда инстанс
+  // свободен от boot-стада.
+  afterBootQuiet('deferredAnalyzeNews', () => {
+    deferredAnalyzeNews();
+  }, 6, () => shuttingDown);
 
 // ─── Шаг 5: Запуск фоновых задач ──────────────────────────────────
     // startCron() — ОТКЛЮЧЕН (TZ_REMOVE_DUPLICATE_RSS_CRON)
@@ -5601,12 +5620,16 @@ END $$`,
       startGlobalSummaryCron({ isShuttingDown: () => shuttingDown }); // TZ: global AI summary every 6 hours MSK
       logRadioPodcastConfig(); // ТЗ-57: boot-лог конфигурации Minimax chat (модель в env)
       startPortfolioSyncWorker(); // Broker portfolio sync (every 15 min MSK)
-      startFactCheckCron(); // Fact-check worker (every 10s)
+      // ТЗ-290: воркеры фактчека — старт интервалов после тихого окна
+      afterBootQuiet('fact-check', () => startFactCheckCron(), 0, () => shuttingDown);
       // ТЗ-259: «Детальнее» — генерация мини-уроков + фактчек источников (poll 30s)
-      import('./services/education/expansions').then(m =>
-        m.expansionsWorkerLoop(() => shuttingDown).catch((e) =>
-          console.error('[Expansions] worker loop crashed:', e?.message)));
-      startFactCheckRequestCron(); // Ad-hoc fact-check worker (TZ_FACTCHECK_PAGE v1.3, every 5s)
+      // ТЗ-290: цикл — после тихого окна
+      afterBootQuiet('expansions-loop', () => {
+        import('./services/education/expansions').then(m =>
+          m.expansionsWorkerLoop(() => shuttingDown).catch((e) =>
+            console.error('[Expansions] worker loop crashed:', e?.message)));
+      }, 0, () => shuttingDown);
+      afterBootQuiet('fact-check-request', () => startFactCheckRequestCron(), 0, () => shuttingDown); // Ad-hoc fact-check worker (TZ_FACTCHECK_PAGE v1.3, every 5s)
       startHeatmapFreezeCron({ isShuttingDown: () => shuttingDown }); // News heatmap freeze — ежедневно 00:05 MSK (TZ-49)
       startClusteringCron({ isShuttingDown: () => shuttingDown }); // ТЗ-92: catch-up кластеризации (*/15) + сюжеты (ежечасно), флаг CLUSTERING_ENABLED
       startTopicsNamingCron({ isShuttingDown: () => shuttingDown }); // ТЗ-115: нейминг тем 04:10 МСК, флаг TOPICS_ENABLED
@@ -5779,31 +5802,41 @@ END $$`,
 
     // NewsSourceManager — фоновый запуск каждые 5 мин
     // NOTE: /trigger/nsm endpoint зарегистрирован в основном потоке выше
-    setInterval(() => {
-      if (shuttingDown) return;
-      nsm.run().catch((e: any) => console.error('[NSM] interval error:', e.message));
-    }, 5 * 60 * 1000);
+    // ТЗ-290: первый тик — после тихого окна (+2 мин)
+    afterBootQuiet('nsm-interval', () => {
+      setInterval(() => {
+        if (shuttingDown) return;
+        nsm.run().catch((e: any) => console.error('[NSM] interval error:', e.message));
+      }, 5 * 60 * 1000);
+    }, 2, () => shuttingDown);
 
     // News Processor cron — Layer 1 + Layer 2 (translate + sentiment)
     // Обрабатывает "сырые" статьи (needs_translation = TRUE)
-    setInterval(() => {
-      if (shuttingDown) return;
-      import('./services/newsProcessor').then(({ processRawArticles }) => {
-        processRawArticles().catch(e => console.error('[NewsProcessor] interval error:', e.message));
-      });
-    }, 10 * 60 * 1000); // 10 min
+    // ТЗ-290: первый тик — после тихого окна (+5 мин); в boot-grace сам
+    // процессор работает щадяще (newsProcessor.ts, NEWS_PROCESSOR_BOOT_CHUNK)
+    afterBootQuiet('news-processor', () => {
+      setInterval(() => {
+        if (shuttingDown) return;
+        import('./services/newsProcessor').then(({ processRawArticles }) => {
+          processRawArticles().catch(e => console.error('[NewsProcessor] interval error:', e.message));
+        });
+      }, 10 * 60 * 1000); // 10 min
+    }, 5, () => shuttingDown);
 
     // Catch-up: если давно не запускали — запустить
-    query(`SELECT MAX(last_fetch_at) as max FROM news_sources WHERE type = 'api_search'`).then(lastFetch => {
-      if (shuttingDown) return;
-      const hoursSince = lastFetch.rows[0]?.max
-        ? (Date.now() - new Date(lastFetch.rows[0].max).getTime()) / 3600000
-        : 999;
-      if (hoursSince > 2) {
-        console.log(`[NSM] Last fetch ${hoursSince.toFixed(1)}h ago, running catch-up`);
-        nsm.run().catch((e: any) => console.error('[NSM] catch-up error:', e.message));
-      }
-    });
+    // ТЗ-290: прогон — после тихого окна (+2 мин), не в стадо первых тиков
+    afterBootQuiet('nsm-catchup', () => {
+      query(`SELECT MAX(last_fetch_at) as max FROM news_sources WHERE type = 'api_search'`).then(lastFetch => {
+        if (shuttingDown) return;
+        const hoursSince = lastFetch.rows[0]?.max
+          ? (Date.now() - new Date(lastFetch.rows[0].max).getTime()) / 3600000
+          : 999;
+        if (hoursSince > 2) {
+          console.log(`[NSM] Last fetch ${hoursSince.toFixed(1)}h ago, running catch-up`);
+          nsm.run().catch((e: any) => console.error('[NSM] catch-up error:', e.message));
+        }
+      });
+    }, 2, () => shuttingDown);
 
   // ТЗ-279 v2: загрузчик calendar запускается ПОСЛЕ всех миграций и runCalendarV2Migrations,
   // чтобы первый ingest не гонялся с DDL и миграционной пересборкой канона.

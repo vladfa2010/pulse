@@ -38,6 +38,7 @@ import { embedAndClusterBatch } from './clustering';      // ТЗ-92, задач
 import { runStoryGrouping } from './storyGrouper';        // ТЗ-92, задача 5
 import { closedBucketsSince } from './bucketTime';        // ТЗ-218
 import { pregenBucketSummaries, cleanupBucketSummaries } from './bucketSummary'; // ТЗ-218
+import { afterBootQuiet, logBootGraceOnce, bootGraceBatchCap } from './bootSchedule';  // ТЗ-290: первый тик фабрики после тихого окна; boot-grace cap LLM-батчей
 import { sendBucketPushes } from './bucketPush'; // ТЗ-219
 import { runViralityAnalytics } from './viralityAnalytics'; // ТЗ-185: аналитика виральности 05:30 МСК
 import { runTagWeeklySummaryJob, isTagWeeklySummaryEnabled } from './tagWeeklySummary'; // TZ-283: «Итоги недели» по тегам, пн 06:30 МСК
@@ -571,6 +572,13 @@ export function startClusteringCron(opts?: { isShuttingDown?: () => boolean }) {
     const acquired = await acquireCronLock('clustering-catchup');
     if (!acquired) return;
     try {
+      // ТЗ-290 (boot-grace): в первые BOOT_GRACE_MIN минут кластеризуем
+      // батчем max(CATCHUP_BATCH/2) — догоняющий контур не должен штормить
+      // CPU/БД вместе с остальным boot-окном.
+      const batch = bootGraceBatchCap(CATCHUP_BATCH, CATCHUP_BATCH);
+      if (batch < CATCHUP_BATCH) {
+        logBootGraceOnce('clustering catch-up', ` batch=${batch}`);
+      }
       const res = await query(
         `SELECT id FROM news
          WHERE embedding IS NULL
@@ -578,7 +586,7 @@ export function startClusteringCron(opts?: { isShuttingDown?: () => boolean }) {
            AND published_at > NOW() - INTERVAL '30 days'
          ORDER BY published_at ASC
          LIMIT $1`,
-        [CATCHUP_BATCH]
+        [batch]
       );
       if (res.rows.length > 0) {
         console.log(`[Cron] Clustering catch-up: ${res.rows.length} новостей без эмбеддинга`);
@@ -782,8 +790,8 @@ export function startTagWeeklySummaryCron(opts?: { isShuttingDown?: () => boolea
 // ═══════════════════════════════════════════════════════════════════════════
 // TZ-286 — Фабрика тегов (автотеги из аномалий рынка, 5 потоков TimeMachine)
 // ═══════════════════════════════════════════════════════════════════════════
-// Скан каждые 10 мин (синхронно с циклом replace leaders) + первый прогон через
-// 60 с после старта (подхват живых снапшотов). Создания тегов — через
+// Скан каждые 10 мин (синхронно с циклом replace leaders) + первый прогон
+// после тихого окна (ТЗ-290, +1 мин — был 60 с и попадал в boot-стадо). Создания тегов — через
 // throttle-очередь (TAG_FACTORY_PER_MIN/мин), поэтому дочерняя работа (LLM-обогащение,
 // ретроскан) размазана и не штормит БД. Флаг TAG_FACTORY_ENABLED (default true).
 
@@ -804,14 +812,11 @@ export function startTagFactoryCron(opts?: { isShuttingDown?: () => boolean }) {
     }
   };
 
-  // Первый прогон через 60 с после старта
-  const firstRun = setTimeout(() => {
-    if (opts?.isShuttingDown?.()) return;
-    scan();
-  }, 60_000);
+  // ТЗ-290: первый прогон — после тихого окна (+1 мин), не в boot-стадо
+  const firstRun = afterBootQuiet('tag-factory', scan, 1, opts?.isShuttingDown);
 
   cron.schedule('*/10 * * * *', scan);
-  console.log('[Cron] Tag factory scheduled every 10 minutes (first run in 60s)');
+  console.log('[Cron] Tag factory scheduled every 10 minutes (first run after quiet window +1min)');
   return () => clearTimeout(firstRun);
 }
 

@@ -25,6 +25,7 @@ import { populateNewsTagLinksBatch, EnrichmentTask } from './enrichment';
 import { embedAndClusterBatch } from './clustering';
 import { matchNewsToCourses } from './education/match'; // ТЗ-103: мэтчинг курсов (async, fail-safe)
 import { listAdapters } from './llm/registry';
+import { isBootGrace, logBootGraceOnce } from './bootSchedule';  // ТЗ-290: boot-grace — щадящие батчи/паузы в первые BOOT_GRACE_MIN минут
 
 const INSTANCE_ID = `${process.env.HOSTNAME || 'unknown'}-${Date.now()}`;
 const SQL_NOW = "NOW()";
@@ -90,6 +91,19 @@ export async function processRawArticles(): Promise<void> {
 const PROCESSOR_BATCH_SIZE = 15;
 const CHUNK_SIZE = 5;
 
+// ТЗ-290 (boot-grace): в первые BOOT_GRACE_MIN минут после старта процессор
+// работает щадяще — батч не больше NEWS_PROCESSOR_BOOT_CHUNK (default 5,
+// обязан быть < обычного батча 15) и пауза BOOT_PROCESSOR_DELAY_MS между
+// чанками, чтобы не штормить CPU/БД вместе с остальным boot-окном.
+const BOOT_CHUNK = (() => {
+  const v = parseInt(process.env.NEWS_PROCESSOR_BOOT_CHUNK || '5', 10);
+  return Number.isFinite(v) && v > 0 ? v : 5;
+})();
+const BOOT_PROCESSOR_DELAY_MS = (() => {
+  const v = parseInt(process.env.BOOT_PROCESSOR_DELAY_MS || '2000', 10);
+  return Number.isFinite(v) && v >= 0 ? v : 2000;
+})();
+
 function chunks<T>(arr: T[], size: number): T[][] {
   const result: T[][] = [];
   for (let i = 0; i < arr.length; i += size) {
@@ -101,8 +115,15 @@ function chunks<T>(arr: T[], size: number): T[][] {
 async function processRawArticlesLocked(signal: AbortSignal): Promise<void> {
   const startAt = Date.now();
 
+  // ТЗ-290: boot-grace — уменьшенный батч + паузы между чанками
+  const bootGrace = isBootGrace();
+  const batchSize = bootGrace ? Math.min(PROCESSOR_BATCH_SIZE, BOOT_CHUNK) : PROCESSOR_BATCH_SIZE;
+  if (bootGrace) {
+    logBootGraceOnce('news-processor', ` chunk=${batchSize} delay=${BOOT_PROCESSOR_DELAY_MS}ms`);
+  }
+
   try {
-    const rawArticles = await selectRawArticles(PROCESSOR_BATCH_SIZE);
+    const rawArticles = await selectRawArticles(batchSize);
     if (rawArticles.length === 0) {
       console.log('[NewsProcessor] No raw articles to process');
       return;
@@ -215,6 +236,12 @@ async function processRawArticlesLocked(signal: AbortSignal): Promise<void> {
         }
 
         console.log(`[Processor] chunk ${chunkIndex}/${totalChunks}: translate=${translateMs}ms tags=${tagsMs}ms sentiment=${sentimentMs}ms save=${saveMs}ms`);
+
+        // ТЗ-290 (boot-grace): пауза между чанками, чтобы не штормить
+        // CPU/БД в первые минуты после старта (последний чанк без паузы).
+        if (bootGrace && chunkIndex < totalChunks && BOOT_PROCESSOR_DELAY_MS > 0) {
+          await new Promise(r => setTimeout(r, BOOT_PROCESSOR_DELAY_MS));
+        }
       }
     }
 
