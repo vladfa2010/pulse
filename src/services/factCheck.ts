@@ -17,6 +17,7 @@
 import OpenAI from 'openai';
 import { EventEmitter } from 'events';
 import { query } from '../config/db';
+import { scheduleCronOnDispatcher } from './bootSchedule';
 import { yandexSearch, YandexSearchType, YandexSource } from './yandexSearch';
 import { serperSearch, SerperSource } from './serperSearch';
 import { sendFactCheckNotifications } from './factCheckNotifications';
@@ -1397,12 +1398,14 @@ export function startFactCheckCron(): void {
       console.error('[FactCheckWorker] recoverStuckJobs error:', err.message)
     );
   }, 5 * 60 * 1000);
-  // ТЗ-209 п.4: ежедневная очистка — отдельный таймер, ритм recoverStuckJobs не трогаем
-  setInterval(() => {
+  // ТЗ-209 п.4: ежедневная очистка — отдельный таймер, ритм recoverStuckJobs не трогаем.
+  // ТЗ-290.5: был setInterval(24ч) — длинные таймеры (>10 мин) в этом окружении
+  // не срабатывают (дефект, факт 27.12) → перенесено на диспетчер: ежедневно 03:23 UTC.
+  scheduleCronOnDispatcher('23 3 * * *', () => {
     cleanupExpiredShares().catch((err) =>
       console.error('[FactCheckSharesCleanup] error:', err.message)
     );
-  }, 24 * 60 * 60 * 1000);
+  }, { name: 'factcheck-shares-cleanup' });
   setTimeout(() => {
     processFactCheckQueue().catch(() => {});
   }, 5000);
