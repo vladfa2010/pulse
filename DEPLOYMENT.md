@@ -1816,3 +1816,13 @@ Allocation failed - JavaScript heap out of memory` через 7–20 минут 
 - Лимит памяти backend правится только в git-версии compose (как Caddyfile).
 - После смены compose на сервере — `docker compose config --quiet` из
   `/opt/pulse` (золотое правило каталога не нарушается symlink'ом).
+
+### Стек ta-panel — «ИИ хедж-фонд» (ТЗ-293, 27.12.2026)
+
+Отдельный docker-стек движка TradingAgents (мультиагентный анализ тикеров). PULSE ходит к нему same-origin: бэкенд отдаёт SPA на `/ai-fund` (rewrite+инжект) и проксирует `/ta-api/*` → движок.
+
+- **Развёртывание:** `deploy/ta-panel/` (Dockerfile, docker-compose.yml, patches/ — мультитенантный патч: per-user изоляция по `X-TA-User`, семафор 2 прогонов, `/api/settings`→403, лимит тела 1МБ). На сервере: `/opt/tradingagents/build/` (контекст сборки) + `/opt/tradingagents/data/` (bind-mount, в ночном бэкапе). Команды: `cd /opt/tradingagents/build && docker compose up -d --build`. Подробности — `deploy/ta-panel/README.md`.
+- **Связь с бэкендом:** общая сеть `pulse_default` (external в compose ta-panel); бэкенд видит движок как `http://ta-panel:7102` (env `TA_ENGINE_URL` в `/opt/pulse/.env`), SPA — volume `/opt/tradingagents/build/panel/public` в backend-контейнер + `TA_PANEL_PUBLIC_DIR`. Движок снаружи недоступен (публикация только 127.0.0.1:7102).
+- **Доступ:** фича `ai_fund` (features_registry) на тарифах premium/club/pro ИЛИ членство в Клубе (TZ-197); free — апселл. **Квоты прогонов/день (МСК): premium 10, club 15, pro 15** (env `AI_FUND_QUOTA_<PLAN>`), refund при не-2xx; бэктест = 1 прогон.
+- **LLM:** серверный ключ DeepSeek владельца в `/opt/tradingagents/data/.tradingagents/panel_config.json` (600, в git НЕТ). Пользовательские ключи отключены.
+- **Операционно:** лимиты контейнера 1.2G RAM / 1.2 CPU (пики прогонов ~400 МБ); лежачий движок → 502 `ta_engine_unavailable` (баннер в SPA); прокси-чат таймаут 600 с; taLimiter 600/15мин (skip общего apiLimiter).
