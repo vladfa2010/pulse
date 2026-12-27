@@ -586,7 +586,10 @@ docker restart pulse-backend
   коррупции), `weekly-integrity.sh` (вс 04:00), `test-restore.sh` (1-е числа
   03:00), `backfill-watchdog.sh` (каждые 5 мин — дожим эмбеддингов). Лог стража:
   `/var/log/pulse/incident-watch.log`.
-- **root по паролю** — перевести на SSH-ключи, отключить password auth (задача открыта).
+- ✅ **root по паролю → SSH-ключи (27.12.2026):** `passwordauthentication no`, `permitrootlogin prohibit-password`
+  (дроп-ин `/etc/ssh/sshd_config.d/60-pulse-keys-only.conf`; cloud-init-овский `50-cloud-init.conf` очищен,
+  бэкап рядом). Ключ автоматизации: `~/.ssh/pulse_vps_key` (ed25519) у владельца, публичный — в
+  `/root/.ssh/authorized_keys`. Вход: `ssh pulse-vps`. Пароль SSH больше не работает (авария — консоль хостера).
 - ⚠️ **Compose-инвариант разрушен при переезде (факт 21.11):**
   `/opt/pulse/docker-compose.yml` — обычный файл (НЕ symlink на git),
   md5 ≠ git-версии; рядом недокументированный
