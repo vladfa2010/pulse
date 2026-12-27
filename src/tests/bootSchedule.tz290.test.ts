@@ -288,6 +288,15 @@ async function main() {
     process.env.BOOT_GRACE_MIN = savedG;
     freshBootSchedule(); // вернуть закэшированный модуль с тестовыми env
   }
+  // ── 14. dow=7 = воскресенье (ревизия 27.12: семёрка молча не матчилась) ──
+  {
+    const dSun = new Date('2026-12-27T10:00:00Z'); // воскресенье
+    const dMon = new Date('2026-12-28T10:00:00Z');
+    check("dow=7 матчит воскресенье ('0 10 * * 7')", bs.cronExprMatches('0 10 * * 7', dSun) === true);
+    check("dow=7 не матчит понедельник", bs.cronExprMatches('0 10 * * 7', dMon) === false);
+    check("dow='0,7' матчит воскресенье", bs.cronExprMatches('0 10 * * 0,7', dSun) === true);
+    check("dow=0 по-прежнему матчит воскресенье", bs.cronExprMatches('0 10 * * 0', dSun) === true);
+  }
 }
 
 main()

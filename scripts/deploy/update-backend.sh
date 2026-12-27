@@ -18,6 +18,9 @@ set -euo pipefail
 if [ -z "${DEPLOY_SELF_COPY:-}" ]; then
   SELF_COPY=$(mktemp /tmp/update-backend.XXXXXX.sh)
   cp "$0" "$SELF_COPY"
+  # Чистим копию при любом выходе (успех/ошибка/сигнал) — иначе мусор в /tmp
+  # накапливается по копии на каждый прогон.
+  trap 'rm -f "$SELF_COPY"' EXIT
   DEPLOY_SELF_COPY=1 exec bash "$SELF_COPY" "$@"
 fi
 

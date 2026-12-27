@@ -235,12 +235,16 @@ function matchCronField(spec: string, value: number, lo: number, hi: number): bo
 export function cronExprMatches(expr: string, d: Date): boolean {
   const f = expr.trim().split(/\s+/);
   if (f.length !== 5) return false;
+  // cron-допуск: воскресенье = 0 ИЛИ 7. JS getUTCDay даёт только 0 —
+  // нормализуем семёрку в поле dow, иначе расписание с '7' молча никогда
+  // не сработало бы (ловушка ревизии 27.12).
+  const dowField = f[4].split(',').map((p) => (p.trim() === '7' ? '0' : p)).join(',');
   return (
     matchCronField(f[0], d.getUTCMinutes(), 0, 59) &&
     matchCronField(f[1], d.getUTCHours(), 0, 23) &&
     matchCronField(f[2], d.getUTCDate(), 1, 31) &&
     matchCronField(f[3], d.getUTCMonth() + 1, 1, 12) &&
-    matchCronField(f[4], d.getUTCDay(), 0, 7)
+    matchCronField(dowField, d.getUTCDay(), 0, 7)
   );
 }
 

@@ -27,6 +27,7 @@
  */
 
 import fs from 'fs';
+import { scheduleCronOnDispatcher } from '../bootSchedule';
 import path from 'path';
 import crypto from 'crypto';
 
@@ -545,7 +546,7 @@ export async function purgeExpiredTrash(): Promise<number> {
   return removed;
 }
 
-let purgeTimer: NodeJS.Timeout | null = null;
+let purgeScheduled = false;
 
 /**
  * Bootstrap при старте сервера (ТЗ-100 v11): создать каталоги uploads
@@ -561,13 +562,16 @@ export async function bootstrapStorage(): Promise<void> {
   const removed = await purgeExpiredTrash();
   console.log(`[Storage] Local driver ready: ${UPLOADS_DIR} (driver=${STORAGE_DRIVER}, trash purged: ${removed})`);
 
-  if (!purgeTimer) {
-    purgeTimer = setInterval(() => {
+  // Ежедневная очистка trash (ТЗ-290.5): был setInterval(24ч) — мёртв от
+  // дефекта длинных таймеров окружения → диспетчер, 01:47 UTC (заодно
+  // попадает в панель «Таймеры» админки).
+  if (!purgeScheduled) {
+    purgeScheduled = true; // гард повторного планирования
+    scheduleCronOnDispatcher('47 1 * * *', () => {
       purgeExpiredTrash().catch((e: any) =>
         console.warn('[Storage] purge trash failed:', e?.message)
       );
-    }, 24 * 60 * 60 * 1000);
-    purgeTimer.unref();
+    }, { name: 'storage-purge-trash' });
   }
 }
 
