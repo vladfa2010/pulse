@@ -44,6 +44,7 @@ import userRoutes from './routes/user';
 import mcpTokensRoutes from './routes/mcpTokens'; // ТЗ-183: MCP-токены личного кабинета
 import adminMcpRoutes from './routes/adminMcp'; // ТЗ-185: админ-таба «МСП» (реестр токенов, отзыв)
 import adminFactCheckingRoutes from './routes/adminFactChecking'; // ТЗ-207: админ-таба «Фактчекинг» (учёт токенов)
+import adminTgChannelsRoutes from './routes/adminTgChannels'; // ТЗ-184: админка TG-каналов (инжест через RSS, эпик ТЗ-182 этап 1)
 import globalSummaryRoutes from './routes/globalSummary';
 import { startGlobalSummaryCron } from './services/globalSummary';
 import translateRoutes from './routes/translate';
@@ -92,6 +93,7 @@ import { apiLimiter, authLimiter, webhookLimiter, forgotPasswordLimiter, passwor
 import { startCron, startHeatmapFreezeCron, startClusteringCron, startTopicsNamingCron, startTagWeeklySummaryCron, startTagFactoryCron, startEducationMatchCron, startAnalyzeNewsCron, startKnowledgeGraphCron, startMcpCron, startViralityCron, startSourceStatsCron, startMcpSecurityCron, startClubAuditCron, startLessonReviewCron, startLessonTodoRemindersCron, startProactiveCron } from './services/cron';   // startCron (RSS) отключен (TZ_REMOVE_DUPLICATE_RSS_CRON); heatmap freeze — TZ-49; clustering — ТЗ-92 (флаг CLUSTERING_ENABLED); topics naming — ТЗ-115 (флаг TOPICS_ENABLED); tag weekly summary — TZ-283 (флаг TAG_WEEKLY_SUMMARY_ENABLED); tag factory — TZ-286 (флаг TAG_FACTORY_ENABLED); education match catch-up — ТЗ-103 (флаг EDUCATION_MATCH_ENABLED); analyze news — ТЗ-150 задача 7 (без флага); knowledge graph — ТЗ-107 v3 (флаг EDUCATION_GRAPH_ENABLED); MCP-обслуживание — ТЗ-183 Задача 5; virality analytics — ТЗ-185; source stats daily — ТЗ-186; MCP security daily — ТЗ-190; club access audit — TZ-197-club; lesson todo reminders — ТЗ-251
 import { mountMcp } from './mcp/index'; // ТЗ-183 Задача 1: транспорт /mcp (streamable HTTP, токены)
 import { startTagFactoryBackfillFlush } from './services/tagFactory'; // TZ-288: батч-дренаж ретроскана фабрики (паттерн start*Cron, isShuttingDown инъекцией)
+import { startTgIngestCron } from './services/tgRssFetcher'; // ТЗ-184: инжест TG-каналов через RSS каждые 5 мин (эпик ТЗ-182, этап 1)
 import { startMcpCounterFlush } from './mcp/counters'; // ТЗ-185 Задача 1: requests_count, flush раз в минуту
 import { startMcpSecurityFlush } from './mcp/securityStats'; // ТЗ-190: счётчики безопасности /mcp, flush раз в минуту
 import { sendWeeklyReportForUser } from './services/reports'; // ← Еженедельные репорты (manual + API)
@@ -1106,7 +1108,57 @@ app.post('/migrate-proactive', async (req, res) => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
-// GET /debug/mcp — живость MCP-контура (ТЗ-183 Задача 5, ИБ-9):
+// POST /migrate-tg-ingest?secret=KEY — Инжест TG-каналов через RSS (ТЗ-184)
+// Применяет src/migrations/tg_ingest_v2.sql (PostgreSQL). Идемпотентна.
+// Boot-apply таблиц — в стартовом массиве миграций start(); этот эндпоинт —
+// полный DDL-файл (TIMESTAMPTZ-вариант) по конвенции остальных миграций.
+// ═══════════════════════════════════════════════════════════════════════════
+app.post('/migrate-tg-ingest', async (req, res) => {
+  const secret = req.headers['x-trigger-secret'] || req.query.secret;
+  if (secret !== CRON_SECRET_KEY) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+
+  if (USE_SQLITE) {
+    return res.json({ skipped: true, message: 'SQLite mode: tg ingest schema is created by initSQLiteSchema()' });
+  }
+
+  try {
+    const fs = await import('fs');
+    const path = await import('path');
+    // __dirname = /app/dist; tg_ingest_v2.sql копируется в dist/migrations через Dockerfile
+    const sqlPath = path.join(__dirname, 'migrations', 'tg_ingest_v2.sql');
+    if (!fs.existsSync(sqlPath)) {
+      return res.status(500).json({ error: `tg_ingest_v2.sql not found at ${sqlPath}` });
+    }
+
+    const sql = fs.readFileSync(sqlPath, 'utf-8');
+    const cleaned = sql
+      .split('\n')
+      .map((l: string) => {
+        const i = l.indexOf('--');
+        return i >= 0 ? l.slice(0, i) : l;
+      })
+      .join('\n');
+    const statements = cleaned.split(';').filter((s: string) => s.trim());
+    const results: string[] = [];
+
+    for (const stmt of statements) {
+      try {
+        await query(stmt + ';');
+        results.push(`OK: ${stmt.trim().substring(0, 60)}`);
+      } catch (e: any) {
+        if (!e.message?.includes('already exists')) {
+          results.push(`WARN: ${e.message?.substring(0, 100)}`);
+        }
+      }
+    }
+
+    res.json({ success: true, applied: results.length, details: results });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
 // ТОЛЬКО { status: 'ok' } — без версии и состава инструментов (не раскрываем
 // наружу). Полная диагностика — в логи сервера.
 // ═══════════════════════════════════════════════════════════════════════════
@@ -3694,6 +3746,7 @@ app.use('/api/admin/education', adminLimiter, adminEducationRoutes); // ТЗ-101
 app.use('/api/admin/llm', adminLimiter, adminLlmRoutes); // ТЗ-217: LLM-провайдеры (adminMiddleware внутри)
 app.use('/api/admin/mcp', adminLimiter, adminMcpRoutes); // ТЗ-185: таба «МСП» — реестр токенов + отзыв (adminMiddleware внутри)
 app.use('/api/admin', adminLimiter, adminFactCheckingRoutes); // ТЗ-207: таба «Фактчекинг» — stats/list/detail сессий (adminMiddleware внутри)
+app.use('/api/admin', adminLimiter, adminTgChannelsRoutes); // ТЗ-184: таба «TG-каналы» — инжест через RSS (adminMiddleware внутри, посты не удаляются)
 // ТЗ-118: dual mount. Legacy-префикс '/admin' удалить в Задаче 3.
 app.use(['/admin', '/api/admin'], adminLegacyRoutes); // legacy admin UI endpoints (moved from index.ts)
 
@@ -5206,6 +5259,45 @@ END $$`,
       WHERE NOT EXISTS (SELECT 1 FROM users WHERE email = 'system@pulse.internal')
       ON CONFLICT (id) DO NOTHING`,
       name: 'seed_system_user' },
+    // ТЗ-184: инжест TG-каналов через RSS (эпик ТЗ-182, этап 1). PG-полный
+    // DDL — в src/migrations/tg_ingest_v2.sql (+ POST /migrate-tg-ingest);
+    // здесь boot-apply идемпотентно создаёт таблицы на обеих диалектах
+    // (TIMESTAMP вместо TIMESTAMPTZ: SQLite-шим конвертит его в TEXT,
+    // TEXTTZ был бы syntax error; время всегда ходит ISO-строками с Z).
+    { sql: `CREATE TABLE IF NOT EXISTS tg_channels (
+      id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+      rss_url TEXT NOT NULL UNIQUE,
+      title TEXT NOT NULL,
+      username TEXT,
+      author_type TEXT NOT NULL CHECK (author_type IN ('broker','company','blogger','gov')),
+      source_type TEXT NOT NULL DEFAULT 'rss' CHECK (source_type IN ('rss','mtproto')),
+      is_active BOOLEAN NOT NULL DEFAULT TRUE,
+      last_fetch_at TIMESTAMP,
+      last_post_at TIMESTAMP,
+      last_error TEXT,
+      added_by UUID REFERENCES users(id),
+      created_at TIMESTAMP NOT NULL DEFAULT ${_SQL_NOW}
+    )`,
+      name: 'tg_channels' },
+    { sql: `CREATE TABLE IF NOT EXISTS tg_posts (
+      id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+      channel_id UUID NOT NULL REFERENCES tg_channels(id),
+      external_id TEXT,
+      content_hash TEXT NOT NULL,
+      text TEXT NOT NULL,
+      edited_text TEXT,
+      edit_detected_at TIMESTAMP,
+      posted_at TIMESTAMP NOT NULL,
+      fetched_at TIMESTAMP NOT NULL DEFAULT ${_SQL_NOW},
+      permalink TEXT,
+      UNIQUE(channel_id, external_id),
+      UNIQUE(channel_id, content_hash)
+    )`,
+      name: 'tg_posts' },
+    { sql: `CREATE INDEX IF NOT EXISTS idx_tg_posts_channel_date ON tg_posts(channel_id, posted_at DESC)`,
+      name: 'idx_tg_posts_channel_date' },
+    { sql: `CREATE INDEX IF NOT EXISTS idx_tg_posts_posted_at ON tg_posts(posted_at DESC)`,
+      name: 'idx_tg_posts_posted_at' },
   ];
   for (const m of migrations) {
     try {
@@ -5719,6 +5811,7 @@ END $$`,
       startMcpCounterFlush(); // ТЗ-185 Задача 1: flush requests_count раз в минуту
       startMcpSecurityFlush(); // ТЗ-190: flush счётчиков безопасности /mcp раз в минуту
       startRadioCacheMaintenance({ isShuttingDown: () => shuttingDown }); // ТЗ-65: snapshot истории 60с + алерты 5м
+      startTgIngestCron({ isShuttingDown: () => shuttingDown }); // ТЗ-184: инжест TG-каналов */5 мин, первый тик +7 мин после тихого окна
     }
 
     // Sentiment Index — daily reset of vote_count_today / streak at 00:00 MSK (21:00 UTC)

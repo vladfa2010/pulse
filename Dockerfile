@@ -55,6 +55,8 @@ RUN cp src/migrations/lms_v17_expansion_recursion.sql dist/migrations/lms_v17_ex
 RUN cp src/migrations/lms_v18_expansion_admin_seen.sql dist/migrations/lms_v18_expansion_admin_seen.sql
 # ТЗ-256: Proactive engine для POST /migrate-proactive
 RUN cp src/migrations/proactive_v1.sql dist/migrations/proactive_v1.sql
+# ТЗ-184: инжест TG-каналов через RSS для POST /migrate-tg-ingest
+RUN cp src/migrations/tg_ingest_v2.sql dist/migrations/tg_ingest_v2.sql
 # Метка коммита для deploy-скрипта: update-backend.sh сверяет её с HEAD и
 # принудительно пересобирает, если образ отстал (инцидент: pull прошёл,
 # сборка умерла — следующий запрос скрипта видел BEHIND=0 и пропускал сборку)

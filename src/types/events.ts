@@ -116,6 +116,12 @@ export const USER_EVENT_TYPES = [
   'page_view_feed',
   'lesson_expansion_requested',
   'lesson_expansion_reported',
+  // ТЗ-184: админка TG-каналов — аудит мутаций (эпик ТЗ-182, этап 1).
+  // В TG-алерты админам не добавляется (не входит в ALERT_EVENT_TYPES) —
+  // рутинные операции админки, а не повод для уведомления.
+  'tg_channel_added',
+  'tg_channel_updated',
+  'tg_channel_archived',
 ] as const;
 
 export type UserEventType = typeof USER_EVENT_TYPES[number];

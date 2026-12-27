@@ -1176,6 +1176,43 @@ export async function initSQLiteSchema(): Promise<void> {
       UNIQUE (report_id)
     );
     CREATE INDEX IF NOT EXISTS idx_report_tokens_expires ON report_access_tokens(expires_at);
+
+    -- ═══════════════════════════════════════════════════════════════════════
+    -- ТЗ-184: инжест TG-каналов через RSS + immutable-архив (PG-зеркало:
+    -- src/migrations/tg_ingest_v2.sql). UUID→TEXT (id генерит бэкенд),
+    -- BOOLEAN→INTEGER, NOW()→datetime('now'). source_type='mtproto' — задел.
+    -- ═══════════════════════════════════════════════════════════════════════
+    CREATE TABLE IF NOT EXISTS tg_channels (
+      id TEXT PRIMARY KEY,
+      rss_url TEXT NOT NULL UNIQUE,
+      title TEXT NOT NULL,
+      username TEXT,
+      author_type TEXT NOT NULL CHECK (author_type IN ('broker','company','blogger','gov')),
+      source_type TEXT NOT NULL DEFAULT 'rss' CHECK (source_type IN ('rss','mtproto')),
+      is_active INTEGER NOT NULL DEFAULT 1,
+      last_fetch_at TEXT,
+      last_post_at TEXT,
+      last_error TEXT,
+      added_by TEXT REFERENCES users(id),
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS tg_posts (
+      id TEXT PRIMARY KEY,
+      channel_id TEXT NOT NULL REFERENCES tg_channels(id),
+      external_id TEXT,
+      content_hash TEXT NOT NULL,
+      text TEXT NOT NULL,
+      edited_text TEXT,
+      edit_detected_at TEXT,
+      posted_at TEXT NOT NULL,
+      fetched_at TEXT NOT NULL DEFAULT (datetime('now')),
+      permalink TEXT,
+      UNIQUE(channel_id, external_id),
+      UNIQUE(channel_id, content_hash)
+    );
+    CREATE INDEX IF NOT EXISTS idx_tg_posts_channel_date ON tg_posts(channel_id, posted_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_tg_posts_posted_at ON tg_posts(posted_at DESC);
   `;
 
   const statements = schema.split(';').filter(s => s.trim());
