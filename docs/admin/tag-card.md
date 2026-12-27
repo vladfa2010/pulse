@@ -1,11 +1,14 @@
 # PULSE — Admin: карточка тега (TagDetailModal)
 
-> Дата: 2026-08-20
+> Дата: 2026-08-20 (обновлено 2026-12-27: ссылка на регламент тегов)
 > Файл: `pulse-frontend/src/pages/admin/TagDetailModal.tsx`
 > Компонент таймлайна: `pulse-frontend/src/components/admin/TagMarketTimeline.tsx`
 > Поиск инструмента: `pulse-frontend/src/components/admin/InstrumentSearchInput.tsx`
 > Бэкенд: `pulse-backend/src/routes/adminLegacy.ts` (`GET/PUT /admin/tags/:tagId`)
 > Статус: ✅ Finam-роутинг, поиск инструмента, свободный тикер и Market Timeline работают в проде.
+>
+> **Регламент по тегам и автотегам (модель данных, маркеры `_auto`/`_backfill`,
+> ретроскан ТЗ-288, операции админа, эксплуатация): `docs/admin/tags.md`.**
 >
 > См. также: публичный график реакции цены в карточке новости описан в `docs/market-data.md` (TZ-3 / TZ-3.1).
 > Блок «Proactive-радар» (сразу после `Sites`: свитч `proactive_enabled`, `EditableCard` промпта с автозаполнением и RSS-ленты, инфо-плашки `proactive_summary`) описан в `docs/proactive.md` (ТЗ-256 v12).
