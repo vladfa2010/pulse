@@ -38,3 +38,14 @@ services:
       timeout: 5s
       start_period: 20s
       retries: 3
+
+    networks:
+      - pulse_default
+      - build_default
+
+networks:
+  pulse_default:
+    external: true
+    name: pulse_default
+  build_default:
+    driver: bridge

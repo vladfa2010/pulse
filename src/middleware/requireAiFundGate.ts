@@ -58,10 +58,10 @@ export function aiFundUpsellHtml(opts: { guest?: boolean } = {}): string {
   const lead = opts.guest
     ? '«ИИ хедж-фонд» доступен авторизованным пользователям с подпиской Premium, Club или Pro.'
     : '«ИИ хедж-фонд» (мульти-агентный анализ тикеров) доступен на тарифах Premium, Club и Pro, а также членам закрытого клуба.';
-  // Гостю — вход с возвратом на /ai-fund (фронт по ?auth=login открывает
-  // AuthModal и возвращает после логина); без доступа — апселл тарифов.
+  // Гостю — вход/регистрация с возвратом на /ai-fund (фронт по ?auth=…
+  // открывает AuthModal и возвращает после логина); без доступа — апселл тарифов.
   const primary = opts.guest
-    ? `<a class="btn" href="/?auth=login&returnUrl=/ai-fund">Войти</a>`
+    ? `<a class="btn" href="/?auth=login&returnUrl=/ai-fund">Войти</a><a class="btn ghost" href="/?auth=register&returnUrl=/ai-fund">Начать</a>`
     : `<a class="btn" href="/pricing">Смотреть тарифы</a>`;
   return `<!DOCTYPE html>
 <html lang="ru">

@@ -24,7 +24,7 @@
 import type { Response, NextFunction } from 'express';
 import type { AuthRequest } from './auth';
 import { query } from '../config/db';
-import { getUserSubscription, getPlanById } from '../services/subscription';
+import { getUserSubscription, getPlanById, computeAccessState } from '../services/subscription';
 import { hasClubAccess } from '../services/club';
 
 // Дефолты решением владельца 27.12 (ТЗ-293 v3.1): 10/15/15 прогонов в день.
@@ -45,15 +45,23 @@ export function quotaLimitForPlan(planId: string): number {
 }
 
 /**
- * Дневной лимит пользователя: лимит его плана; при клубном доступе —
- * max(план, club) (pro с клубом остаётся на 15, ручная выдача даёт 15).
+ * Дневной лимит пользователя — grace-aware, как gate (ревизия архитектора):
+ * юзер в grace-периоде сохраняет лимит плана, иначе получал бы 429 «limit 0»
+ * при живом grace-доступе через requireAiFundGate. Платные планы требуют
+ * активности подписки с учётом grace (computeAccessState, та же логика, что
+ * в hasFeature); free (plan_level 0) — не требует.
+ * При клубном доступе — max(план, club) (pro с клубом остаётся на 15,
+ * ручная выдача даёт 15).
  */
 export async function resolveAiFundLimit(userId: string): Promise<number> {
   const [sub, club] = await Promise.all([getUserSubscription(userId), hasClubAccess(userId)]);
   const plan = await getPlanById(sub.plan);
   let limit = 0;
-  if (plan && (sub.active || (plan.plan_level ?? 0) === 0)) {
-    limit = quotaLimitForPlan(sub.plan);
+  if (plan) {
+    const access = computeAccessState(sub.expiresAt);
+    if ((plan.plan_level ?? 0) === 0 || access.active || access.inGrace) {
+      limit = quotaLimitForPlan(sub.plan);
+    }
   }
   if (club) limit = Math.max(limit, quotaLimitForPlan('club'));
   return limit;
@@ -82,6 +90,20 @@ async function getAiFundUsage(userId: string): Promise<number> {
     [userId]
   );
   return result.rows.length > 0 ? Number(result.rows[0].runs) : 0;
+}
+
+/**
+ * Возврат квоты (ревизия архитектора): инкремент делается до проксирования;
+ * если движок отказал (не-2xx: 400/409/502) — прогон не стартовал, квота
+ * возвращается. Декремент не ниже 0, только за сегодня (день МСК).
+ */
+export async function decrementAiFundUsage(userId: string): Promise<void> {
+  await query(
+    `UPDATE ai_fund_usage
+     SET runs = GREATEST(runs - 1, 0), updated_at = now()
+     WHERE user_id = $1 AND day = (now() AT TIME ZONE 'Europe/Moscow')::date AND runs > 0`,
+    [userId]
+  );
 }
 
 /** Полночь МСК (следующая) — для resets_at. */

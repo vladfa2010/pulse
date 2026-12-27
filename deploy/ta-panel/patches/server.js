@@ -1099,6 +1099,30 @@ function chatCompletion({ endpoint, apiKey, model, messages, tools, timeoutMs = 
   });
 }
 
+/**
+ * Чтение тела POST с лимитом 1 МБ (ревизия архитектора ТЗ-293): раньше
+ * хендлеры копили body безгранично — OOM-риск в контейнере (mem_limit 1.2G).
+ * Превышение → 413, сокет закрываем.
+ */
+function readBodyLimited(req, res, cb) {
+  const MAX_BODY = 1024 * 1024; // 1 МБ
+  let size = 0;
+  let body = "";
+  let aborted = false;
+  req.on("data", (c) => {
+    if (aborted) return;
+    size += c.length;
+    if (size > MAX_BODY) {
+      aborted = true;
+      json(res, 413, { error: "payload_too_large", message: "Тело запроса больше 1 МБ." });
+      req.resume(); // вычитываем и выбрасываем остаток — корректное закрытие
+      return;
+    }
+    body += c;
+  });
+  req.on("end", () => { if (!aborted) cb(body); });
+}
+
 const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, `http://${HOST}:${PORT}`);
   const route = u.pathname;
@@ -1149,45 +1173,18 @@ const server = http.createServer(async (req, res) => {
     return json(res, 200, collectStatus(ctx));
   }
 
-  if (route === "/api/settings" && req.method === "GET") {
-    const cfg = loadPanelConfig();
-    return json(res, 200, { hasKimiKey: !!cfg.kimiApiKey, kimiKeyTail: cfg.kimiApiKey ? "…" + cfg.kimiApiKey.slice(-4) : null, hasDeepseekKey: !!cfg.deepseekApiKey, deepseekKeyTail: cfg.deepseekApiKey ? "…" + cfg.deepseekApiKey.slice(-4) : null, hasFinamToken: !!cfg.finamToken, finamTokenTail: cfg.finamToken ? "…" + cfg.finamToken.slice(-4) : null });
-  }
-
-  if (route === "/api/settings" && req.method === "POST") {
-    let body = "";
-    req.on("data", (c) => (body += c));
-    req.on("end", () => {
-      try {
-        const params = JSON.parse(body || "{}");
-        const cfg = loadPanelConfig();
-        if (typeof params.kimiApiKey === "string") {
-          if (params.kimiApiKey.trim()) cfg.kimiApiKey = params.kimiApiKey.trim();
-          else delete cfg.kimiApiKey;
-        }
-        if (typeof params.deepseekApiKey === "string") {
-          if (params.deepseekApiKey.trim()) cfg.deepseekApiKey = params.deepseekApiKey.trim();
-          else delete cfg.deepseekApiKey;
-        }
-        if (typeof params.finamToken === "string") {
-          if (params.finamToken.trim()) cfg.finamToken = params.finamToken.trim();
-          else delete cfg.finamToken;
-        }
-        savePanelConfig(cfg);
-        json(res, 200, { ok: true, hasKimiKey: !!cfg.kimiApiKey });
-      } catch (e) {
-        json(res, 400, { error: String(e) });
-      }
-    });
-    return;
+  // ТЗ-293 (ревизия архитектора): /api/settings закрыт целиком. Ключ LLM —
+  // серверный (panel_config в volume, права 600, M2): GET светил хвосты
+  // ключей, POST позволял любому юзеру перезаписать/удалить глобальный
+  // deepseekApiKey владельца. Пользователь ключ НЕ вводит.
+  if (route === "/api/settings" && (req.method === "GET" || req.method === "POST")) {
+    return json(res, 403, { error: "settings_forbidden", message: "Ключ API управляется сервером PULSE." });
   }
 
   if (route === "/api/runs" && req.method === "GET") return json(res, 200, { runs: listRuns(ctx) });
 
   if (route === "/api/backtest" && req.method === "POST") {
-    let body = "";
-    req.on("data", (c) => (body += c));
-    req.on("end", () => {
+    readBodyLimited(req, res, (body) => {
       try {
         const result = startBacktest(ctx, JSON.parse(body || "{}"));
         if (result.error) return json(res, 409, result);
@@ -1198,9 +1195,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (route === "/api/run" && req.method === "POST") {
-    let body = "";
-    req.on("data", (c) => (body += c));
-    req.on("end", () => {
+    readBodyLimited(req, res, (body) => {
       try {
         const params = JSON.parse(body || "{}");
         const result = startRun(ctx, params);
@@ -1287,9 +1282,7 @@ const server = http.createServer(async (req, res) => {
 
 
   if (route === "/api/chat" && req.method === "POST") {
-    let body = "";
-    req.on("data", (c) => (body += c));
-    req.on("end", async () => {
+    readBodyLimited(req, res, async (body) => {
       try {
         const params = JSON.parse(body || "{}");
         const ticker = (params.ticker || "").toUpperCase();
@@ -1492,9 +1485,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (route === "/api/verdict" && req.method === "POST") {
-    let body = "";
-    req.on("data", (c) => (body += c));
-    req.on("end", async () => {
+    readBodyLimited(req, res, async (body) => {
       try {
         const params = JSON.parse(body || "{}");
         const ticker = (params.ticker || "").toUpperCase();

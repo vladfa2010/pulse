@@ -31,7 +31,8 @@ import path from 'path';
 import type { AuthRequest } from '../middleware/auth';
 import { authMiddleware } from '../middleware/auth';
 import { requireAiFundGate, checkAiFundAccess, getAiFundEligiblePlans } from '../middleware/requireAiFundGate';
-import { aiFundRunQuota } from '../middleware/aiFundQuota';
+import { aiFundRunQuota, decrementAiFundUsage } from '../middleware/aiFundQuota';
+import { getUserSubscription } from '../services/subscription';
 
 // ─── Конфигурация (env, читается лениво — тесты и деплой без пересборки) ────
 export function getPanelPublicDir(): string {
@@ -69,9 +70,9 @@ const REWRITE_MAP: Array<[string, string]> = [
   // 1в: прокси отдаёт message по-русски (оба вхождения: run и backtest)
   ['if (j.error) { alert(j.error); return; }',
    'if (j.error) { alert(j.message || j.error); return; }'],
-  // Ребрендинг шапки под PULSE
+  // Ребрендинг шапки под PULSE (цвет инлайн — не зависим от .btnlink панели)
   ['<h1><span class="grad">TradingAgents</span> Panel</h1>',
-   '<h1><span class="grad">ИИ хедж-фонд</span> <a class="btnlink" href="/" style="font-size:13px;vertical-align:middle;margin-left:10px;">← в PULSE</a></h1>'],
+   '<h1><span class="grad">ИИ хедж-фонд</span> <a class="btnlink" href="/" style="font-size:13px;vertical-align:middle;margin-left:10px;color:#00D4FF;text-decoration:none;">← в PULSE</a></h1>'],
   ['Мультиагентный анализ рынка · 5 этапов · локальные и облачные модели',
    'Мультиагентный анализ тикеров · 5 этапов · PULSE'],
 ];
@@ -85,12 +86,17 @@ export function rewritePanelHtml(html: string): string {
 }
 
 // ─── CSS-оверрайд (дизайн-ревью): панель в фирменный стиль PULSE ────────────
+// Поля ключей LLM скрываем целиком (обёртка = input + строка состояния):
+// ключ серверный (M2), ввод пользователю не нужен; сохранение вырезано
+// ранее (/api/settings → 403). finamToken — рабочее поле RU-департамента,
+// НЕ скрываем — только width-фикс (сверено с panel/public/index.html:420-496).
 export const AUTH_INJECT_STYLE = `<style>
 /* ТЗ-293 (дизайн-ревью): подгонка панели под PULSE */
 #llmChip{display:none!important}
 :root{--line:rgba(255,255,255,.08)!important}
-input:focus,select:focus{border-color:rgba(0,212,255,.55)!important;box-shadow:0 0 0 3px rgba(0,212,255,.14)!important;outline:none!important}
-#dsKey,#kimiKey,#finamToken{width:100%!important;max-width:340px}
+input[type=text]:focus,input[type=password]:focus,select:focus{border-color:rgba(0,212,255,.55)!important;box-shadow:0 0 0 3px rgba(0,212,255,.14)!important;outline:none!important}
+#dsKeyWrap,#kimiKeyWrap,#dsKey,#kimiKey{display:none!important}
+#finamToken{width:100%!important;max-width:340px}
 #dsModel,#kimiModel{width:100%!important;max-width:430px}
 @media (max-width:640px){.wrap{padding:16px 14px 64px!important}.card{padding:16px!important}}
 </style>`;
@@ -115,6 +121,12 @@ export const AUTH_INJECT_SCRIPT = `<script>
     d.setAttribute('role', 'alert');
     d.style.cssText = 'position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:99999;max-width:92vw;padding:12px 18px;border-radius:12px;background:rgba(20,14,6,.95);border:1px solid rgba(249,115,22,.5);color:#fff;font:14px/1.5 system-ui,-apple-system,sans-serif;display:flex;gap:14px;align-items:center;box-shadow:0 8px 30px rgba(0,0,0,.5)';
     d.innerHTML = '<span>Движок «ИИ хедж-фонд» временно недоступен — попробуйте позже.</span><a href="/" style="color:#00D4FF;white-space:nowrap">← в PULSE</a>';
+    var close = document.createElement('span');
+    close.textContent = '×';
+    close.title = 'Закрыть';
+    close.style.cssText = 'cursor:pointer;color:rgba(255,255,255,.6);font-size:18px;line-height:1;padding:0 2px';
+    close.onclick = function () { d.remove(); };
+    d.appendChild(close);
     document.body.appendChild(d);
   }
   function taWatch502(promise) {
@@ -282,13 +294,33 @@ aiFundSpaRouter.get('/lib/*', (req, res) => {
 // ─── GET /api/ai-fund/access (authMiddleware — гостю 401, тихо на фронте) ───
 export const aiFundAccessRouter = Router();
 
-aiFundAccessRouter.get('/access', authMiddleware, async (req: AuthRequest, res) => {
-  const access = await checkAiFundAccess(req.user!.userId);
-  res.json({
+/**
+ * Контракт доступа для меню фронта: реальный план (pro-владелец видит
+ * «Pro», а не ярлык «Premium» — UX-ревью ТЗ-293). plan — только для
+ * тарифного плеча (reason 'plan'); клубное плечо без клубного плана
+ * не раскрывает план.
+ */
+export async function buildAiFundAccess(userId: string): Promise<{
+  allowed: boolean;
+  reason: 'plan' | 'club' | null;
+  plan: string | null;
+  eligible_plans?: string[];
+}> {
+  const access = await checkAiFundAccess(userId);
+  let plan: string | null = null;
+  if (access.allowed && access.reason === 'plan') {
+    plan = (await getUserSubscription(userId)).plan;
+  }
+  return {
     allowed: access.allowed,
     reason: access.reason,
+    plan,
     eligible_plans: access.allowed ? undefined : (await getAiFundEligiblePlans()).map((p) => p.id),
-  });
+  };
+}
+
+aiFundAccessRouter.get('/access', authMiddleware, async (req: AuthRequest, res) => {
+  res.json(await buildAiFundAccess(req.user!.userId));
 });
 
 // ─── Прокси /ta-api → движок (http.request pipe, без зависимостей) ──────────
@@ -297,17 +329,26 @@ export interface TaProxyResult {
   headers: Record<string, string | string[] | undefined>;
 }
 
+// Таймауты (ревизия архитектора): /api/chat — до 3 раундов LLM × 150 с +
+// инструменты, остальное — 120 с.
+export const TA_TIMEOUT_DEFAULT_MS = 120 * 1000;
+export const TA_TIMEOUT_CHAT_MS = 600 * 1000;
+
 /**
  * Проксирует запрос на движок. req — непрочитанный поток (body-parser
  * для /ta-api отключён в index.ts), поэтому body идёт raw- pipe'ом.
  * Пробрасываются: статус, Content-Type, Content-Disposition, Content-Length.
- * Буферизация запрещена (X-Accel-Buffering: no); таймаут 120 с.
+ * Буферизация запрещена (X-Accel-Buffering: no).
+ * opts.refundQuota: запрос — старт прогона (квота уже инкрементирована);
+ * при НЕ-2xx от движка (400/409/502 — прогон не стартовал) квота возвращается
+ * (decrementAiFundUsage, не ниже 0, best-effort).
  */
 export function proxyToEngine(
   req: Request,
   res: Response,
   userId: string,
-  engineUrl: string = getTaEngineUrl()
+  engineUrl: string = getTaEngineUrl(),
+  opts: { refundQuota?: boolean } = {}
 ): void {
   let target: URL;
   try {
@@ -333,6 +374,14 @@ export function proxyToEngine(
   headers['X-Forwarded-For'] = req.ip || '';
 
   const relPath = (req.originalUrl || req.url || '/').replace(/^\/ta-api/, '') || '/';
+  const timeoutMs = relPath.split('?')[0] === '/api/chat' ? TA_TIMEOUT_CHAT_MS : TA_TIMEOUT_DEFAULT_MS;
+  // Не-2xx движка при старте прогона → возврат квоты (прогон не начался).
+  const refund = () => {
+    if (!opts.refundQuota) return;
+    decrementAiFundUsage(userId).catch((e: any) =>
+      console.warn('[AI-FUND] quota refund failed:', e?.message)
+    );
+  };
   const proxyReq = http.request(
     {
       hostname: target.hostname,
@@ -340,10 +389,11 @@ export function proxyToEngine(
       path: relPath,
       method: req.method,
       headers,
-      timeout: 120 * 1000,
+      timeout: timeoutMs,
     },
     (proxyRes) => {
       const code = proxyRes.statusCode || 502;
+      if (code < 200 || code >= 300) refund();
       res.status(code);
       const h = proxyRes.headers;
       if (h['content-type']) res.setHeader('Content-Type', h['content-type']);
@@ -358,6 +408,7 @@ export function proxyToEngine(
     proxyReq.destroy(new Error('ta_engine_timeout'));
   });
   proxyReq.on('error', (err: any) => {
+    refund(); // движок недоступен/таймаут — 502, квота возвращается
     if (!res.headersSent) {
       res.status(502).json({
         error: 'ta_engine_unavailable',
@@ -373,9 +424,11 @@ export function proxyToEngine(
 }
 
 // Пути старта полного прогона — на них квота (ТЗ-293 §2в п.5: чат/drawer не
-// считаются). Запуск со средним/глубоким бэктестом — тот же POST /api/run.
-function isRunStart(req: Request): boolean {
-  return req.method === 'POST' && req.path === '/api/run';
+// считаются; бэктест — тоже «вариант прогона», считается как 1 прогон: до
+// 5 тикеров × даты = десятки прогонов фреймворка за один вызов).
+export function isRunStart(req: Request): boolean {
+  if (req.method !== 'POST') return false;
+  return req.path === '/api/run' || req.path === '/api/backtest';
 }
 
 // ─── Роутер /ta-api (gate json + taLimiter монтируются снаружи) ─────────────
@@ -387,5 +440,6 @@ taApiRouter.use((req: AuthRequest, res, next) => {
   aiFundRunQuota()(req, res, next);
 });
 taApiRouter.all('*', (req: AuthRequest, res) => {
-  proxyToEngine(req, res, req.user!.userId);
+  // refundQuota: квота инкрементирована выше (isRunStart) — вернём при не-2xx.
+  proxyToEngine(req, res, req.user!.userId, undefined, { refundQuota: isRunStart(req) });
 });

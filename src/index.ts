@@ -81,6 +81,7 @@ import { startTimeMachine, stopTimeMachine, getTimeMachineStatus } from './servi
 import { startCalendarSync, stopCalendarSync } from './services/timemachine/calendarFetcher'; // ТЗ-279
 import educationRoutes from './routes/education';           // ТЗ-100 Задача 2: публичный API LMS
 import { authMiddleware, AuthRequest } from './middleware/auth';
+import { optionalAuth } from './middleware/optionalAuth'; // ТЗ-293: Bearer → req.user на /ai-fund без 401-гостя
 import { bootstrapStorage } from './services/storage/driver'; // ТЗ-100 v15: LMS storage bootstrap
 import { startVirusScanSweeper } from './services/education/virusScan'; // ТЗ-102 v2: sweeper перескана pending_scan
 import { initEducationSeoBootHeal } from './services/education/seoRebuild'; // ТЗ-164: heal пропавших SEO-файлов после ручной заливки dist
@@ -273,10 +274,15 @@ app.use('/media', mediaGuard);
 // ТЗ-293: «ИИ хедж-фонд» (TradingAgents) — SPA-панель и прокси движка
 // (127.0.0.1:7102, localhost-only). Монтируется ДО apiLimiter: у /ta-api
 // свой лимитер (taLimiter) — поллинг статуса прогона каждые 2,5 с иначе
-// съел бы общий лимит (ТЗ-293 §5 п.4). Гостю /ai-fund отдаёт апселл-HTML,
-// /ta-api — 401/403 (requireAiFundGate внутри роутеров).
-app.use('/ai-fund', requireAiFundGate({ html: true }), aiFundSpaRouter);
-app.use('/ta-api', taLimiter, taApiRouter);
+// съел бы общий лимит (ТЗ-293 §5 п.4).
+// Аутентификация СТРОГО до gate (блокер e2e: без неё req.user undefined и
+// любой Bearer получал гостевой 401): /ta-api — authMiddleware (гостю 401
+// JSON, по ТЗ §7 п.4), /ai-fund — optionalAuth:Bearer заполняет req.user,
+// гость проходит в html-ветку gate и получает апселл-HTML, а не голый 401.
+// Body не трогаем: /ta-api исключён из express.json (raw-стрим для прокси),
+// оба middleware работают только с заголовком.
+app.use('/ai-fund', optionalAuth, requireAiFundGate({ html: true }), aiFundSpaRouter);
+app.use('/ta-api', authMiddleware, taLimiter, taApiRouter);
 
 // ТЗ-293 Задача 2: статус доступа для бейджа в меню фронта (authMiddleware внутри).
 app.use('/api/ai-fund', aiFundAccessRouter);

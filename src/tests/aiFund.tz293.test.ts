@@ -24,12 +24,16 @@ process.env.DATABASE_URL = 'postgres://pulse:secret@localhost:5432/pulse_tz293';
 process.env.JWT_SECRET = 'tz293-test-secret';
 
 // ─── Фейк 'pg' ─────────────────────────────────────────────────────────────
-const USERS: Record<string, { plan: string }> = {
+const USERS: Record<string, { plan: string; expiresAt?: Date }> = {
   'u-premium': { plan: 'premium' },
   'u-club': { plan: 'club' },
   'u-pro': { plan: 'pro' },
   'u-free': { plan: 'free' },
   'u-club-manual': { plan: 'free' }, // ручная клубная выдача админа
+  // grace-aware лимит (ревизия архитектора): подписка истекла, но в grace (3 дня)
+  'u-premium-grace': { plan: 'premium', expiresAt: new Date(Date.now() - 24 * 3600 * 1000) },
+  // подписка истекла давно — grace кончился
+  'u-premium-dead': { plan: 'premium', expiresAt: new Date(Date.now() - 10 * 24 * 3600 * 1000) },
 };
 const MANUAL_CLUB = new Set(['u-club-manual']);
 const PLANS: Array<Record<string, any>> = [
@@ -70,8 +74,8 @@ class FakePool {
       return Promise.resolve({
         rows: [{
           subscription_plan: u.plan,
-          subscription_active: true,
-          subscription_expires_at: new Date(Date.now() + 30 * 86400000),
+          subscription_active: !u.expiresAt || u.expiresAt.getTime() > Date.now(),
+          subscription_expires_at: u.expiresAt || new Date(Date.now() + 30 * 86400000),
           subscription_auto_renew: false,
           scheduled_plan_downgrade: null,
         }],
@@ -100,6 +104,13 @@ class FakePool {
       });
     }
     // ─── Квоты (ТЗ-293 Задача 1в) ────────────────────────────────────────
+    if (text.includes('UPDATE ai_fund_usage')) {
+      // refund квоты (ревизия архитектора): декремент не ниже 0
+      const userId = String(p[0]);
+      const used = FakePool.usage.get(userId) || 0;
+      FakePool.usage.set(userId, Math.max(0, used - 1));
+      return Promise.resolve({ rows: [], rowCount: 0 });
+    }
     if (text.includes('INSERT INTO ai_fund_usage')) {
       const userId = String(p[0]);
       const limit = Number(p[1]);
@@ -292,6 +303,26 @@ async function main() {
   check('free: лимит 0 → 429 без инкремента',
     !r.nexted && r.statusCode === 429 && r.body?.error === 'ai_fund_quota', r);
 
+  // grace-aware лимит (ревизия архитектора): gate grace-aware пропускает —
+  // лимит не должен обнуляться в grace-периоде
+  const limActive = await quotaMod.resolveAiFundLimit('u-premium');
+  check('grace: активная подписка → лимит 10', limActive === 10, limActive);
+  const limGrace = await quotaMod.resolveAiFundLimit('u-premium-grace');
+  check('grace: подписка в grace (истекла 1 день назад) → лимит 10',
+    limGrace === 10, limGrace);
+  const limDead = await quotaMod.resolveAiFundLimit('u-premium-dead');
+  check('grace: после grace (10 дней) → лимит 0', limDead === 0, limDead);
+
+  // backtest — тот же квотный проход, что и run (1 прогон на вызов)
+  FakePool.usage.clear();
+  r = await runMiddleware(quota, { user: { userId: 'u-premium' }, path: '/api/backtest', method: 'POST' });
+  check('backtest: квота считает запуск (1 прогон)', r.nexted === true && FakePool.usage.get('u-premium') === 1, r);
+  check('isRunStart: POST /api/run и /api/backtest — прогоны, чат/GET — нет',
+    aiFund.isRunStart({ method: 'POST', path: '/api/run' } as any) === true &&
+    aiFund.isRunStart({ method: 'POST', path: '/api/backtest' } as any) === true &&
+    aiFund.isRunStart({ method: 'POST', path: '/api/chat' } as any) === false &&
+    aiFund.isRunStart({ method: 'GET', path: '/api/run' } as any) === false);
+
   console.log('── 3. Rewrite-мапа + инжект (Задача 4, критерий 8) ───────────────');
 
   const sampleHtml = [
@@ -457,6 +488,74 @@ async function main() {
   }
 
   {
+    // Таймаут по пути (ревизия архитектора): /api/chat — 600 с, остальные — 120 с.
+    // Ловим опции http.request (тот же объект модуля, что видит aiFund).
+    const httpMod = require('http');
+    const origRequest = httpMod.request;
+    const captured: any[] = [];
+    httpMod.request = function (opts: any, cb: any) {
+      captured.push(opts);
+      return origRequest.call(httpMod, opts, cb);
+    };
+    try {
+      const chat = makeReqRes('{"messages":[]}', '/ta-api/api/chat');
+      aiFund.proxyToEngine(chat.req, chat.res, 'u-premium', `http://127.0.0.1:${enginePort}`);
+      await chat.done;
+      const status = makeReqRes('', '/ta-api/api/status');
+      aiFund.proxyToEngine(status.req, status.res, 'u-premium', `http://127.0.0.1:${enginePort}`);
+      await status.done;
+    } finally {
+      httpMod.request = origRequest;
+    }
+    check('таймаут: константы 600000/120000',
+      aiFund.TA_TIMEOUT_CHAT_MS === 600000 && aiFund.TA_TIMEOUT_DEFAULT_MS === 120000);
+    check('таймаут: /api/chat → 600 с, /api/status → 120 с',
+      captured.length === 2 && captured[0].timeout === 600000 && captured[1].timeout === 120000,
+      captured.map((o: any) => o.timeout));
+  }
+
+  {
+    // Refund квоты (ревизия архитектора): движок ответил 409 → квота возвращена
+    const engine409 = http.createServer((req: any, res: any) => {
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(409, { 'Content-Type': 'application/json' });
+        res.end('{"error":"run already active"}');
+      });
+    });
+    await new Promise<void>((resolve) => engine409.listen(0, '127.0.0.1', resolve));
+    const port409 = (engine409.address() as any).port;
+
+    // run-старт с refundQuota → 409 возвращает квоту
+    FakePool.usage.set('u-premium', 3);
+    const runReq = makeReqRes('{"ticker":"SBER"}', '/ta-api/api/run');
+    aiFund.proxyToEngine(runReq.req, runReq.res, 'u-premium', `http://127.0.0.1:${port409}`, { refundQuota: true });
+    await runReq.done;
+    check('refund: 409 на старте run → квота возвращена (3 → 2)',
+      runReq.res.statusCode === 409 && FakePool.usage.get('u-premium') === 2,
+      { status: runReq.res.statusCode, usage: FakePool.usage.get('u-premium') });
+
+    // обычный запрос (не старт прогона) — 409 квоту не трогает
+    FakePool.usage.set('u-premium', 3);
+    const plainReq = makeReqRes('', '/ta-api/api/status');
+    aiFund.proxyToEngine(plainReq.req, plainReq.res, 'u-premium', `http://127.0.0.1:${port409}`);
+    await plainReq.done;
+    check('refund: не-старт прогона — квота не тронута',
+      FakePool.usage.get('u-premium') === 3, FakePool.usage.get('u-premium'));
+
+    // 502 (движок недоступен) при старте → квота тоже возвращается
+    FakePool.usage.set('u-premium', 3);
+    const downReq = makeReqRes('{"ticker":"SBER"}', '/ta-api/api/run');
+    aiFund.proxyToEngine(downReq.req, downReq.res, 'u-premium', 'http://127.0.0.1:1', { refundQuota: true });
+    await downReq.done;
+    check('refund: 502 (движок недоступен) на старте → квота возвращена',
+      downReq.res.statusCode === 502 && FakePool.usage.get('u-premium') === 2,
+      { status: downReq.res.statusCode, usage: FakePool.usage.get('u-premium') });
+
+    await new Promise<void>((resolve) => engine409.close(() => resolve()));
+  }
+
+  {
     // Движок недоступен (порт закрыт) → 502 ta_engine_unavailable, не 5xx-краш
     const { req, res, done, body } = makeReqRes('{}', '/ta-api/api/status');
     aiFund.proxyToEngine(req, res, 'u-premium', 'http://127.0.0.1:1');
@@ -477,6 +576,176 @@ async function main() {
   check('access: manual-club → {allowed:true, reason:club}', access.allowed && access.reason === 'club', access);
   access = await gateMod.checkAiFundAccess('u-free');
   check('access: free → {allowed:false}', !access.allowed && access.reason === null, access);
+
+  console.log('── 6. Патч движка server.js: /api/settings 403, лимит тела 413 ─────');
+
+  {
+    const { spawn } = require('child_process');
+    const os = require('os');
+    const fsMod = require('fs');
+    const patchPath = require('path').resolve(__dirname, '../../deploy/ta-panel/patches/server.js');
+
+    // синтаксическая валидность патча
+    try {
+      require('child_process').execSync(`node --check "${patchPath}"`, { stdio: 'pipe' });
+      check('патч: node --check проходит', true);
+    } catch (e: any) {
+      check('патч: node --check проходит', false, e?.stderr?.toString());
+    }
+
+    // поведенческий прогон: stub-окружение (cli/main.py, DATA_ROOT во временных каталогах)
+    const taDir = fsMod.mkdtempSync(require('path').join(os.tmpdir(), 'ta-dir-'));
+    fsMod.mkdirSync(require('path').join(taDir, 'cli'));
+    fsMod.writeFileSync(require('path').join(taDir, 'cli', 'main.py'), '# stub\n');
+    const dataDir = fsMod.mkdtempSync(require('path').join(os.tmpdir(), 'ta-data-'));
+    const patchPort = 17000 + Math.floor(Math.random() * 20000);
+    const child = spawn('node', [patchPath, '--port', String(patchPort), '--host', '127.0.0.1'], {
+      env: { ...process.env, TRADINGAGENTS_DIR: taDir, TA_DATA_ROOT: dataDir },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let childOut = '';
+    let childErr = '';
+    child.stdout.on('data', (c: any) => { childOut += c; });
+    child.stderr.on('data', (c: any) => { childErr += c; });
+
+    try {
+      // ждём listen-строку (сервер печатает заявленный порт, а не ephemeral)
+      await new Promise<void>((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error('patch server listen timeout: ' + childErr)), 15000);
+        child.stdout.on('data', () => {
+          if (childOut.includes(`http://127.0.0.1:${patchPort}`)) { clearTimeout(t); resolve(); }
+        });
+        child.on('exit', (code: any) => reject(new Error('patch server exited ' + code + ': ' + childErr)));
+      });
+      const port = patchPort;
+
+      const base = `http://127.0.0.1:${port}`;
+      const hdrs = { 'X-TA-User': 'u-test', 'Content-Type': 'application/json' };
+
+      const settingsGet = await fetch(`${base}/api/settings`, { headers: hdrs });
+      const settingsGetJ: any = await settingsGet.json();
+      check('патч: GET /api/settings → 403 settings_forbidden (ключ серверный)',
+        settingsGet.status === 403 && settingsGetJ.error === 'settings_forbidden',
+        { status: settingsGet.status, body: settingsGetJ });
+
+      const settingsPost = await fetch(`${base}/api/settings`, {
+        method: 'POST', headers: hdrs, body: JSON.stringify({ deepseekApiKey: 'hacked' }),
+      });
+      const settingsPostJ: any = await settingsPost.json();
+      check('патч: POST /api/settings → 403 (нельзя перезаписать ключ владельца)',
+        settingsPost.status === 403 && settingsPostJ.error === 'settings_forbidden',
+        { status: settingsPost.status, body: settingsPostJ });
+
+      // конфиг владельца не тронут
+      const cfgFile = require('path').join(dataDir, 'panel_config.json');
+      const cfgContents = fsMod.existsSync(cfgFile) ? fsMod.readFileSync(cfgFile, 'utf8') : '';
+      check('патч: panel_config.json не создан/не изменен запросами', !cfgContents.includes('hacked'), cfgContents);
+
+      const bigBody = 'x'.repeat(1024 * 1024 + 16); // чуть больше 1 МБ
+      const tooBig = await fetch(`${base}/api/verdict`, {
+        method: 'POST', headers: hdrs, body: bigBody,
+      });
+      let tooBigJ: any = null;
+      try { tooBigJ = await tooBig.json(); } catch { /* сетевой обрыв — проверим ниже */ }
+      check('патч: тело >1 МБ → 413 payload_too_large',
+        tooBig.status === 413 && tooBigJ?.error === 'payload_too_large',
+        { status: tooBig.status, body: tooBigJ });
+
+      const small = await fetch(`${base}/api/verdict`, {
+        method: 'POST', headers: hdrs, body: JSON.stringify({ ticker: 'SBER', date: 'bad' }),
+      });
+      const smallJ: any = await small.json();
+      check('патч: малое тело доходит до хендлера (400 bad params, не 413)',
+        small.status === 400 && String(smallJ.error).includes('bad'),
+        { status: small.status, body: smallJ });
+    } finally {
+      child.kill('SIGKILL');
+      try { fsMod.rmSync(taDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      try { fsMod.rmSync(dataDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  }
+
+  console.log('── 7. Финал: auth-mount (блокер e2e), plan в /access, UX-детали ──');
+
+  {
+    // A. Блокер e2e: /ai-fund и /ta-api монтируются С аутентификацией.
+    // Bearer → optionalAuth ставит req.user → gate (html) пускает premium.
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const jwt = require('jsonwebtoken');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const optionalAuth = require('../middleware/optionalAuth').optionalAuth;
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const authMw = require('../middleware/auth').authMiddleware;
+
+    // Хелпер: прогоняет middleware до next() и возвращает req (user после successful auth)
+    const passThrough = (mw: any, req: any): Promise<any> =>
+      new Promise((resolve) => mw(req, makeRes(), () => resolve(req)));
+
+    const token = jwt.sign(
+      { userId: 'u-premium', email: 'p@example.ru' },
+      process.env.JWT_SECRET,
+      { algorithm: 'HS256' }
+    );
+
+    const authedReq = await passThrough(optionalAuth, { headers: { authorization: `Bearer ${token}` }, query: {} });
+    const gateR = await runMiddleware(gateMod.requireAiFundGate({ html: true }), authedReq);
+    check('mount: Bearer → optionalAuth ставит req.user → gate пускает premium (блокер e2e)',
+      authedReq.user?.userId === 'u-premium' && gateR.nexted === true,
+      { user: authedReq.user, gateR });
+
+    // Гость на /ai-fund: optionalAuth пропускает → gate отдаёт html-апселл 401
+    const guestReq = await passThrough(optionalAuth, { headers: {}, query: {} });
+    const guestGate = await runMiddleware(gateMod.requireAiFundGate({ html: true }), guestReq);
+    check('mount: гость /ai-fund → html-апселл 401 (не JSON из authMiddleware)',
+      guestGate.nexted === false && guestGate.statusCode === 401 &&
+      typeof guestGate.body === 'string' && guestGate.body.includes('auth=login'),
+      guestGate);
+
+    // /ta-api: authMiddleware строгий — гость 401 JSON, Bearer пускает
+    const taGuest = await runMiddleware(authMw, { headers: {}, query: {} });
+    check('mount: гость /ta-api → 401 JSON от authMiddleware',
+      taGuest.nexted === false && taGuest.statusCode === 401, taGuest);
+    const taAuthed = await passThrough(authMw, { headers: { authorization: `Bearer ${token}` }, query: {} });
+    check('mount: Bearer /ta-api → authMiddleware ставит req.user и пускает',
+      taAuthed.user?.userId === 'u-premium', taAuthed.user);
+
+    // B1. plan в контракте /api/ai-fund/access (pro видит «Pro»)
+    const accessPro = await aiFund.buildAiFundAccess('u-pro');
+    check('access: pro → {allowed, reason:plan, plan:pro}',
+      accessPro.allowed && accessPro.reason === 'plan' && accessPro.plan === 'pro', accessPro);
+    const accessPremium = await aiFund.buildAiFundAccess('u-premium');
+    check('access: premium → plan:premium', accessPremium.plan === 'premium', accessPremium);
+    const accessClubManual = await aiFund.buildAiFundAccess('u-club-manual');
+    check('access: manual-club → plan:null (клубное плечо не раскрывает план)',
+      accessClubManual.allowed && accessClubManual.reason === 'club' && accessClubManual.plan === null,
+      accessClubManual);
+  }
+
+  {
+    // B2/B3/B4/B6. UX-детали инжекта и апселла
+    check('UX: поля ключей LLM скрыты целиком (wrap+input), finamToken — только width-фикс',
+      aiFund.AUTH_INJECT_STYLE.includes('#dsKeyWrap,#kimiKeyWrap,#dsKey,#kimiKey{display:none!important}') &&
+      aiFund.AUTH_INJECT_STYLE.includes('#finamToken{width:100%!important;max-width:340px}') &&
+      !aiFund.AUTH_INJECT_STYLE.includes('#dsKey,#kimiKey,#finamToken{width'),
+      aiFund.AUTH_INJECT_STYLE);
+    check('UX: focus-оверрайд сужен (не ловит чекбоксы)',
+      aiFund.AUTH_INJECT_STYLE.includes('input[type=text]:focus,input[type=password]:focus,select:focus') &&
+      !aiFund.AUTH_INJECT_STYLE.includes('input:focus,select:focus'));
+    const rebranded = aiFund.rewritePanelHtml(
+      '<h1><span class="grad">TradingAgents</span> Panel</h1>'
+    );
+    check('UX: ссылка «← в PULSE» с инлайн-цветом (не зависит от .btnlink)',
+      rebranded.includes('color:#00D4FF;text-decoration:none'));
+    check('UX: баннер 502 с кнопкой закрытия (×, cursor:pointer)',
+      aiFund.AUTH_INJECT_SCRIPT.includes("close.textContent = '×'") &&
+      aiFund.AUTH_INJECT_SCRIPT.includes('cursor:pointer') &&
+      aiFund.AUTH_INJECT_SCRIPT.includes('close.onclick'));
+    const guestUpsell = gateMod.aiFundUpsellHtml({ guest: true });
+    check('UX: гостевой апселл — CTA «Войти» + «Начать» (register)',
+      guestUpsell.includes('href="/?auth=login&returnUrl=/ai-fund"') &&
+      guestUpsell.includes('href="/?auth=register&returnUrl=/ai-fund"') &&
+      guestUpsell.includes('Начать'));
+  }
 
   console.log('');
   console.log(`Результат: ${passed} passed, ${failed} failed`);
