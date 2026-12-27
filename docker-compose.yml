@@ -73,6 +73,8 @@ services:
     environment:
       PORT: 3001
       NODE_ENV: production
+      # TZ-293: путь к SPA панели внутри контейнера (volume выше); движок — TA_ENGINE_URL из .env (http://ta-panel:7102)
+      TA_PANEL_PUBLIC_DIR: /opt/tradingagents/panel/public
       # ТЗ-290 (boot CPU-профилирование): профайл включается BOOT_CPU_PROF_ENABLED=1
       # (НЕ BOOT_CPU_PROF=false — интерполяция ${VAR:+...} трактует любое непустое
       # значение, включая 'false', как включение). При BOOT_CPU_PROF_ENABLED=1 к
@@ -150,6 +152,8 @@ services:
       # ТЗ-164: та же статика, что у caddy — backend перегенерирует SEO-файлы
       # курсов (education/*, sitemap.xml, robots.txt) при сохранении. RW.
       - /opt/pulse/frontend/dist:/opt/pulse/frontend/dist
+      # TZ-293: SPA панели «ИИ хедж-фонд» — backend отдаёт её через /ai-fund (rewrite+инжект)
+      - /opt/tradingagents/build/panel/public:/opt/tradingagents/panel/public:ro
     # 2026-10-10: хостер блокирует часть IP-подсетей Telegram. DNS отдаёт
     # api.telegram.org → 149.154.166.110 (TCP 443 FAIL на сетевом уровне),
     # поэтому TG-алерты молча не уходят. Пиним рабочий IPv4 — контейнер
