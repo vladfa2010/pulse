@@ -304,10 +304,9 @@ volumes:
 # deploy/ta-panel и отчёте ТЗ-293 ИБ-фикс).
 networks:
   ta_internal:
-    driver: bridge
-    # БЕЗ name: compose назвал бы сеть pulse_ta_internal (<проект>_<ключ>) —
-    # а ta-panel ссылается на внешнюю сеть ta_internal. Явное имя синхронизирует
-    # оба стека на одном bridge (как pulse_default для дефолтной сети).
+    # Внешняя: сеть создана вручную (docker network create ta_internal) ДО up —
+    # compose не усыновит чужой bridge без external (фикс деплоя#5).
+    external: true
     name: ta_internal
   pulse_default:
     external: true
