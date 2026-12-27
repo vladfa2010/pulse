@@ -522,7 +522,11 @@ CREATE TABLE IF NOT EXISTS translation_cache (
 -- ============================================================
 -- Индексы
 -- ============================================================
-CREATE INDEX IF NOT EXISTS idx_news_matched_tags ON news USING GIN (matched_tags);
+-- GIN по matched_tags НЕ создаём здесь: единственный индекс этого назначения
+-- создаёт boot-миграция idx_news_matched_tags_gin (src/index.ts ~:4925).
+-- История: здесь жил idx_news_matched_tags — дубль _gin; на проде дропнут
+-- 27.12.2026 (DROP INDEX CONCURRENTLY), строка убрана, чтобы fresh-инсталлы
+-- не воспроизводили дубль (два GIN = двойная цена каждой записи в news).
 CREATE INDEX IF NOT EXISTS idx_news_published_at ON news (published_at);
 CREATE INDEX IF NOT EXISTS idx_news_source_id ON news (source_id);
 CREATE INDEX IF NOT EXISTS idx_news_created_at ON news (created_at DESC);
