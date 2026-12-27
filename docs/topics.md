@@ -158,7 +158,7 @@ API читает всегда **последний done-прогон** (`ORDER B
 ## Операции
 
 ```bash
-ssh root@155.212.216.142 && cd /opt/pulse
+ssh pulse-vps && cd /opt/pulse   # доступ только по ключу (~/.ssh/pulse_vps_key), см. DEPLOYMENT.md §VPS
 crontab -l | grep topics-worker          # 03:40 МСК, запись в logs/topics-worker.log
 docker compose --profile worker run --rm topics-worker   # ручной прогон (one-shot, безопасно)
 tail -20 logs/topics-worker.log          #probe shape, PCA, HDBSCAN, Jaccard, завершение
