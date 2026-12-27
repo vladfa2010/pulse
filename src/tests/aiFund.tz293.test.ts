@@ -22,6 +22,9 @@
 process.env.USE_SQLITE = 'false';
 process.env.DATABASE_URL = 'postgres://pulse:secret@localhost:5432/pulse_tz293';
 process.env.JWT_SECRET = 'tz293-test-secret';
+// ИБ-фикс (ТЗ-293): общий секрет backend→движок — прокси должен ставить
+// заголовок x-ta-shared из env; патч в смоуке тоже его требует.
+process.env.TA_SHARED_SECRET = 'tz293-test-shared-secret';
 
 // ─── Фейк 'pg' ─────────────────────────────────────────────────────────────
 const USERS: Record<string, { plan: string; expiresAt?: Date }> = {
@@ -323,6 +326,22 @@ async function main() {
     aiFund.isRunStart({ method: 'POST', path: '/api/chat' } as any) === false &&
     aiFund.isRunStart({ method: 'GET', path: '/api/run' } as any) === false);
 
+  console.log('── 2г. Чат-лимитер (ИБ-фикс): 30 сообщений/15 мин на userId ──────');
+
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const rateMod = require('../middleware/rateLimit');
+  const chatReq = (uid: string, ip: string) => ({ user: { userId: uid }, ip, path: '/api/chat', method: 'POST' });
+  for (let i = 1; i <= 30; i++) {
+    r = await runMiddleware(rateMod.taChatLimiter, chatReq('u-chat', '203.0.113.50'));
+    if (i === 30) check('чат-лимит: сообщение 30/30 → next()', r.nexted === true, r);
+  }
+  r = await runMiddleware(rateMod.taChatLimiter, chatReq('u-chat', '203.0.113.50'));
+  check('чат-лимит: 31-е сообщение → 429 с понятным сообщением',
+    !r.nexted && r.statusCode === 429 && /чат/i.test(String(r.body?.error || '')), r);
+  r = await runMiddleware(rateMod.taChatLimiter, chatReq('u-chat-2', '203.0.113.50'));
+  check('чат-лимит: per-user — другой userId с того же IP не заблокирован',
+    r.nexted === true, r);
+
   console.log('── 3. Rewrite-мапа + инжект (Задача 4, критерий 8) ───────────────');
 
   const sampleHtml = [
@@ -399,6 +418,8 @@ async function main() {
     aiFund.AUTH_INJECT_STYLE.includes('--line:rgba(255,255,255,.08)') &&
     aiFund.AUTH_INJECT_STYLE.includes('rgba(0,212,255,.55)') &&
     aiFund.AUTH_INJECT_STYLE.includes('@media (max-width:640px)'));
+  check('CSS-инжект: плашка «Архив» (body>.card вне .wrap) ограничена сеткой 1144px и центрирована',
+    aiFund.AUTH_INJECT_STYLE.includes('body>.card{max-width:1144px;margin-left:auto;margin-right:auto}'));
   check('инжект: баннер при 502 ta_engine_unavailable',
     aiFund.AUTH_INJECT_SCRIPT.includes('ta_engine_unavailable') &&
     aiFund.AUTH_INJECT_SCRIPT.includes('taShowEngineBanner') &&
@@ -469,6 +490,7 @@ async function main() {
 
   {
     const { req, res, done, body } = makeReqRes('{"ticker":"SBER"}', '/ta-api/api/run?deep=1');
+    req.headers['x-ta-shared'] = 'client-forged-must-not-pass'; // ИБ-фикс: клиентский секрет вырезается
     aiFund.proxyToEngine(req, res, 'u-premium', `http://127.0.0.1:${enginePort}`);
     await done;
     const call = engineCalls[engineCalls.length - 1];
@@ -481,6 +503,10 @@ async function main() {
     check('прокси: тело движка доставлено целиком', body() === '{"ok":true}', body());
     check('прокси: X-TA-User добавлен (мультитенантность движка)',
       call.headers['x-ta-user'] === 'u-premium', call.headers);
+    check('прокси: X-TA-Shared добавлен из env (общий секрет), клиентский перезаписан',
+      call.headers['x-ta-shared'] === process.env.TA_SHARED_SECRET &&
+      call.headers['x-ta-shared'] !== 'client-forged-must-not-pass',
+      { got: call.headers['x-ta-shared'], expected: process.env.TA_SHARED_SECRET });
     check('прокси: Authorization движку НЕ уходит',
       call.headers.authorization === undefined, call.headers);
     check('прокси: path/query сохранены', call.url === '/api/run?deep=1', call.url);
@@ -564,6 +590,8 @@ async function main() {
     check('движок недоступен: 502 ta_engine_unavailable',
       res.statusCode === 502 && payload.error === 'ta_engine_unavailable',
       { status: res.statusCode, payload });
+    check('движок недоступен: без detail (ИБ-фикс — не палим внутреннюю ошибку)',
+      payload.detail === undefined, payload);
   }
 
   await new Promise<void>((resolve) => engine.close(() => resolve()));
@@ -620,7 +648,50 @@ async function main() {
       const port = patchPort;
 
       const base = `http://127.0.0.1:${port}`;
-      const hdrs = { 'X-TA-User': 'u-test', 'Content-Type': 'application/json' };
+      // ИБ-фикс: каждый аутентифицированный запрос несёт и uid, и общий секрет
+      const SHARED: string = process.env.TA_SHARED_SECRET || '';
+      const hdrs = {
+        'X-TA-User': 'u-test',
+        'X-TA-Shared': SHARED,
+        'Content-Type': 'application/json',
+      };
+
+      // ── Shared-secret (ИБ-фикс ТЗ-293): fail closed, без подробностей ──
+      const noSecret = await fetch(`${base}/api/status`, { headers: { 'X-TA-User': 'u-test' } });
+      const noSecretJ: any = await noSecret.json().catch(() => ({}));
+      check('патч: без x-ta-shared → 403 forbidden (без подробностей)',
+        noSecret.status === 403 && noSecretJ.error === 'forbidden',
+        { status: noSecret.status, body: noSecretJ });
+      const badSecret = await fetch(`${base}/api/status`, { headers: { ...hdrs, 'x-ta-shared': 'wrong-secret' } });
+      check('патч: неверный x-ta-shared → 403', badSecret.status === 403, badSecret.status);
+      const noUid = await fetch(`${base}/api/status`, { headers: { 'x-ta-shared': SHARED } });
+      check('патч: без X-TA-User → 403 (контракт мультитенантности)', noUid.status === 403, noUid.status);
+      const healthz = await fetch(`${base}/api/healthz`);
+      check('патч: /api/healthz открыт без секрета (docker-healthcheck)', healthz.status === 200, healthz.status);
+
+      // ── Валидация тикера/даты в GET-эндпоинтах (ИБ-фикс) ──
+      const badTicker = await fetch(`${base}/api/report?file=x.md&ticker=..%2F..%2Fetc&date=2026-01-01`, { headers: hdrs });
+      check('патч: /api/report traversal-тикер → 400', badTicker.status === 400, badTicker.status);
+      const badDateEv = await fetch(`${base}/api/events?ticker=MSFT&date=not-a-date`, { headers: hdrs });
+      check('патч: /api/events невалидная дата → 400', badDateEv.status === 400, badDateEv.status);
+      const badTickerInd = await fetch(`${base}/api/indicators?ticker=AAPL$&date=2026-01-02`, { headers: hdrs });
+      check('патч: /api/indicators невалидный тикер → 400', badTickerInd.status === 400, badTickerInd.status);
+      const badTickerVerdict = await fetch(`${base}/api/verdict?ticker=BAD%23&date=2026-01-02`, { headers: hdrs });
+      check('патч: /api/verdict невалидный тикер → 400', badTickerVerdict.status === 400, badTickerVerdict.status);
+      // валидные кейсы e2e (MSFT/AAPL, YYYY-MM-DD) не сломаны
+      const okEvents = await fetch(`${base}/api/events?ticker=MSFT&date=2026-01-02`, { headers: hdrs });
+      check('патч: /api/events валидный тикер/дата → 200', okEvents.status === 200, okEvents.status);
+      const okIndicators = await fetch(`${base}/api/indicators?ticker=AAPL&date=2026-01-02`, { headers: hdrs });
+      check('патч: /api/indicators валидный тикер/дата → 200', okIndicators.status === 200, okIndicators.status);
+      const okVerdict = await fetch(`${base}/api/verdict?ticker=MSFT&date=2026-01-02`, { headers: hdrs });
+      check('патч: /api/verdict валидный тикер/дата → не 400 (404 — решения нет)',
+        okVerdict.status === 404, okVerdict.status);
+      const okReport = await fetch(`${base}/api/report?file=market_report.md&ticker=MSFT&date=2026-01-02`, { headers: hdrs });
+      check('патч: /api/report валидный тикер/дата → не 400 (404 — файла нет)',
+        okReport.status === 404, okReport.status);
+      // режим «без query» (текущий прогон) — по-прежнему работает
+      const noQuery = await fetch(`${base}/api/events`, { headers: hdrs });
+      check('патч: /api/events без query → 200 (текущий прогон)', noQuery.status === 200, noQuery.status);
 
       const settingsGet = await fetch(`${base}/api/settings`, { headers: hdrs });
       const settingsGetJ: any = await settingsGet.json();
@@ -725,14 +796,31 @@ async function main() {
     const bothTok = authTs.extractToken({
       headers: { authorization: 'Bearer header-token', cookie: 'pulse_token=cookie-token' },
       query: {},
+      path: '/api/user/tags',
     });
     check('cookie: приоритет Authorization выше cookie', bothTok === 'header-token', bothTok);
-    const queryTok = authTs.extractToken({
+    // ИБ-фикс (ТЗ-293): ?token= принимается ТОЛЬКО на SSE-путях (EventSource
+    // не умеет заголовки); вне SSE query-токен игнорируется.
+    const queryTokSse = authTs.extractToken({
       headers: { cookie: 'pulse_token=cookie-token' },
       query: { token: 'query-token' },
+      path: '/api/news/stream',
     });
-    check('cookie: приоритет ?token= выше cookie', queryTok === 'query-token', queryTok);
-    const noTok = authTs.extractToken({ headers: { cookie: 'other=1; session=abc' }, query: {} });
+    check('ИБ: на SSE-пути приоритет ?token= выше cookie', queryTokSse === 'query-token', queryTokSse);
+    const queryTokPlain = authTs.extractToken({
+      headers: { cookie: 'pulse_token=cookie-token' },
+      query: { token: 'query-token' },
+      path: '/api/user/tags',
+    });
+    check('ИБ: вне SSE ?token= игнорируется (берётся cookie)', queryTokPlain === 'cookie-token', queryTokPlain);
+    const queryTokPlainNoCookie = authTs.extractToken({
+      headers: {},
+      query: { token: 'query-token' },
+      path: '/api/user/tags',
+    });
+    check('ИБ: вне SSE ?token= без cookie → undefined (query-auth отключён)',
+      queryTokPlainNoCookie === undefined, queryTokPlainNoCookie);
+    const noTok = authTs.extractToken({ headers: { cookie: 'other=1; session=abc' }, query: {}, path: '/ai-fund' });
     check('cookie: без pulse_token → undefined (чужие cookie игнорируются)',
       noTok === undefined, noTok);
 
@@ -771,6 +859,11 @@ async function main() {
     check('UX: focus-оверрайд сужен (не ловит чекбоксы)',
       aiFund.AUTH_INJECT_STYLE.includes('input[type=text]:focus,input[type=password]:focus,select:focus') &&
       !aiFund.AUTH_INJECT_STYLE.includes('input:focus,select:focus'));
+    check('UX: широкие таблицы архива/эффективности — внутренний скролл, строки провайдеров чата и finam переносятся',
+      aiFund.AUTH_INJECT_STYLE.includes('#archiveList,#perfTable{overflow-x:auto') &&
+      aiFund.AUTH_INJECT_STYLE.includes('#chatDrawer .dhead+div{flex-wrap:wrap}') &&
+      aiFund.AUTH_INJECT_STYLE.includes('#finamTokenWrap{flex-wrap:wrap}') &&
+      aiFund.AUTH_INJECT_STYLE.includes('#archiveList td,#archiveList th{padding:6px 8px!important}'));
     const rebranded = aiFund.rewritePanelHtml(
       '<h1><span class="grad">TradingAgents</span> Panel</h1>'
     );

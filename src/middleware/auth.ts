@@ -119,14 +119,25 @@ export function extractTokenFromCookie(req: Request): string | undefined {
   return undefined;
 }
 
-// Извлечь сырой JWT из Authorization: Bearer, ?token= (SSE) или cookie.
+// Извлечь сырой JWT из Authorization: Bearer, ?token= (ТОЛЬКО SSE) или cookie.
 // Общий хелпер authMiddleware и optionalAuth — правка извлечения в одном
 // месте не разъезжалась во втором.
+//
+// ИБ-фикс (TZ-293 audit): ?token= принимаем только на SSE-путях (EventSource
+// не умеет заголовки): /api/news/stream, /api/sentiment/stream,
+// /api/fact-check/:id/stream, /api/news/:id/fact-check/stream — все кончаются
+// на /stream. На остальных путях query-токен игнорируется: токен в URL живёт
+// в логах/истории браузера, а с cookie-аутентификацией (ТЗ-293) прямая нужда
+// отпала. Приоритет на SSE: Authorization → ?token= → cookie; вне SSE:
+// Authorization → cookie.
 export function extractToken(req: Request): string | undefined {
   const authHeader = req.headers.authorization;
-  const queryToken = typeof req.query?.token === 'string' ? req.query.token : undefined;
   if (authHeader) return authHeader.replace('Bearer ', '');
-  if (queryToken) return queryToken;
+  const path = ((req as Request).path || req.url || '').split('?')[0];
+  if (path.endsWith('/stream')) {
+    const queryToken = typeof req.query?.token === 'string' ? req.query.token : undefined;
+    if (queryToken) return queryToken;
+  }
   return extractTokenFromCookie(req);
 }
 

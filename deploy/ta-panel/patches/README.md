@@ -12,6 +12,18 @@
 
 7. **GET/POST /api/settings → 403** (`settings_forbidden`) — глобальный panel_config (ключи владельца) недоступен юзерам.
 8. **`readBodyLimited`, MAX_BODY 1 МБ → 413** — лимит тела всех POST-хендлеров. (что искать при мерже с новой версией движка)
+9. **ИБ-фикс (shared-secret).** Рядом с проверкой `X-TA-User`: заголовок
+   `x-ta-shared` обязан равняться env `TA_SHARED_SECRET` (общий секрет
+   backend→движок, ставит прокси PULSE из env). Без заголовка/несовпадение/
+   секрет не задан → 403 `forbidden` (без подробностей, fail closed).
+   `OPTIONS` и `/api/healthz` — по-прежнему неаутентифицированы (docker-
+   healthcheck). Env проброшен в compose (`TA_SHARED_SECRET: ${...}` из
+   `/opt/tradingagents/build/.env`).
+10. **ИБ-фикс (валидация query).** `TICKER_RE = /^[A-Z0-9.\-^_]{1,20}$/`,
+    `RUN_DATE_RE`, хелпер `rejectBadTickerDate(res, qTicker, qDate)` → 400 —
+    в GET-эндпоинтах, строящих путь из query: `/api/report`, `/api/events`,
+    `/api/indicators`, `/api/verdict` (GET). Без них тикер/дата шли в
+    `path.join` без проверки.
 
 1. **Аутентификация.** После обработки `OPTIONS` и перед всеми роутами:
    `sanitizeUid(req.headers["x-ta-user"])` → без валидного uid `403`.

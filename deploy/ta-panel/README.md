@@ -14,6 +14,12 @@ PULSE обращается к панели same-origin через прокси �
   `127.0.0.1:7102:7102`, `restart: unless-stopped`, `mem_limit: 1.2G`,
   `memswap_limit: 1.2G`, `cpus: 1.2`, bind-mount `/opt/tradingagents/data:/root/.tradingagents`
   (попадает в nightly-tar, см. M4), json-file логи 50m×2, healthcheck `/api/healthz`.
+  **Сеть — только `ta_internal`** (ИБ-фикс ТЗ-293): движок достижим исключительно
+  из контейнера бэкенда, в общей сети PULSE (`pulse_default`, postgres) его нет.
+  **Shared-secret:** env `TA_SHARED_SECRET` (общий с backend, из
+  `/opt/tradingagents/build/.env`) — движок требует заголовок `x-ta-shared` на
+  каждый запрос, без него 403 (fail closed). Без значения в .env compose не
+  поднимет стек (`:?` — защита от деплоя без секрета).
 - `patches/server.js` — ПАТЧЕННЫЙ server.js панели (мультитенантность, Задача 1б).
   Докопируется в образ поверх архивного. См. `patches/README.md`.
 - `patches/README.md` — список отличий патча (для будущих обновлений движка).
@@ -77,6 +83,21 @@ cd /opt/tradingagents/build
 docker compose ps / logs -f ta-panel / restart ta-panel
 docker stats ta-panel          # RAM: бюджет 1.2G; TEI/бэкенд в приоритете (изоляция)
 ```
+
+### ИБ-фикс (ТЗ-293): сегментация сети + shared-secret
+
+- **Сеть.** Бэкенд подключён к двум сетям: `pulse_default` (БД/Caddy) и
+  `ta_internal` (только backend ↔ ta-panel). Сеть создаётся боевым compose
+  PULSE (`name: ta_internal`), ta-panel ссылается на неё как external.
+  Порядок первого подъёма: `up -d` боевого стека (или
+  `docker network create ta_internal`) → затем `up -d` ta-panel.
+- **Shared-secret.** `TA_SHARED_SECRET` (одинаковый) в `/opt/pulse/.env` и
+  `/opt/tradingagents/build/.env` (оба chmod 600). Генерация:
+  `openssl rand -hex 32`. Патч `patches/server.js` требует заголовок
+  `x-ta-shared` на каждый запрос (кроме `OPTIONS` и `/api/healthz`);
+  прокси бэкенда ставит его из env и вырезает клиентский.
+- Smoke после деплоя: `curl -H 'X-TA-User: x' 127.0.0.1:7102/api/status` → 403;
+  с верным `x-ta-shared` → 200.
 
 - Resume-чекпоинт: прерванный рестартом прогон помечается `exitCode: "unknown"`;
   продолжение — повторным запуском с теми же тикером/датой (`--checkpoint` у CLI).

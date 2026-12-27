@@ -23,6 +23,12 @@
  *   4. LLM-ключ — только глобальный из panel_config.json (DATA_ROOT, права 600,
  *      ключ владельца). Per-user ключи из тела запроса игнорируются и в конфиг
  *      не сохраняются.
+ *   5. ИБ-фикс (TZ-293 audit): общий секрет backend→движок — каждый запрос
+ *      обязан нести заголовок `x-ta-shared` == env TA_SHARED_SECRET (его
+ *      ставит прокси PULSE, клиенту значение неизвестно). Без заголовка /
+ *      несовпадение / секрет не задан → 403 (без подробностей). Также строгая
+ *      валидация тикера/даты (TICKER_RE/RUN_DATE_RE) в GET-эндпоинтах,
+ *      строящих путь из query-параметров.
  * ───────────────────────────────────────────────────────────────────────────
  */
 const http = require("http");
@@ -66,6 +72,23 @@ function sanitizeUid(raw) {
   const uid = String(raw || "").trim();
   if (!UID_RE.test(uid) || uid.includes("..")) return null;
   return uid;
+}
+
+// ─── ИБ-фикс (TZ-293 audit): общий секрет + валидация query-параметров ──────
+// Секрет — общий для backend и движка (env TA_SHARED_SECRET, 32 байта hex,
+// chmod 600 в .env обоих стеков). Значение знает только прокси PULSE: даже
+// с подделанным X-TA-User без секрета движок отвечает 403. Секрет не задан —
+// тоже 403 (fail closed, движок недоступен до настройки env).
+const TA_SHARED_SECRET = process.env.TA_SHARED_SECRET || "";
+// Тикер/дата из query в GET-эндпоинтах идут в путь на диск — без валидации
+// возможен traversal/мусорный путь (qTicker поднимается в .toUpperCase()).
+const TICKER_RE = /^[A-Z0-9.\-^_]{1,20}$/;
+const RUN_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+/** true → ответ 400 уже отправлен (невалидный тикер/дата в query). */
+function rejectBadTickerDate(res, qTicker, qDate) {
+  if (qTicker && !TICKER_RE.test(qTicker)) { json(res, 400, { error: "bad ticker" }); return true; }
+  if (qDate && !RUN_DATE_RE.test(qDate)) { json(res, 400, { error: "bad date" }); return true; }
+  return false;
 }
 
 // --- настройки панели (глобальные: ключи LLM владельца, токен Finam) ---
@@ -1137,9 +1160,15 @@ const server = http.createServer(async (req, res) => {
     return json(res, 200, { ok: true, activeRuns, queued: runQueue.length, maxConcurrent: MAX_CONCURRENT_RUNS });
   }
 
-  // ─── Идентификация (ТЗ-293 Задача 1б, п.1): заголовок обязателен ───
+  // ─── Идентификация (ТЗ-293 Задача 1б, п.1 + ИБ-фикс shared-secret) ───
+  // Порядок: сначала общий секрет (без него даже валидный uid не проходит),
+  // затем мультитенантный uid. Оба отказа — 403 без деталей (не палить,
+  // какой именно слой не прошёл).
+  if (!TA_SHARED_SECRET || req.headers["x-ta-shared"] !== TA_SHARED_SECRET) {
+    return json(res, 403, { error: "forbidden" });
+  }
   const uid = sanitizeUid(req.headers["x-ta-user"]);
-  if (!uid) return json(res, 403, { error: "X-TA-User header required" });
+  if (!uid) return json(res, 403, { error: "forbidden" });
   const ctx = getUser(uid);
 
   if (route.startsWith("/lib/") && req.method === "GET") {
@@ -1211,8 +1240,9 @@ const server = http.createServer(async (req, res) => {
   if (route === "/api/indicators" && req.method === "GET") {
     const qTicker = (u.searchParams.get("ticker") || "").toUpperCase();
     const qDate = u.searchParams.get("date") || "";
+    if (rejectBadTickerDate(res, qTicker, qDate)) return;
     let rd;
-    if (qTicker && /^\d{4}-\d{2}-\d{2}$/.test(qDate)) rd = path.join(ctx.resultsDir, qTicker, qDate);
+    if (qTicker && RUN_DATE_RE.test(qDate)) rd = path.join(ctx.resultsDir, qTicker, qDate);
     else rd = runDir(ctx);
     const ef = rd ? path.join(rd, "events.jsonl") : null;
     const indicators = {};
@@ -1476,6 +1506,7 @@ const server = http.createServer(async (req, res) => {
   if (route === "/api/verdict" && req.method === "GET") {
     const qTicker = (u.searchParams.get("ticker") || "").toUpperCase();
     const qDate = u.searchParams.get("date") || "";
+    if (rejectBadTickerDate(res, qTicker, qDate)) return;
     const ticker = (qTicker || ctx.run.ticker || "").toUpperCase();
     const date = qDate || ctx.run.date || "";
     if (!ticker || !date) return json(res, 404, { error: "нет прогона" });
@@ -1587,8 +1618,9 @@ const server = http.createServer(async (req, res) => {
   if (route === "/api/events" && req.method === "GET") {
     const qTicker = (u.searchParams.get("ticker") || "").toUpperCase();
     const qDate = u.searchParams.get("date") || "";
+    if (rejectBadTickerDate(res, qTicker, qDate)) return;
     let rd;
-    if (qTicker && /^\d{4}-\d{2}-\d{2}$/.test(qDate)) rd = path.join(ctx.resultsDir, qTicker, qDate);
+    if (qTicker && RUN_DATE_RE.test(qDate)) rd = path.join(ctx.resultsDir, qTicker, qDate);
     else rd = runDir(ctx);
     const ef = rd ? path.join(rd, "events.jsonl") : null;
     let events = [];
@@ -1668,8 +1700,9 @@ const server = http.createServer(async (req, res) => {
     const file = path.basename(u.searchParams.get("file") || "");
     const qTicker = (u.searchParams.get("ticker") || "").toUpperCase();
     const qDate = u.searchParams.get("date") || "";
+    if (rejectBadTickerDate(res, qTicker, qDate)) return;
     let rd;
-    if (qTicker && /^\d{4}-\d{2}-\d{2}$/.test(qDate)) {
+    if (qTicker && RUN_DATE_RE.test(qDate)) {
       rd = path.join(ctx.resultsDir, qTicker, qDate, "reports"); // архивный прогон
     } else {
       rd = reportsDir(ctx); // текущий прогон

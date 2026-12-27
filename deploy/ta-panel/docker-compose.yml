@@ -24,6 +24,11 @@ services:
       TRADINGAGENTS_DIR: /opt/ta/framework
       TA_DATA_ROOT: /root/.tradingagents
       TA_MAX_CONCURRENT_RUNS: "2"
+      # ИБ-фикс (ТЗ-293): общий секрет backend→движок. Панель требует заголовок
+      # x-ta-shared == TA_SHARED_SECRET на каждый запрос (иначе 403). Значение —
+      # из .env этого каталога (/opt/tradingagents/build/.env, chmod 600), тот
+      # же, что в /opt/pulse/.env у backend. БЕЗ значения движок закрыт (403).
+      TA_SHARED_SECRET: ${TA_SHARED_SECRET:?TA_SHARED_SECRET must be set in /opt/tradingagents/build/.env}
     volumes:
       - /opt/tradingagents/data:/root/.tradingagents
     logging:
@@ -40,12 +45,13 @@ services:
       retries: 3
 
     networks:
-      - pulse_default
-      - build_default
+      - ta_internal
 
+# ИБ-фикс (ТЗ-293, сегментация): движок живёт ТОЛЬКО во внутренней сети
+# ta_internal — общей с backend. pulse_default (общая сеть PULSE, там postgres)
+# убрана: компрометация движка не должна давать доступ к БД. Создаётся вручную
+# (`docker network create ta_internal`), поэтому external — см. README.
 networks:
-  pulse_default:
+  ta_internal:
     external: true
-    name: pulse_default
-  build_default:
-    driver: bridge
+    name: ta_internal

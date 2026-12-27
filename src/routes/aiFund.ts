@@ -16,9 +16,11 @@
  *                            objectURL для скачивания отчётов). Кэш по mtime.
  *   GET /ai-fund/lib/*     — статика ТОЛЬКО из panel/public/lib (traversal-защита).
  *   GET /api/ai-fund/access — {allowed, reason:'plan'|'club', eligible_plans}.
- *   /ta-api/*              — gate + квота на POST /api/run + http-прокси
- *                            на движок (X-TA-User: userId, Authorization
- *                            движку не шлём, без буферизации, 120 с).
+ *   /ta-api/*              — gate + квота на POST /api/run + лимит 30/15 мин
+ *                            на чат (taChatLimiter, per userId) + http-прокси
+ *                            на движок (X-TA-User: userId, X-TA-Shared:
+ *                            общий секрет из env; Authorization и клиентский
+ *                            x-ta-shared вырезаем, без буферизации, 120 с).
  *
  * Движок на проде поднимается отдельно — прокси не зависит от живого 7102:
  * недоступность движка → 502 ta_engine_unavailable (юнит-тесты мокают http).
@@ -32,6 +34,7 @@ import type { AuthRequest } from '../middleware/auth';
 import { authMiddleware } from '../middleware/auth';
 import { requireAiFundGate, checkAiFundAccess, getAiFundEligiblePlans } from '../middleware/requireAiFundGate';
 import { aiFundRunQuota, decrementAiFundUsage } from '../middleware/aiFundQuota';
+import { taChatLimiter } from '../middleware/rateLimit';
 import { getUserSubscription } from '../services/subscription';
 
 // ─── Конфигурация (env, читается лениво — тесты и деплой без пересборки) ────
@@ -90,6 +93,15 @@ export function rewritePanelHtml(html: string): string {
 // ключ серверный (M2), ввод пользователю не нужен; сохранение вырезано
 // ранее (/api/settings → 403). finamToken — рабочее поле RU-департамента,
 // НЕ скрываем — только width-фикс (сверено с panel/public/index.html:420-496).
+//
+// Дизайн-ревью 2 (владелец: «в архиве слишком широкая плашка»): карточка
+// «Архив» в разметке панели лежит ВНЕ .wrap (index.html:591-593) и на десктопе
+// растягивалась на 100vw. body>.card — единственная карточка-потомок body,
+// это она. 1144px = 1140 (.wrap) + 4px: при padding 22px контент карточки
+// совпадает с колонкой .wrap (1100px). Таблицы архива и «Эффективность»
+// (8 колонок, nowrap-кнопки в ячейках) обрезались .card{overflow:hidden} —
+// даём им внутренний горизонтальный скролл. Строка провайдеров чата и поле
+// finam-токена без flex-wrap вылезали на 375px.
 export const AUTH_INJECT_STYLE = `<style>
 /* ТЗ-293 (дизайн-ревью): подгонка панели под PULSE */
 #llmChip{display:none!important}
@@ -98,7 +110,19 @@ input[type=text]:focus,input[type=password]:focus,select:focus{border-color:rgba
 #dsKeyWrap,#kimiKeyWrap,#dsKey,#kimiKey{display:none!important}
 #finamToken{width:100%!important;max-width:340px}
 #dsModel,#kimiModel{width:100%!important;max-width:430px}
-@media (max-width:640px){.wrap{padding:16px 14px 64px!important}.card{padding:16px!important}}
+/* дизайн-ревью 2: «Архив» вне .wrap → выравниваем с сеткой панели */
+body>.card{max-width:1144px;margin-left:auto;margin-right:auto}
+/* широкие таблицы — скролл внутри блока, не обрезка glass-рамкой */
+#archiveList,#perfTable{overflow-x:auto;-webkit-overflow-scrolling:touch}
+/* переносы строк, которые панель не предусмотрела */
+#chatDrawer .dhead+div{flex-wrap:wrap}
+#finamTokenWrap{flex-wrap:wrap}
+@media (max-width:640px){
+.wrap{padding:16px 14px 64px!important}
+.card{padding:16px!important}
+body>.card{padding:16px 14px!important}
+#archiveList td,#archiveList th{padding:6px 8px!important}
+}
 </style>`;
 
 // ─── Инжект авторизации (B2): fetch-обёртка + скачивание отчётов ────────────
@@ -362,15 +386,22 @@ export function proxyToEngine(
   for (const [key, value] of Object.entries(req.headers)) {
     if (value === undefined) continue;
     const k = key.toLowerCase();
-    // host/authorization/x-ta-user ставим сами; content-length пересчитаем
-    // из потока; accept-encoding вырезаем — движку отдаём identity, иначе
-    // gzip-тело ушло бы клиенту без Content-Encoding (мы его не пробрасываем).
-    if (['host', 'authorization', 'x-ta-user', 'connection', 'content-length', 'accept-encoding'].includes(k)) {
+    // host/authorization/x-ta-user ставим сами; x-ta-shared вырезаем — общий
+    // секрет знает только сервер (ИБ-фикс ТЗ-293): клиентский заголовок
+    // не должнен доходить до движка (перезапишем своим из env); content-length
+    // пересчитаем из потока; accept-encoding вырезаем — движку отдаём identity,
+    // иначе gzip-тело ушло бы клиенту без Content-Encoding (мы его не пробрасываем).
+    if (['host', 'authorization', 'x-ta-user', 'x-ta-shared', 'connection', 'content-length', 'accept-encoding'].includes(k)) {
       continue;
     }
     headers[key] = value;
   }
   headers['X-TA-User'] = userId;
+  // Общий секрет backend→движок (ИБ-фикс ТЗ-293): движок требует его на каждый
+  // запрос (иначе 403). Берём из env; если не задан — не шлём пустое/мусорное
+  // значение: движок ответит 403 → юзер увидит баннер недоступности (fail closed).
+  const taShared = process.env.TA_SHARED_SECRET;
+  if (taShared) headers['X-TA-Shared'] = taShared;
   headers['X-Forwarded-For'] = req.ip || '';
 
   const relPath = (req.originalUrl || req.url || '/').replace(/^\/ta-api/, '') || '/';
@@ -410,10 +441,11 @@ export function proxyToEngine(
   proxyReq.on('error', (err: any) => {
     refund(); // движок недоступен/таймаут — 502, квота возвращается
     if (!res.headersSent) {
+      // ИБ-фикс (ТЗ-293): без деталей ошибки — err.message палит внутреннее
+      // (ETIMEDOUT/ECONNREFUSED/хосты). Статичный текст + error-код для баннера.
       res.status(502).json({
         error: 'ta_engine_unavailable',
         message: 'Движок «ИИ хедж-фонд» недоступен. Попробуйте позже.',
-        detail: err?.code === 'ECONNREFUSED' ? undefined : err?.message,
       });
     } else {
       res.destroy();
@@ -439,6 +471,9 @@ taApiRouter.use((req: AuthRequest, res, next) => {
   if (!isRunStart(req)) return next();
   aiFundRunQuota()(req, res, next);
 });
+// ИБ-фикс (ТЗ-293): чат — LLM-расход на ключ владельца, квота прогонов его
+// не покрывает. 30 сообщений/15 мин на userId (taChatLimiter, key userId||IP).
+taApiRouter.use('/api/chat', taChatLimiter);
 taApiRouter.all('*', (req: AuthRequest, res) => {
   // refundQuota: квота инкрементирована выше (isRunStart) — вернём при не-2xx.
   proxyToEngine(req, res, req.user!.userId, undefined, { refundQuota: isRunStart(req) });

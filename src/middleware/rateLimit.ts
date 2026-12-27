@@ -127,6 +127,24 @@ export const taLimiter = rateLimit({
   validate: { trustProxy: false },
 });
 
+// ─── ТЗ-293 (ИБ-фикс): чат-допрос агентов — 30 сообщений/15 мин на юзера ────
+// Дешёвые вызовы по квоте прогонов не считаются, но LLM-сообщения чата идут
+// на счёт владельца (ключ серверный, M2) — без лимита один пользователь мог
+// сгенерировать неограниченный расход. Per-user (а не per-IP): ключ userId,
+// fallback IP. Миграция БД не нужна (in-memory бакет express-rate-limit).
+export const taChatLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,  // 15 минут
+  max: 30,                      // 30 сообщений
+  message: {
+    error: 'Слишком много сообщений в чате ИИ-фонда. Попробуйте через 15 минут.',
+    retryAfter: '15 minutes',
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => (req as Request & { user?: { userId: string } }).user?.userId || req.ip || 'unknown',
+  validate: { trustProxy: false },
+});
+
 /**
  * ТЗ-278: путь TimeMachine внутри app.use('/api/admin', ...) имеет обрезанный
  * req.path ('/timemachine/...'), поэтому проверяем originalUrl без query.
