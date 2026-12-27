@@ -1,0 +1,40 @@
+# ТЗ-293: docker-стек движка «ИИ-фонд» (TradingAgents) — отдельный контур, localhost-only.
+# Файл кладётся в /opt/tradingagents/build/ рядом с Dockerfile (см. README deploy/ta-panel).
+# Данные — bind-mount в /opt/tradingagents/data (попадает в nightly-tar, ТЗ-293 M4).
+
+services:
+  ta-panel:
+    build: .
+    image: ta-panel:0.7.1-tz293
+    container_name: ta-panel
+    # дефолт панели — 7100/127.0.0.1; без явного command проброс портов уходит в никуда.
+    # ВАЖНО: bind внутри контейнера — на 0.0.0.0: иначе node слушает только loopback
+    # контейнера и docker-proxy (публикация 127.0.0.1:7102 на хосте) не достучится
+    # (connection reset). Снаружи доступность всё равно только с хоста — публикация
+    # привязана к 127.0.0.1, движок извне недостижим (критерий 5 ТЗ-293).
+    command: ["node", "server.js", "--port", "7102", "--host", "0.0.0.0"]
+    ports:
+      - "127.0.0.1:7102:7102"
+    restart: unless-stopped
+    # бюджет RAM на хосте тесный (TEI ~3G + backend 1G) — движок ограничен жёстко
+    mem_limit: 1.2G
+    memswap_limit: 1.2G
+    cpus: 1.2
+    environment:
+      TRADINGAGENTS_DIR: /opt/ta/framework
+      TA_DATA_ROOT: /root/.tradingagents
+      TA_MAX_CONCURRENT_RUNS: "2"
+    volumes:
+      - /opt/tradingagents/data:/root/.tradingagents
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "2"
+    healthcheck:
+      # /api/healthz — неаутентифицированный эндпоинт, добавлен патчем мультитенантности
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:7102/api/healthz"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3

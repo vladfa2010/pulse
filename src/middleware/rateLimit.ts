@@ -98,10 +98,32 @@ export const apiLimiter = rateLimit({
     if (path.startsWith('/api/admin')) return true;
     // MCP имеет свой собственный лимитер (mcpLimiter, ТЗ-183 Задача 5)
     if (path === '/mcp' || path.startsWith('/mcp/')) return true;
+    // ТЗ-293: /ta-api — прокси панели TradingAgents: поллинг статуса прогона
+    // каждые 2,5 с (~24/мин) умер бы на общем лимите; у /ta-api свой
+    // лимитер (taLimiter, 600/15 мин) — монтируется до apiLimiter.
+    if (path === '/ta-api' || path.startsWith('/ta-api/')) return true;
     // Статус-страница и debug
     if (path === '/' || path === '/debug/version') return true;
     return false;
   },
+  validate: { trustProxy: false },
+});
+
+// ─── ТЗ-293: /ta-api (прокси TradingAgents) — 600/15 мин на IP ───────────────
+// Панель поллит /api/status каждые 2,5 с (~24/мин) + этапы прогона; общий
+// apiLimiter для /ta-api отключён (skip выше), иначе прогон 40+ мин упирался
+// бы в 429 на ~13-й минуте. 600/15мин = с запасом над живым поллингом,
+// устойчивый абуз (подбор/спам) всё равно упирается.
+export const taLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,  // 15 минут
+  max: 600,                     // 600 запросов
+  message: {
+    error: 'Слишком много запросов к ИИ-фонду. Попробуйте позже.',
+    retryAfter: '15 minutes',
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => req.ip || 'unknown',
   validate: { trustProxy: false },
 });
 

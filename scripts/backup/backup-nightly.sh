@@ -25,9 +25,13 @@ else
   rm -f "$DAILY_DB"
 fi
 
-# ── 2. Файлы (uploads, музыка, sfx) ─────────────────────────────────────────
+# ── 2. Файлы (uploads, музыка, sfx, данные ИИ-фонда ТЗ-293 M4) ───────────────
+# /opt/tradingagents/data — bind-mount данных движка «ИИ-фонд» (per-user каталоги,
+# panel_config.json). Второй -C: пути в архиве — uploads/…, music/…, sfx/…, data/…
 echo "$LOG_PREFIX files tar started"
-if tar -czf "$DAILY_FILES" -C /opt/pulse uploads music sfx 2>/tmp/tar.err; then
+TA_DATA_TAR=()
+[ -d /opt/tradingagents/data ] && TA_DATA_TAR=(-C /opt/tradingagents data)
+if tar -czf "$DAILY_FILES" -C /opt/pulse uploads music sfx "${TA_DATA_TAR[@]}" 2>/tmp/tar.err; then
   SIZE=$(du -h "$DAILY_FILES" | cut -f1)
   echo "$LOG_PREFIX files OK: $DAILY_FILES ($SIZE)"
 else

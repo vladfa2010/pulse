@@ -85,7 +85,9 @@ import { bootstrapStorage } from './services/storage/driver'; // ТЗ-100 v15: L
 import { startVirusScanSweeper } from './services/education/virusScan'; // ТЗ-102 v2: sweeper перескана pending_scan
 import { initEducationSeoBootHeal } from './services/education/seoRebuild'; // ТЗ-164: heal пропавших SEO-файлов после ручной заливки dist
 import { mediaGuard } from './services/storage/media';       // ТЗ-100 v15: отдача файлов /media
-import { apiLimiter, authLimiter, webhookLimiter, forgotPasswordLimiter, passwordResetFlowLimiter, promoValidateLimiter, adminLimiter, timemachineLimiter, checkRateLimit, ogRenderLimiter } from './middleware/rateLimit';
+import { aiFundSpaRouter, taApiRouter, aiFundAccessRouter } from './routes/aiFund'; // ТЗ-293: «ИИ хедж-фонд» (TradingAgents) — SPA + прокси движка
+import { requireAiFundGate } from './middleware/requireAiFundGate'; // ТЗ-293: gate ai_fund ИЛИ клуб
+import { apiLimiter, authLimiter, webhookLimiter, forgotPasswordLimiter, passwordResetFlowLimiter, promoValidateLimiter, adminLimiter, timemachineLimiter, checkRateLimit, ogRenderLimiter, taLimiter } from './middleware/rateLimit';
 import { startCron, startHeatmapFreezeCron, startClusteringCron, startTopicsNamingCron, startTagWeeklySummaryCron, startTagFactoryCron, startEducationMatchCron, startAnalyzeNewsCron, startKnowledgeGraphCron, startMcpCron, startViralityCron, startSourceStatsCron, startMcpSecurityCron, startClubAuditCron, startLessonReviewCron, startLessonTodoRemindersCron, startProactiveCron } from './services/cron';   // startCron (RSS) отключен (TZ_REMOVE_DUPLICATE_RSS_CRON); heatmap freeze — TZ-49; clustering — ТЗ-92 (флаг CLUSTERING_ENABLED); topics naming — ТЗ-115 (флаг TOPICS_ENABLED); tag weekly summary — TZ-283 (флаг TAG_WEEKLY_SUMMARY_ENABLED); tag factory — TZ-286 (флаг TAG_FACTORY_ENABLED); education match catch-up — ТЗ-103 (флаг EDUCATION_MATCH_ENABLED); analyze news — ТЗ-150 задача 7 (без флага); knowledge graph — ТЗ-107 v3 (флаг EDUCATION_GRAPH_ENABLED); MCP-обслуживание — ТЗ-183 Задача 5; virality analytics — ТЗ-185; source stats daily — ТЗ-186; MCP security daily — ТЗ-190; club access audit — TZ-197-club; lesson todo reminders — ТЗ-251
 import { mountMcp } from './mcp/index'; // ТЗ-183 Задача 1: транспорт /mcp (streamable HTTP, токены)
 import { startTagFactoryBackfillFlush } from './services/tagFactory'; // TZ-288: батч-дренаж ретроскана фабрики (паттерн start*Cron, isShuttingDown инъекцией)
@@ -179,6 +181,9 @@ app.use(express.json({
   type: (req) => {
     const p = (req.url || '').split('?')[0];
     if (p === '/mcp' || p.startsWith('/mcp/')) return false;
+    // ТЗ-293: /ta-api проксируется raw-потоком на движок (pipe) — парсить
+    // JSON-здесь нельзя: body-parser съел бы поток до прокси.
+    if (p === '/ta-api' || p.startsWith('/ta-api/')) return false;
     const ct = req.headers['content-type'] || '';
     return typeof ct === 'string' && ct.includes('json');
   },
@@ -264,6 +269,17 @@ app.use((req, res, next) => {
 // статика обложек/материалов не должна съедать общий лимит API.
 // Подпись (signed URL) проверяется внутри mediaGuard.
 app.use('/media', mediaGuard);
+
+// ТЗ-293: «ИИ хедж-фонд» (TradingAgents) — SPA-панель и прокси движка
+// (127.0.0.1:7102, localhost-only). Монтируется ДО apiLimiter: у /ta-api
+// свой лимитер (taLimiter) — поллинг статуса прогона каждые 2,5 с иначе
+// съел бы общий лимит (ТЗ-293 §5 п.4). Гостю /ai-fund отдаёт апселл-HTML,
+// /ta-api — 401/403 (requireAiFundGate внутри роутеров).
+app.use('/ai-fund', requireAiFundGate({ html: true }), aiFundSpaRouter);
+app.use('/ta-api', taLimiter, taApiRouter);
+
+// ТЗ-293 Задача 2: статус доступа для бейджа в меню фронта (authMiddleware внутри).
+app.use('/api/ai-fund', aiFundAccessRouter);
 
 // ТЗ-186: единый guard на префикс /debug — подключён раньше всех /debug*
 // маршрутов (до первого app.get('/debug...')). Публичны только /debug/mcp и
@@ -4826,15 +4842,21 @@ async function start() {
         ? `INSERT OR IGNORE INTO features_registry (id, label, description) VALUES ('factcheck', 'Fact-Check', 'Проверка новостей фактчекингом')`
         : `INSERT INTO features_registry (id, label, description, integration_status) VALUES ('factcheck', 'Fact-Check', 'Проверка новостей фактчекингом', 'integrated') ON CONFLICT (id) DO NOTHING`,
       name: 'features_registry_factcheck' },
-    // ТЗ-280: флаг ai_fund — доступ к терминалу «ИИ хедж-фонд» (только premium/club)
+    // ТЗ-280: флаг ai_fund — доступ к «ИИ хедж-фонду»; ТЗ-293 (27.12):
+    // контур переиспользован под TradingAgents, флаг даём premium/club/pro
     { sql: USE_SQLITE
-        ? `INSERT OR IGNORE INTO features_registry (id, label, description) VALUES ('ai_fund', 'ИИ хедж-фонд', 'Доступ к терминалу ИИ хедж-фонда')`
-        : `INSERT INTO features_registry (id, label, description, integration_status) VALUES ('ai_fund', 'ИИ хедж-фонд', 'Доступ к терминалу ИИ хедж-фонда', 'integrated') ON CONFLICT (id) DO NOTHING`,
+        ? `INSERT OR IGNORE INTO features_registry (id, label, description) VALUES ('ai_fund', 'ИИ-фонд', 'Доступ к «ИИ хедж-фонду» (мульти-агентный анализ тикеров TradingAgents)')`
+        : `INSERT INTO features_registry (id, label, description, integration_status) VALUES ('ai_fund', 'ИИ-фонд', 'Доступ к «ИИ хедж-фонду» (мульти-агентный анализ тикеров TradingAgents)', 'integrated') ON CONFLICT (id) DO UPDATE SET label = EXCLUDED.label, description = EXCLUDED.description, is_active = TRUE`,
       name: 'features_registry_ai_fund' },
     { sql: USE_SQLITE
-        ? `UPDATE subscription_plans SET features = json_set(features, '$.ai_fund', json('true')), updated_at = datetime('now') WHERE id IN ('premium', 'club') AND json_extract(features, '$.ai_fund') IS NULL`
-        : `UPDATE subscription_plans SET features = features || '{"ai_fund":true}'::jsonb, updated_at = ${_SQL_NOW} WHERE id IN ('premium', 'club') AND features->>'ai_fund' IS NULL`,
+        ? `UPDATE subscription_plans SET features = json_set(features, '$.ai_fund', json('true')), updated_at = datetime('now') WHERE id IN ('premium', 'club', 'pro') AND json_extract(features, '$.ai_fund') IS NULL`
+        : `UPDATE subscription_plans SET features = features || '{"ai_fund":true}'::jsonb, updated_at = ${_SQL_NOW} WHERE id IN ('premium', 'club', 'pro') AND features->>'ai_fund' IS NULL`,
       name: 'subscription_plans_ai_fund' },
+    // ТЗ-293 (Задача 1в): дневные квоты прогонов. Источник истины для
+    // свежих установок — src/migrations/ai_fund_v1.sql (PG); здесь — та же
+    // таблица для SQLite-режима и баз, где миграцию ещё накатили вручную.
+    { sql: `CREATE TABLE IF NOT EXISTS ai_fund_usage (user_id ${USE_SQLITE ? 'TEXT' : 'UUID'} NOT NULL REFERENCES users(id) ON DELETE CASCADE, day ${USE_SQLITE ? 'TEXT' : 'DATE'} NOT NULL, runs INTEGER NOT NULL DEFAULT 0, updated_at TIMESTAMP DEFAULT ${_SQL_NOW}, PRIMARY KEY (user_id, day))`, name: 'ai_fund_usage_v1' },
+    { sql: `CREATE INDEX IF NOT EXISTS idx_ai_fund_usage_day ON ai_fund_usage(day)`, name: 'idx_ai_fund_usage_day' },
     // ТЗ-284 (market-map): фича-флаг монстров стакана — только premium/club
     { sql: USE_SQLITE
         ? `INSERT OR IGNORE INTO features_registry (id, label, description) VALUES ('l2monsters', 'Монстры стакана L2', 'Монстры стакана на странице «Где активность»')`

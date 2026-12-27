@@ -1,0 +1,391 @@
+/**
+ * =============================================================================
+ * PULSE — AI-Fund Routes (ТЗ-293, Задачи 2/4/5)
+ * =============================================================================
+ *
+ * Same-origin интеграция Node-панели TradingAgents (движок — отдельный
+ * docker-стек, 127.0.0.1:7102, localhost-only, снаружи недостижим):
+ *
+ *   GET /ai-fund           — SPA панели (gate, html-апселл): index.html с
+ *                            rewrite-мапой (три кавычки) "/api/→"/ta-api/",
+ *                            `/api/→`/ta-api/`, '/api/→'/ta-api/' и аналогично
+ *                            /lib/ → /ai-fund/lib/ + инжект авторизации перед
+ *                            </head> (обёртка window.fetch с Bearer
+ *                            localStorage.pulse_token, перехват window.open и
+ *                            кликов по a[href^="/ta-api/"] → fetch(blob)+
+ *                            objectURL для скачивания отчётов). Кэш по mtime.
+ *   GET /ai-fund/lib/*     — статика ТОЛЬКО из panel/public/lib (traversal-защита).
+ *   GET /api/ai-fund/access — {allowed, reason:'plan'|'club', eligible_plans}.
+ *   /ta-api/*              — gate + квота на POST /api/run + http-прокси
+ *                            на движок (X-TA-User: userId, Authorization
+ *                            движку не шлём, без буферизации, 120 с).
+ *
+ * Движок на проде поднимается отдельно — прокси не зависит от живого 7102:
+ * недоступность движка → 502 ta_engine_unavailable (юнит-тесты мокают http).
+ */
+
+import { Router, Request, Response } from 'express';
+import http from 'http';
+import fs from 'fs';
+import path from 'path';
+import type { AuthRequest } from '../middleware/auth';
+import { authMiddleware } from '../middleware/auth';
+import { requireAiFundGate, checkAiFundAccess, getAiFundEligiblePlans } from '../middleware/requireAiFundGate';
+import { aiFundRunQuota } from '../middleware/aiFundQuota';
+
+// ─── Конфигурация (env, читается лениво — тесты и деплой без пересборки) ────
+export function getPanelPublicDir(): string {
+  return process.env.TA_PANEL_PUBLIC_DIR || '/opt/tradingagents/build/panel/public';
+}
+export function getTaEngineUrl(): string {
+  return process.env.TA_ENGINE_URL || 'http://127.0.0.1:7102';
+}
+
+// ─── Rewrite-мапа (Задача 4 п.1, B4): все три кавычки × (/api/, /lib/) ───────
+// Критерий приёмки 8: grep -c '["'`]/api/' на отданном HTML = 0.
+// Плюс дизайн-ревью ТЗ-293 (всё строково — index.html панели НЕ правим):
+//   - очередь «pending» (Задача 1б: глобальный семафор движка) — статус,
+//     блокировка startBtn и видимость stopBtn;
+//   - дружелюбная квота (Задача 1в): message прокси вместо сырого error;
+//   - ребрендинг шапки под PULSE.
+// Строки-мишени сверены с panel/public/index.html (архив/сервер, строки
+// 405/406/1629/1652/1859/1894/1896).
+const REWRITE_MAP: Array<[string, string]> = [
+  // Пути API и статики — три кавычки
+  ['"/api/', '"/ta-api/'],
+  ['`/api/', '`/ta-api/'],
+  ["'/api/", "'/ta-api/"],
+  ['"/lib/', '"/ai-fund/lib/'],
+  ['`/lib/', '`/ai-fund/lib/'],
+  ["'/lib/", "'/ai-fund/lib/"],
+  // 1б: статус «в очереди» — без маппинга панель рисовала бы undefined
+  ['idle: "ожидание" }[st.state]',
+   'pending: \'<span style="color:var(--amber)">в очереди\' + (st.queuePosition ? " · позиция " + st.queuePosition : "") + "</span>", idle: "ожидание" }[st.state]'],
+  // 1б: кнопки — queued-прогон нельзя запустить повторно, стоп доступен
+  ['$("startBtn").disabled = st.state === "running";',
+   '$("startBtn").disabled = st.state === "running" || st.state === "pending";'],
+  ['$("stopBtn").style.display = st.state === "running" ? "" : "none";',
+   '$("stopBtn").style.display = st.state === "running" || st.state === "pending" ? "" : "none";'],
+  // 1в: прокси отдаёт message по-русски (оба вхождения: run и backtest)
+  ['if (j.error) { alert(j.error); return; }',
+   'if (j.error) { alert(j.message || j.error); return; }'],
+  // Ребрендинг шапки под PULSE
+  ['<h1><span class="grad">TradingAgents</span> Panel</h1>',
+   '<h1><span class="grad">ИИ хедж-фонд</span> <a class="btnlink" href="/" style="font-size:13px;vertical-align:middle;margin-left:10px;">← в PULSE</a></h1>'],
+  ['Мультиагентный анализ рынка · 5 этапов · локальные и облачные модели',
+   'Мультиагентный анализ тикеров · 5 этапов · PULSE'],
+];
+
+export function rewritePanelHtml(html: string): string {
+  let out = html;
+  for (const [from, to] of REWRITE_MAP) {
+    out = out.split(from).join(to);
+  }
+  return out;
+}
+
+// ─── CSS-оверрайд (дизайн-ревью): панель в фирменный стиль PULSE ────────────
+export const AUTH_INJECT_STYLE = `<style>
+/* ТЗ-293 (дизайн-ревью): подгонка панели под PULSE */
+#llmChip{display:none!important}
+:root{--line:rgba(255,255,255,.08)!important}
+input:focus,select:focus{border-color:rgba(0,212,255,.55)!important;box-shadow:0 0 0 3px rgba(0,212,255,.14)!important;outline:none!important}
+#dsKey,#kimiKey,#finamToken{width:100%!important;max-width:340px}
+#dsModel,#kimiModel{width:100%!important;max-width:430px}
+@media (max-width:640px){.wrap{padding:16px 14px 64px!important}.card{padding:16px!important}}
+</style>`;
+
+// ─── Инжект авторизации (B2): fetch-обёртка + скачивание отчётов ────────────
+// Перед </head> — CSS-оверрайд (AUTH_INJECT_STYLE) + этот скрипт. Без nonce:
+// CSP пока report-only (ТЗ-188); при enforce-фазе нужен nonce/хэш —
+// зависимость зафиксирована в ТЗ-293 §8.
+export const AUTH_INJECT_SCRIPT = `<script>
+(function () {
+  var token = null;
+  try { token = window.localStorage.getItem('pulse_token'); } catch (e) {}
+
+  // 0) Баннер «движок недоступен»: прокси отдаёт 502
+  //    {error:'ta_engine_unavailable'} — панель иначе рисовала бы ложный статус.
+  var taBannerShown = false;
+  function taShowEngineBanner() {
+    if (taBannerShown || document.getElementById('taEngineBanner')) return;
+    taBannerShown = true;
+    var d = document.createElement('div');
+    d.id = 'taEngineBanner';
+    d.setAttribute('role', 'alert');
+    d.style.cssText = 'position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:99999;max-width:92vw;padding:12px 18px;border-radius:12px;background:rgba(20,14,6,.95);border:1px solid rgba(249,115,22,.5);color:#fff;font:14px/1.5 system-ui,-apple-system,sans-serif;display:flex;gap:14px;align-items:center;box-shadow:0 8px 30px rgba(0,0,0,.5)';
+    d.innerHTML = '<span>Движок «ИИ хедж-фонд» временно недоступен — попробуйте позже.</span><a href="/" style="color:#00D4FF;white-space:nowrap">← в PULSE</a>';
+    document.body.appendChild(d);
+  }
+  function taWatch502(promise) {
+    return promise.then(function (r) {
+      if (r && r.status === 502) {
+        try {
+          r.clone().json().then(function (j) {
+            if (j && j.error === 'ta_engine_unavailable') taShowEngineBanner();
+          }).catch(function () {});
+        } catch (e) {}
+      }
+      return r;
+    });
+  }
+
+  // 1) Bearer к same-origin /ta-api/* (+ баннер при лежачем движке)
+  var origFetch = window.fetch;
+  window.fetch = function (input, init) {
+    try {
+      var url = typeof input === 'string' ? input : String((input && input.url) || '');
+      var sameOrigin = false;
+      var pathname = '';
+      if (url.charAt(0) === '/') { sameOrigin = true; pathname = url; }
+      else {
+        try {
+          var u = new URL(url, window.location.href);
+          sameOrigin = u.origin === window.location.origin;
+          pathname = u.pathname + u.search;
+        } catch (e) {}
+      }
+      if (sameOrigin && pathname.indexOf('/ta-api/') === 0 && token) {
+        init = init || {};
+        var baseHeaders = init.headers || (typeof input !== 'string' ? input.headers : undefined);
+        var headers = new Headers(baseHeaders || {});
+        if (!headers.has('Authorization')) headers.set('Authorization', 'Bearer ' + token);
+        init.headers = headers;
+        if (typeof input !== 'string') input = new Request(input, init);
+      }
+    } catch (e) {}
+    return taWatch502(origFetch.call(this, input, init));
+  };
+
+  // 2) Скачивание отчётов: отчёты открываются голыми ссылками (window.open /
+  // <a href="/ta-api/...">) — токен в URL положить нельзя, качаем через
+  // fetch(blob) + objectURL с тем же именем файла из Content-Disposition.
+  function taDownload(url) {
+    var headers = token ? { Authorization: 'Bearer ' + token } : {};
+    origFetch.call(window, url, { headers: headers })
+      .then(function (r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        var cd = r.headers.get('Content-Disposition') || '';
+        var m = /filename\\*?=(?:UTF-8''|")?([^";]+)/i.exec(cd);
+        var name = m ? decodeURIComponent(m[1].replace(/"$/, '')) : 'report';
+        return r.blob().then(function (b) { return { blob: b, name: name }; });
+      })
+      .then(function (x) {
+        var a = document.createElement('a');
+        a.href = URL.createObjectURL(x.blob);
+        a.download = x.name;
+        document.body.appendChild(a);
+        a.click();
+        setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 5000);
+      })
+      .catch(function () { window.location.href = url; });
+  }
+
+  var origOpen = window.open;
+  window.open = function (url, target, features) {
+    if (typeof url === 'string' && url.indexOf('/ta-api/') === 0) {
+      taDownload(url);
+      return null;
+    }
+    return origOpen.apply(this, arguments);
+  };
+  document.addEventListener('click', function (e) {
+    var a = e.target && e.target.closest ? e.target.closest('a[href^="/ta-api/"]') : null;
+    if (!a) return;
+    e.preventDefault();
+    taDownload(a.getAttribute('href'));
+  }, true);
+})();
+</script>`;
+
+export function injectAuthScript(html: string): string {
+  return html.replace(/<\/head>/i, `${AUTH_INJECT_STYLE}${AUTH_INJECT_SCRIPT}</head>`);
+}
+
+// ─── SPA: кэш index.html по mtime ───────────────────────────────────────────
+let spaCache: { mtimeMs: number; html: string } | null = null;
+
+export async function loadSpaHtml(): Promise<string> {
+  const indexPath = path.join(getPanelPublicDir(), 'index.html');
+  const stat = await fs.promises.stat(indexPath);
+  if (!spaCache || spaCache.mtimeMs !== stat.mtimeMs) {
+    const raw = await fs.promises.readFile(indexPath, 'utf-8');
+    spaCache = { mtimeMs: stat.mtimeMs, html: injectAuthScript(rewritePanelHtml(raw)) };
+  }
+  return spaCache.html;
+}
+
+// ─── Роутер /ai-fund (gate монтируется снаружи с html:true) ─────────────────
+export const aiFundSpaRouter = Router();
+
+aiFundSpaRouter.get('/', async (_req, res) => {
+  try {
+    const html = await loadSpaHtml();
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.send(html);
+  } catch (err: any) {
+    console.error('[AI-FUND] panel index.html unavailable:', err?.message);
+    res.status(503).send(
+      '<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8"><title>PULSE</title></head>' +
+        '<body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;' +
+        'background:#060606;color:#fff;font-family:system-ui,sans-serif">' +
+        '<div style="text-align:center;max-width:480px;padding:24px">' +
+        '<h1 style="font-size:22px">Сервис временно недоступен</h1>' +
+        '<p style="color:rgba(255,255,255,.7)">Панель «ИИ хедж-фонд» ещё запускается. Попробуйте обновить страницу через минуту.</p>' +
+        '<a href="/" style="color:#00D4FF">На главную</a></div></body></html>'
+    );
+  }
+});
+
+// Статика ТОЛЬКО из panel/public/lib — traversal (.., %2e, абсолютные пути)
+// отсекается сверкой с корнем каталога.
+aiFundSpaRouter.get('/lib/*', (req, res) => {
+  const rel = String((req.params as any)[0] || '');
+  const root = path.resolve(getPanelPublicDir(), 'lib');
+  let filePath: string;
+  try {
+    filePath = path.resolve(root, decodeURIComponent(rel));
+  } catch {
+    res.status(400).json({ error: 'bad_path' });
+    return;
+  }
+  if (filePath !== root && !filePath.startsWith(root + path.sep)) {
+    res.status(403).json({ error: 'forbidden' });
+    return;
+  }
+  fs.stat(filePath, (err, stat) => {
+    if (err || !stat.isFile()) {
+      res.status(404).json({ error: 'not_found' });
+      return;
+    }
+    const ext = path.extname(filePath).toLowerCase();
+    const mime: Record<string, string> = {
+      '.js': 'application/javascript; charset=utf-8',
+      '.mjs': 'application/javascript; charset=utf-8',
+      '.css': 'text/css; charset=utf-8',
+      '.map': 'application/json',
+      '.json': 'application/json',
+      '.png': 'image/png',
+      '.svg': 'image/svg+xml',
+      '.ico': 'image/x-icon',
+      '.woff': 'font/woff',
+      '.woff2': 'font/woff2',
+      '.html': 'text/html; charset=utf-8',
+    };
+    if (mime[ext]) res.setHeader('Content-Type', mime[ext]);
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    fs.createReadStream(filePath).pipe(res);
+  });
+});
+
+// ─── GET /api/ai-fund/access (authMiddleware — гостю 401, тихо на фронте) ───
+export const aiFundAccessRouter = Router();
+
+aiFundAccessRouter.get('/access', authMiddleware, async (req: AuthRequest, res) => {
+  const access = await checkAiFundAccess(req.user!.userId);
+  res.json({
+    allowed: access.allowed,
+    reason: access.reason,
+    eligible_plans: access.allowed ? undefined : (await getAiFundEligiblePlans()).map((p) => p.id),
+  });
+});
+
+// ─── Прокси /ta-api → движок (http.request pipe, без зависимостей) ──────────
+export interface TaProxyResult {
+  statusCode: number;
+  headers: Record<string, string | string[] | undefined>;
+}
+
+/**
+ * Проксирует запрос на движок. req — непрочитанный поток (body-parser
+ * для /ta-api отключён в index.ts), поэтому body идёт raw- pipe'ом.
+ * Пробрасываются: статус, Content-Type, Content-Disposition, Content-Length.
+ * Буферизация запрещена (X-Accel-Buffering: no); таймаут 120 с.
+ */
+export function proxyToEngine(
+  req: Request,
+  res: Response,
+  userId: string,
+  engineUrl: string = getTaEngineUrl()
+): void {
+  let target: URL;
+  try {
+    target = new URL(engineUrl);
+  } catch {
+    res.status(502).json({ error: 'ta_engine_misconfigured' });
+    return;
+  }
+
+  const headers: Record<string, string | string[]> = {};
+  for (const [key, value] of Object.entries(req.headers)) {
+    if (value === undefined) continue;
+    const k = key.toLowerCase();
+    // host/authorization/x-ta-user ставим сами; content-length пересчитаем
+    // из потока; accept-encoding вырезаем — движку отдаём identity, иначе
+    // gzip-тело ушло бы клиенту без Content-Encoding (мы его не пробрасываем).
+    if (['host', 'authorization', 'x-ta-user', 'connection', 'content-length', 'accept-encoding'].includes(k)) {
+      continue;
+    }
+    headers[key] = value;
+  }
+  headers['X-TA-User'] = userId;
+  headers['X-Forwarded-For'] = req.ip || '';
+
+  const relPath = (req.originalUrl || req.url || '/').replace(/^\/ta-api/, '') || '/';
+  const proxyReq = http.request(
+    {
+      hostname: target.hostname,
+      port: target.port || (target.protocol === 'https:' ? 443 : 80),
+      path: relPath,
+      method: req.method,
+      headers,
+      timeout: 120 * 1000,
+    },
+    (proxyRes) => {
+      const code = proxyRes.statusCode || 502;
+      res.status(code);
+      const h = proxyRes.headers;
+      if (h['content-type']) res.setHeader('Content-Type', h['content-type']);
+      if (h['content-disposition']) res.setHeader('Content-Disposition', h['content-disposition']);
+      if (h['content-length']) res.setHeader('Content-Length', h['content-length']);
+      res.setHeader('X-Accel-Buffering', 'no');
+      proxyRes.pipe(res);
+    }
+  );
+
+  proxyReq.on('timeout', () => {
+    proxyReq.destroy(new Error('ta_engine_timeout'));
+  });
+  proxyReq.on('error', (err: any) => {
+    if (!res.headersSent) {
+      res.status(502).json({
+        error: 'ta_engine_unavailable',
+        message: 'Движок «ИИ хедж-фонд» недоступен. Попробуйте позже.',
+        detail: err?.code === 'ECONNREFUSED' ? undefined : err?.message,
+      });
+    } else {
+      res.destroy();
+    }
+  });
+
+  req.pipe(proxyReq);
+}
+
+// Пути старта полного прогона — на них квота (ТЗ-293 §2в п.5: чат/drawer не
+// считаются). Запуск со средним/глубоким бэктестом — тот же POST /api/run.
+function isRunStart(req: Request): boolean {
+  return req.method === 'POST' && req.path === '/api/run';
+}
+
+// ─── Роутер /ta-api (gate json + taLimiter монтируются снаружи) ─────────────
+export const taApiRouter = Router();
+
+taApiRouter.use(requireAiFundGate());
+taApiRouter.use((req: AuthRequest, res, next) => {
+  if (!isRunStart(req)) return next();
+  aiFundRunQuota()(req, res, next);
+});
+taApiRouter.all('*', (req: AuthRequest, res) => {
+  proxyToEngine(req, res, req.user!.userId);
+});

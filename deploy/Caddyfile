@@ -92,6 +92,17 @@
 	rewrite @og_vkshare /api/education/og/{http.request.uri.path.1}
 	rewrite @og_viber /api/education/og/{http.request.uri.path.1}
 
+	# ТЗ-293: «ИИ хедж-фонд» (TradingAgents) — SPA и прокси движка отдаёт
+	# бэкенд (gate + квоты + rewrite-мапа + инжект авторизации). Без этих
+	# блоков Caddy отдавал бы React-шелл вместо панели (прецедент /mcp).
+	handle /ai-fund* {
+		reverse_proxy backend:3001
+	}
+
+	handle /ta-api* {
+		reverse_proxy backend:3001
+	}
+
 	handle /api/* {
 		reverse_proxy backend:3001
 	}
