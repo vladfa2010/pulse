@@ -1482,13 +1482,25 @@ router.post('/tags/:tagId/enrich', adminMiddleware, async (req, res) => {
 
     const finalType = TAG_TYPES.includes(enrichment.tag_type) ? enrichment.tag_type : tag.tag_type;
 
+    // Мержим, а не затираем: enriched_data хранит служебные маркеры, которые
+    // LLM-ответ не знает — _auto (признак автотега, sources, hidden) и
+    // _backfill (состояние ретроскана ТЗ-288). Full overwrite стирал их:
+    // тег выпадал из списка автотегов, auto-hide отвечал 400, ретроскан
+    // уходил в полную глубину вместо 180-дневного среза. По образцу PUT-роута.
+    let currentEnriched: any = tag.enriched_data;
+    if (typeof currentEnriched === 'string') {
+      try { currentEnriched = JSON.parse(currentEnriched); } catch { currentEnriched = {}; }
+    }
+    if (!currentEnriched || typeof currentEnriched !== 'object') currentEnriched = {};
+    const mergedEnriched = { ...currentEnriched, ...enrichment };
+
     await query(
       `UPDATE user_defined_tags
        SET enriched_data = $1,
            keywords = $2,
            tag_type = $3
        WHERE tag_id = $4`,
-      [JSON.stringify(enrichment), allKeywords, finalType, tagId]
+      [JSON.stringify(mergedEnriched), allKeywords, finalType, tagId]
     );
 
     invalidateUserTagsCache();
