@@ -63,13 +63,71 @@ export interface AuthRequest extends Request {
   user?: { userId: string; email: string };
 }
 
-// Извлечь сырой JWT из Authorization: Bearer или ?token= (SSE).
-// Общий хелпер authMiddleware и optionalAuth (ТЗ-64) — чтобы правка
-// извлечения в одном месте не разъезжалась во втором.
+// ─── Токен: источники и cookie-helpers (ТЗ-293, блокер архитектора) ─────────
+// Браузерная навигация на /ai-fund не несёт Authorization (токен живёт в
+// localStorage SPA) — premium видел гостевой апселл. Третий источник токена:
+// cookie pulse_token, которую ставит login/register. Приоритет источников:
+// Authorization: Bearer → ?token= (SSE) → cookie.
+//
+// CSRF-анализ (зафиксировано по ревизии архитектора):
+//   - Cookie SameSite=Lax: на cross-site POST/PUT/DELETE кука НЕ прикрепляется
+//     браузером → state-changing запросы через куку с чужого сайта невозможны.
+//   - Lax допускает куку на top-level GET-навигацию — это и есть цель
+//     (/ai-fund, /ta-api GET-поллинг с same-origin fetch: кука same-site).
+//   - Все изменяющие вызовы /ta-api требуют Authorization-заголовок (fetch-
+//     обёртка панели), приоритет которого ВЫШЕ cookie — подделать запрос,
+//     «усилив» его кукой, нельзя: валидная кука ≠ расширение прав (та же
+//     сессия, что и Bearer).
+//   - Same-site CSRF (вредоносная страница на нашем origin) не даёт ничего
+//     сверх того, что уже доступно самому origin'у.
+// Secure не ставим: TLS терминирует Caddy, а Secure ломал бы http-dev
+// (localhost/Render-промежутки). HttpOnly НЕ ставим: SPA читает localStorage.
+export const PULSE_TOKEN_COOKIE = 'pulse_token';
+export const SESSION_COOKIE_MAX_AGE_S = 7 * 24 * 3600; // срок JWT сессии (7d)
+
+export function setPulseTokenCookie(res: Response, token: string): void {
+  res.setHeader(
+    'Set-Cookie',
+    `${PULSE_TOKEN_COOKIE}=${encodeURIComponent(token)}; Path=/; SameSite=Lax; Max-Age=${SESSION_COOKIE_MAX_AGE_S}`
+  );
+}
+
+export function clearPulseTokenCookie(res: Response): void {
+  res.setHeader(
+    'Set-Cookie',
+    `${PULSE_TOKEN_COOKIE}=; Path=/; SameSite=Lax; Max-Age=0`
+  );
+}
+
+/** Мини-парсер cookie без зависимостей: значение конкретного ключа. */
+export function extractTokenFromCookie(req: Request): string | undefined {
+  const raw = req.headers.cookie;
+  if (!raw || typeof raw !== 'string') return undefined;
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx < 0) continue;
+    if (part.slice(0, idx).trim() === PULSE_TOKEN_COOKIE) {
+      const value = part.slice(idx + 1).trim();
+      if (!value) return undefined;
+      try {
+        return decodeURIComponent(value) || undefined;
+      } catch {
+        return value;
+      }
+    }
+  }
+  return undefined;
+}
+
+// Извлечь сырой JWT из Authorization: Bearer, ?token= (SSE) или cookie.
+// Общий хелпер authMiddleware и optionalAuth — правка извлечения в одном
+// месте не разъезжалась во втором.
 export function extractToken(req: Request): string | undefined {
   const authHeader = req.headers.authorization;
   const queryToken = typeof req.query?.token === 'string' ? req.query.token : undefined;
-  return authHeader ? authHeader.replace('Bearer ', '') : queryToken;
+  if (authHeader) return authHeader.replace('Bearer ', '');
+  if (queryToken) return queryToken;
+  return extractTokenFromCookie(req);
 }
 
 /**

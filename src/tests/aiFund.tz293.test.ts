@@ -709,6 +709,46 @@ async function main() {
     check('mount: Bearer /ta-api → authMiddleware ставит req.user и пускает',
       taAuthed.user?.userId === 'u-premium', taAuthed.user);
 
+    // Cookie-аутентификация (блокер архитектора, раунд 2): навигация без
+    // Authorization — токен идёт из cookie pulse_token.
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const authTs = require('../middleware/auth');
+    const cookieReq = await passThrough(optionalAuth, {
+      headers: { cookie: `other=1; pulse_token=${encodeURIComponent(token)}` },
+      query: {},
+    });
+    const cookieGate = await runMiddleware(gateMod.requireAiFundGate({ html: true }), cookieReq);
+    check('cookie: запрос с Cookie pulse_token (без заголовка) доходит до gate как пользователь',
+      cookieReq.user?.userId === 'u-premium' && cookieGate.nexted === true,
+      { user: cookieReq.user, gate: { status: cookieGate.statusCode, nexted: cookieGate.nexted } });
+
+    const bothTok = authTs.extractToken({
+      headers: { authorization: 'Bearer header-token', cookie: 'pulse_token=cookie-token' },
+      query: {},
+    });
+    check('cookie: приоритет Authorization выше cookie', bothTok === 'header-token', bothTok);
+    const queryTok = authTs.extractToken({
+      headers: { cookie: 'pulse_token=cookie-token' },
+      query: { token: 'query-token' },
+    });
+    check('cookie: приоритет ?token= выше cookie', queryTok === 'query-token', queryTok);
+    const noTok = authTs.extractToken({ headers: { cookie: 'other=1; session=abc' }, query: {} });
+    check('cookie: без pulse_token → undefined (чужие cookie игнорируются)',
+      noTok === undefined, noTok);
+
+    const cookieRes: any = { headers: {} as Record<string, string>, setHeader(k: string, v: string) { cookieRes.headers[k.toLowerCase()] = v; } };
+    authTs.setPulseTokenCookie(cookieRes, 'jwt.token.here');
+    check('cookie: Set-Cookie на выдаче (Path=/, SameSite=Lax, Max-Age=7д, без Secure/HttpOnly)',
+      cookieRes.headers['set-cookie'].includes('pulse_token=jwt.token.here') &&
+      cookieRes.headers['set-cookie'].includes('Path=/') &&
+      cookieRes.headers['set-cookie'].includes('SameSite=Lax') &&
+      cookieRes.headers['set-cookie'].includes('Max-Age=604800') &&
+      !cookieRes.headers['set-cookie'].includes('Secure') &&
+      !cookieRes.headers['set-cookie'].includes('HttpOnly'),
+      cookieRes.headers['set-cookie']);
+    authTs.clearPulseTokenCookie(cookieRes);
+    check('cookie: очистка (Max-Age=0)', cookieRes.headers['set-cookie'].includes('Max-Age=0'), cookieRes.headers['set-cookie']);
+
     // B1. plan в контракте /api/ai-fund/access (pro видит «Pro»)
     const accessPro = await aiFund.buildAiFundAccess('u-pro');
     check('access: pro → {allowed, reason:plan, plan:pro}',

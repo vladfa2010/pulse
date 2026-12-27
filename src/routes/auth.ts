@@ -42,6 +42,10 @@ import {
   logPasswordReset,
   logEmailConnected,
 } from '../services/activityLog';
+// ТЗ-293 (блокер архитектора): cookie-сессия для браузерной навигации на
+// /ai-fund (токен из localStorage заголовком не уходит). Ставим на выдаче
+// JWT, гасим на сбросе пароля.
+import { setPulseTokenCookie, clearPulseTokenCookie, extractToken } from '../middleware/auth';
 
 const router = Router();
 const JWT_SECRET: string = process.env.JWT_SECRET!;
@@ -252,6 +256,7 @@ router.post('/register', validate(RegisterSchema), async (req, res) => {
 
     // ─── Генерируем JWT токен ───────────────────────────────────────────
     const token = jwt.sign({ userId, email, is_admin: false }, JWT_SECRET, { expiresIn: '7d' });
+    setPulseTokenCookie(res, token);
 
     logRegister(userId, email, username, shareAttribution
       ? {
@@ -343,6 +348,7 @@ router.post('/login', validate(LoginSchema), async (req, res) => {
     const token = jwt.sign({ userId: user.id, email: user.email, is_admin: isAdmin }, JWT_SECRET, {
       expiresIn: '7d',
     });
+    setPulseTokenCookie(res, token);
 
     const subStatus = await buildSubscriptionStatus({
       plan: user.subscription_plan || 'free',
@@ -569,6 +575,9 @@ router.post('/reset-password', validate(ResetPasswordSchema), async (req, res) =
       JWT_SECRET,
       { expiresIn: '7d' }
     );
+    // ТЗ-293: смена пароля гасит cookie-сессии (в т.ч. чужие устройства).
+    // Новый JWT фронт сохраняет в localStorage — SPA-сессия продолжается.
+    clearPulseTokenCookie(res);
 
     const subStatus = await buildSubscriptionStatus({
       plan: user.subscription_plan || 'free',
@@ -626,13 +635,11 @@ router.post('/reset-password', validate(ResetPasswordSchema), async (req, res) =
 // Ошибки: 401 (нет токена), 401 (токен невалиден), 404 (пользователь удалён)
 router.get('/me', async (req, res) => {
   try {
-    // Извлекаем токен из заголовка Authorization
-    const authHeader = req.headers.authorization;
-    if (!authHeader) {
+    // ТЗ-293: токен — из заголовка, ?token= или cookie pulse_token
+    const token = extractToken(req);
+    if (!token) {
       return res.status(401).json({ error: 'No token' });
     }
-
-    const token = authHeader.replace('Bearer ', '');
 
     // Верифицируем токен (проверяем подпись и срок действия)
     const decoded = jwt.verify(token, JWT_SECRET) as { userId: string };
