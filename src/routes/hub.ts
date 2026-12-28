@@ -87,7 +87,7 @@ router.get('/feed', authMiddleware, validate(HubFeedQuerySchema), async (req, re
 router.get('/channels', authMiddleware, async (_req, res) => {
   try {
     const since30d = USE_SQLITE
-      ? "datetime('now', '-30 days')"
+      ? "REPLACE(datetime('now', '-30 days'), ' ', 'T')" // ISO 'T' как у toISOString()
       : "NOW() - INTERVAL '30 days'";
     const result = await query(
       `SELECT c.id, c.title, c.username, c.author_type,

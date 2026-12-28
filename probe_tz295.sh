@@ -78,11 +78,11 @@ echo "$PLAN" | grep -q "Seq Scan on tg_posts" \
 
 # ─── §3.2 Лента: сортировка, выжимка ≤200, нет text/edited_text, permalink ───
 step "§3.2 GET /api/hub/feed под JWT"
-RESP=$(curl -sS "${BASE_URL}/api/hub/feed?limit=50" "${hdr[@]}")
+RESP=$(curl -sS "${BASE_URL}/api/hub/feed?limit=50&channel_id=$CH_ID" "${hdr[@]}")
 CODE_FEED=$(curl -sS -o /dev/null -w '%{http_code}' "${BASE_URL}/api/hub/feed" "${hdr[@]}")
 [ "$CODE_FEED" = "200" ] && pass "feed → 200" || fail "feed → $CODE_FEED"
 N=$(echo "$RESP" | J "len(d['posts'])")
-[ "$N" = "25" ] && pass "постов 25 (limit=50)" || fail "постов: $N (ожидалось 25)"
+[ "$N" = "25" ] && pass "постов 25 (limit=50, seed-канал)" || fail "постов: $N (ожидалось 25)"
 SORTED=$(echo "$RESP" | python3 -c "import sys,json; ps=json.load(sys.stdin)['posts']; print(all(ps[i-1]['posted_at']>=ps[i]['posted_at'] for i in range(1,len(ps))))")
 [ "$SORTED" = "True" ] && pass "сортировка posted_at DESC" || fail "сортировка нарушена"
 MAXLEN=$(echo "$RESP" | python3 -c "import sys,json; ps=json.load(sys.stdin)['posts']; print(max(len(p['excerpt']) for p in ps))")
@@ -104,8 +104,11 @@ CODE=$(curl -sS -o /dev/null -w '%{http_code}' "${BASE_URL}/api/hub/feed")
 [ "$CODE" = "401" ] && pass "feed без JWT → 401" || fail "feed без JWT → $CODE"
 CODE=$(curl -sS -o /dev/null -w '%{http_code}' "${BASE_URL}/api/hub/channels")
 [ "$CODE" = "401" ] && pass "channels без JWT → 401" || fail "channels без JWT → $CODE"
-F1=$(curl -sS "${BASE_URL}/api/hub/feed?author_type=broker&limit=50" "${hdr[@]}" | J "len(d['posts'])")
-[ "$F1" = "25" ] && pass "author_type=broker → 25 постов" || fail "author_type=broker → $F1"
+# Фильтры детерминированы seed-каналом (без него счётчики поплывут при живых каналах)
+F1R=$(curl -sS "${BASE_URL}/api/hub/feed?author_type=broker&channel_id=$CH_ID&limit=50" "${hdr[@]}")
+F1=$(echo "$F1R" | J "len(d['posts'])")
+F1T=$(echo "$F1R" | python3 -c "import sys,json; ps=json.load(sys.stdin)['posts']; print('OK' if all(p['channel']['author_type']=='broker' for p in ps) else 'BAD')")
+{ [ "$F1" = "25" ] && [ "$F1T" = "OK" ]; } && pass "author_type=broker → 25 постов, все broker" || fail "author_type=broker → $F1/$F1T"
 F2=$(curl -sS "${BASE_URL}/api/hub/feed?channel_id=$CH_ID&limit=50" "${hdr[@]}" | J "len(d['posts'])")
 [ "$F2" = "25" ] && pass "channel_id → 25 постов" || fail "channel_id → $F2"
 F3=$(curl -sS "${BASE_URL}/api/hub/feed?channel_id=$CH_ID&author_type=broker&limit=50" "${hdr[@]}" | J "len(d['posts'])")
@@ -119,8 +122,8 @@ CODE=$(curl -sS -o /dev/null -w '%{http_code}' "${BASE_URL}/api/hub/feed?channel
 
 # ─── §3.4 Пагинация без пересечений и пропусков ───────────────────────────────
 step "§3.4 Пагинация offset 0 / 20"
-P1=$(curl -sS "${BASE_URL}/api/hub/feed?limit=20&offset=0" "${hdr[@]}" | python3 -c "import sys,json; print(' '.join(p['id'] for p in json.load(sys.stdin)['posts']))")
-P2=$(curl -sS "${BASE_URL}/api/hub/feed?limit=20&offset=20" "${hdr[@]}" | python3 -c "import sys,json; print(' '.join(p['id'] for p in json.load(sys.stdin)['posts']))")
+P1=$(curl -sS "${BASE_URL}/api/hub/feed?limit=20&offset=0&channel_id=$CH_ID" "${hdr[@]}" | python3 -c "import sys,json; print(' '.join(p['id'] for p in json.load(sys.stdin)['posts']))")
+P2=$(curl -sS "${BASE_URL}/api/hub/feed?limit=20&offset=20&channel_id=$CH_ID" "${hdr[@]}" | python3 -c "import sys,json; print(' '.join(p['id'] for p in json.load(sys.stdin)['posts']))")
 N1=$(echo "$P1" | wc -w | tr -d ' '); N2=$(echo "$P2" | wc -w | tr -d ' ')
 OVERLAP=$(echo "$P1 $P2" | tr ' ' '\n' | sort | uniq -d | wc -l | tr -d ' ')
 [ "$N1" = "20" ] && [ "$N2" = "5" ] && [ "$OVERLAP" = "0" ] \
@@ -164,9 +167,10 @@ step "Уборка probe-данных"
 psql_main "DELETE FROM tg_posts WHERE channel_id='$CH_ID';
            DELETE FROM tg_channels WHERE id='$CH_ID';
            DELETE FROM tg_channels WHERE rss_url LIKE 'https://example.com/probe-tz295-inactive-%';
+           DELETE FROM user_sessions WHERE user_id='$TMP_UID';
            DELETE FROM user_events WHERE user_id='$TMP_UID';
            DELETE FROM users WHERE id='$TMP_UID';" >/dev/null 2>&1
-LEFT=$(psql_main "SELECT (SELECT count(*) FROM tg_posts WHERE channel_id='$CH_ID') + (SELECT count(*) FROM tg_channels WHERE id='$CH_ID') + (SELECT count(*) FROM users WHERE id='$TMP_UID')")
+LEFT=$(psql_main "SELECT (SELECT count(*) FROM tg_posts WHERE channel_id='$CH_ID') + (SELECT count(*) FROM tg_channels WHERE id='$CH_ID') + (SELECT count(*) FROM users WHERE id='$TMP_UID') + (SELECT count(*) FROM user_sessions WHERE user_id='$TMP_UID')")
 [ "$LEFT" = "0" ] && pass "probe-канал, посты и временный юзер удалены" || fail "остаток probe-строк: $LEFT"
 
 echo
