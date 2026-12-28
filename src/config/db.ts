@@ -216,14 +216,11 @@ if (USE_SQLITE) {
       opinionsConfig = null;
     }
   } else {
-    opinionsConfig = {
-      host: 'postgres',
-      port: 5432,
-      database: OPINIONS_DB_NAME,
-      user: 'pulse_user',
-      password: '',
-      ssl: { rejectUnauthorized: false },
-    };
+    // VPS-контур без DATABASE_URL (DB_* индивидуальные): наследуем параметры
+    // основного подключения (baseConfig — host/port/user/password из DB_*/compose),
+    // подменяем только имя БД. Пустой password по умолчанию давал silent-фейл
+    // аутентификации (контур мнений мёртв без единого лога).
+    opinionsConfig = { ...baseConfig, database: OPINIONS_DB_NAME };
   }
 
   if (opinionsConfig) {
