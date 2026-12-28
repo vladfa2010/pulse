@@ -1193,6 +1193,7 @@ export async function initSQLiteSchema(): Promise<void> {
       last_fetch_at TEXT,
       last_post_at TEXT,
       last_error TEXT,
+      error_streak INTEGER NOT NULL DEFAULT 0,  -- бэкпорт ТЗ-294 v1.2: персистентный стрик ошибок фида
       added_by TEXT REFERENCES users(id),
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );

@@ -23,6 +23,10 @@
 #      'invalid page' в его логе должно быть 0 (бэкап снят до повреждения).
 #   5. Сравнение count(*): users и portfolios — точное совпадение,
 #      news — допуск на свежие публикации (выводим оба числа и разницу).
+#   5б. Восстановление второй БД pulse_opinions (ТЗ-294): restore дампа
+#      nightly-opinions-*.sql.gz в созданную БД pulse_opinions restore-контейнера
+#      + сравнение count(*) opinion_channels/opinion_posts (прод ≥ бэкап).
+#      Бэкап ещё не создан (первая ночь после выкатки) — WARN, не фейл.
 #   6. Дифф потерянных новостей инцидента 2026-10-08: URL, есть в бэкапе,
 #      но нет в проде → docs/incident-2026-10-08-lost-news.md.
 #   7. Удаляет контейнер И volume (cleanup гарантирован через trap).
@@ -40,7 +44,9 @@ TEST_CONTAINER="pulse-postgres-restore-test"
 TEST_VOLUME="restore_test_data"
 TEST_PORT="55433"
 PSQL_PROD="docker exec pulse-postgres psql -U pulse_user -d pulse -tAc"
+PSQL_PROD_OPINIONS="docker exec pulse-postgres psql -U pulse_user -d pulse_opinions -tAc"
 PSQL_TEST="docker exec ${TEST_CONTAINER} psql -U pulse_user -d pulse -tAc"
+PSQL_TEST_OPINIONS="docker exec ${TEST_CONTAINER} psql -U pulse_user -d pulse_opinions -tAc"
 
 mkdir -p "$LOG_DIR" 2>/dev/null || true
 
@@ -229,6 +235,45 @@ for table in news users portfolios; do
             ;;
     esac
 done
+
+# --- 5б. Восстановление второй БД pulse_opinions (ТЗ-294) -------------------------
+# Иначе бэкап мнений непроверен. Файла ещё нет (первая ночь после выкатки) —
+# WARN, не фейл: restore-контейнер и так поднят, повторный прогон подхватит.
+opinions_backup=$(ls -t "$BACKUP_DIR"/nightly-opinions-*.sql.gz 2>/dev/null | head -1)
+if [ -z "$opinions_backup" ] || [ ! -f "$opinions_backup" ]; then
+    log "WARN: nightly-opinions-*.sql.gz не найден — восстановление второй БД пропущено"
+else
+    log "бэкап мнений: ${opinions_backup} ($(du -h "$opinions_backup" | cut -f1))"
+    docker exec "$TEST_CONTAINER" psql -U pulse_user -d pulse \
+        -c "CREATE DATABASE pulse_opinions" >>"$LOG_FILE" 2>&1
+    restore_out_op=$(mktemp)
+    zcat "$opinions_backup" | docker exec -i "$TEST_CONTAINER" psql -U pulse_user -d pulse_opinions >"$restore_out_op" 2>&1
+    restore_rc_op=$?
+    error_count_op=$(grep -c '^ERROR' "$restore_out_op" || true)
+    error_count_op=${error_count_op:-0}
+    if [ $restore_rc_op -ne 0 ] || [ "$error_count_op" -gt 0 ]; then
+        fail "restore pulse_opinions: rc=${restore_rc_op}, ERROR-строк: ${error_count_op}: $(grep -m1 '^ERROR' "$restore_out_op" | head -c 200)"
+    else
+        log "restore pulse_opinions завершён без ERROR"
+    fi
+    rm -f "$restore_out_op"
+
+    # count(*): в проде легитимно ≥, чем в бэкапе (бэкап снят в прошлом)
+    for table in opinion_channels opinion_posts; do
+        prod_count=$($PSQL_PROD_OPINIONS "SELECT count(*) FROM ${table}" 2>/dev/null)
+        test_count=$($PSQL_TEST_OPINIONS "SELECT count(*) FROM ${table}" 2>/dev/null)
+        prod_count=${prod_count:-?}
+        test_count=${test_count:-?}
+        diff_count="n/a"
+        if [ "$prod_count" != "?" ] && [ "$test_count" != "?" ]; then
+            diff_count=$(( prod_count - test_count ))
+        fi
+        log "count ${table}: прод=${prod_count} бэкап=${test_count} разница(прод-бэкап)=${diff_count}"
+        if [ "$diff_count" != "n/a" ] && [ "$diff_count" -lt 0 ] 2>/dev/null; then
+            fail "count ${table}: в проде меньше, чем в бэкапе, на $(( -diff_count )) — потеря данных"
+        fi
+    done
+fi
 
 # --- 6. Дифф потерянных новостей инцидента 2026-10-08 -----------------------------
 # URL, которые есть в бэкапе (снят ДО инцидента), но отсутствуют в проде.

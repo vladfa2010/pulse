@@ -7,8 +7,12 @@
  *   3.  Дедуп: повторный тик → 0 дублей; ОБЕ ветки (external_id и content_hash).
  *   4.  Immutable: текст item изменился → text не тронут, edited_text заполнен,
  *       edit_detected_at выставлен.
- *   5.  Сломанный фид (404): last_error записан, стрик растёт, 3 подряд →
- *       warning [TgRss]; остальные каналы обработаны (syncAllActive не падает).
+ *   5.  Сломанный фид (404): last_error записан, ПЕРСИСТЕНТНЫЙ error_streak
+ *       (колонка БД, бэкпорт ТЗ-294 v1.2) растёт, 3 подряд → warning [TgRss];
+ *       остальные каналы обработаны (syncAllActive не падает).
+ *   v1.2 In-process guard: предыдущий syncAllActive ещё работает → тик
+ *       пропускается, cron_log не пишется.
+ *   v1.2 Лимит фида: parseTgFeedItems обрезает фид до 100 постов.
  *   8.  Невалидный RSS → probeFeed ok:false (основа 422 в admin POST).
  *   11. Регрессия новостного флоу: parseRSS/stripHtml/normalizePubDate в одном
  *       экземпляре (utils/rssParse, re-export из rssFetcher).
@@ -80,7 +84,7 @@ class FakePool {
       return Promise.resolve({ rows: [...DB.channels.values()].filter((c) => c.is_active === true), rowCount: 0 });
     }
     // healthcheck
-    if (/SELECT id, title, is_active, last_fetch_at, last_post_at, last_error FROM tg_channels ORDER BY/.test(text)) {
+    if (/SELECT id, title, is_active, last_fetch_at, last_post_at, last_error, error_streak FROM tg_channels ORDER BY/.test(text)) {
       return Promise.resolve({ rows: [...DB.channels.values()], rowCount: 0 });
     }
     // Дедуп контур 1: по external_id
@@ -115,10 +119,18 @@ class FakePool {
       }
       return Promise.resolve({ rows: [], rowCount: 1 });
     }
-    if (/^UPDATE tg_channels SET last_error/.test(text)) {
+    if (/^UPDATE tg_channels SET last_error = \$1, error_streak = error_streak \+ 1 WHERE id = \$2/.test(text)) {
+      // Персистентный стрик (бэкпорт ТЗ-294 v1.2): инкремент колонки error_streak
       const ch = DB.channels.get(String(p[1]));
-      if (ch) ch.last_error = p[0];
+      if (ch) {
+        ch.last_error = p[0];
+        ch.error_streak = (ch.error_streak || 0) + 1;
+      }
       return Promise.resolve({ rows: [], rowCount: 1 });
+    }
+    if (/^SELECT error_streak FROM tg_channels WHERE id = \$1/.test(text)) {
+      const ch = DB.channels.get(String(p[0]));
+      return Promise.resolve({ rows: ch ? [{ error_streak: ch.error_streak || 0 }] : [], rowCount: 0 });
     }
     if (/^UPDATE tg_channels SET last_fetch_at/.test(text)) {
       const withPost = /last_post_at = \$1/.test(text);
@@ -127,6 +139,7 @@ class FakePool {
       if (ch) {
         ch.last_fetch_at = new Date().toISOString();
         ch.last_error = null;
+        ch.error_streak = 0;
         if (withPost) ch.last_post_at = p[0];
       }
       return Promise.resolve({ rows: [], rowCount: 1 });
@@ -208,6 +221,7 @@ function seedChannel(id: string, rssUrl: string): void {
     last_fetch_at: null,
     last_post_at: null,
     last_error: null,
+    error_streak: 0,
   });
 }
 
@@ -256,6 +270,17 @@ async function main() {
   check('нет guid и нет t.me → external_id NULL, permalink NULL',
     noGuid.external_id === null && noGuid.permalink === null, noGuid);
 
+  // Предохранитель объёма: фид на 150 постов обрезается до 100 (тик не должен
+  // раздуваться за окно CronLock TTL)
+  let bigFeed = '<?xml version="1.0" encoding="UTF-8"?>\n<rss version="2.0"><channel><title>Big</title>';
+  for (let i = 1; i <= 150; i++) {
+    bigFeed += `<item><title>p${i}</title><link>https://t.me/bigchan/${i}</link><guid>big-${i}</guid>` +
+      `<pubDate>Sat, 27 Dec 2026 12:00:00 +0300</pubDate><description>Пост номер ${i}</description></item>`;
+  }
+  bigFeed += '</channel></rss>';
+  const bigItems = tg.parseTgFeedItems(bigFeed);
+  check('лимит фида: 150 постов → обрезано до 100', bigItems.length === 100, bigItems.length);
+
   console.log('── 2. Дедуп ветка 1 (external_id): повторный тик → 0 дублей ──────');
 
   seedChannel(CHAN_ID, 'https://tgparsere.test/feed/testchan');
@@ -291,7 +316,7 @@ async function main() {
   check('edit_detected_at выставлен', post100.edit_detected_at !== null);
   check('пост 200 не тронут', DB.posts.find((x) => x.external_id === '200').edited_text === null);
 
-  console.log('── 5. Error-streak: 404 → last_error, 3 подряд → warning ─────────');
+  console.log('── 5. Error-streak (персистентный, колонка БД): 404 → стрик, warning ─');
 
   const warns: string[] = [];
   const origWarn = console.warn;
@@ -301,17 +326,31 @@ async function main() {
   FEEDS['https://tgparsere.test/feed/broken'] = { status: 404, body: '' };
 
   await tg.syncChannel(CHAN_BROKEN);
-  check('после 1-й ошибки: streak = 1, last_error записан',
-    tg.getErrorStreak(CHAN_BROKEN) === 1 && DB.channels.get(CHAN_BROKEN).last_error === 'HTTP 404',
-    { streak: tg.getErrorStreak(CHAN_BROKEN), err: DB.channels.get(CHAN_BROKEN).last_error });
+  check('после 1-й ошибки: error_streak в БД = 1, last_error записан',
+    DB.channels.get(CHAN_BROKEN).error_streak === 1 && DB.channels.get(CHAN_BROKEN).last_error === 'HTTP 404',
+    { streak: DB.channels.get(CHAN_BROKEN).error_streak, err: DB.channels.get(CHAN_BROKEN).last_error });
   await tg.syncChannel(CHAN_BROKEN);
-  check('после 2-й ошибки: streak = 2, warning ещё не было',
-    tg.getErrorStreak(CHAN_BROKEN) === 2 && !warns.some((w) => w.includes('[TgRss]')));
+  check('после 2-й ошибки: error_streak = 2, warning ещё не было',
+    DB.channels.get(CHAN_BROKEN).error_streak === 2 && !warns.some((w) => w.includes('[TgRss]')));
   await tg.syncChannel(CHAN_BROKEN);
-  check('после 3-й ошибки: streak = 3, warning [TgRss] выдан',
-    tg.getErrorStreak(CHAN_BROKEN) === 3 && warns.some((w) => w.includes('[TgRss]')),
+  check('после 3-й ошибки: error_streak = 3, warning [TgRss] выдан',
+    DB.channels.get(CHAN_BROKEN).error_streak === 3 && warns.some((w) => w.includes('[TgRss]')),
     warns.slice(-1));
   console.warn = origWarn;
+
+  console.log('── 5b. Персистентность стрика: значение живёт в колонке БД ──────');
+
+  DB.channels.get(CHAN_BROKEN).error_streak = 7; // «после рестарта» — читаем только колонку
+  const hc = await tg.healthcheck();
+  const brokenHc = hc.channels.find((c: any) => c.id === CHAN_BROKEN);
+  check('healthcheck: error_streak взят из колонки БД (= 7), не из in-memory',
+    brokenHc && brokenHc.error_streak === 7, brokenHc);
+  FEEDS['https://tgparsere.test/feed/broken'] = { status: 200, body: FEED_V1 };
+  await tg.syncChannel(CHAN_BROKEN);
+  check('успешный тик канала: error_streak сброшен в 0, last_error очищен',
+    DB.channels.get(CHAN_BROKEN).error_streak === 0 && DB.channels.get(CHAN_BROKEN).last_error === null,
+    DB.channels.get(CHAN_BROKEN));
+  FEEDS['https://tgparsere.test/feed/broken'] = { status: 404, body: '' }; // возврат в сломанное состояние для секции 6
 
   console.log('── 6. syncAllActive: сломанный канал не роняет остальные, cron_log ─');
 
@@ -323,6 +362,18 @@ async function main() {
   check('сохранено 2 поста из живого канала', all.saved === 2 && DB.posts.length === 2, all);
   check('cron_log: старт + финиш записаны',
     DB.cronLogs.length === logsBefore + 1 && DB.cronLogs[DB.cronLogs.length - 1].task_name === 'tg_ingest');
+
+  console.log('── 6b. In-process guard (бэкпорт ТЗ-294 v1.2) ────────────────────');
+
+  tg.__forceGuardForTests(true);
+  const logsBeforeGuard = DB.cronLogs.length;
+  const guarded = await tg.syncAllActive();
+  check('guard: тик пропущен (0/0/0), cron_log не пишется, лок не брался',
+    guarded.channels === 0 && guarded.fetched === 0 && guarded.saved === 0 && DB.cronLogs.length === logsBeforeGuard,
+    guarded);
+  tg.__forceGuardForTests(false);
+  const unguarded = await tg.syncAllActive();
+  check('guard снят: тик снова обрабатывает каналы', unguarded.channels === 2, unguarded);
 
   console.log('── 7. probeFeed (основа 422 admin POST) ──────────────────────────');
 

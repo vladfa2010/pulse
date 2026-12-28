@@ -122,6 +122,11 @@ export const USER_EVENT_TYPES = [
   'tg_channel_added',
   'tg_channel_updated',
   'tg_channel_archived',
+  // ТЗ-294: админка каналов «Мнения» — аудит мутаций (эпик ТЗ-182, этап 2).
+  // Аналогично ТЗ-184: в TG-алерты админам не добавляется.
+  'opinion_channel_added',
+  'opinion_channel_updated',
+  'opinion_channel_archived',
 ] as const;
 
 export type UserEventType = typeof USER_EVENT_TYPES[number];

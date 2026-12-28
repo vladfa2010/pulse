@@ -27,7 +27,7 @@ import {
   UpdateTgChannelSchema,
   TgPostsQuerySchema,
 } from '../schemas/tgChannels';
-import { probeFeed, syncChannelInBg, getErrorStreak } from '../services/tgRssFetcher';
+import { probeFeed, syncChannelInBg } from '../services/tgRssFetcher';
 import { logUserEvent } from '../services/activityLog';
 
 const router = Router();
@@ -55,13 +55,13 @@ router.get('/tg-channels', adminMiddleware, async (_req, res) => {
   try {
     const result = await query(
       `SELECT c.id, c.rss_url, c.title, c.username, c.author_type, c.source_type,
-              c.is_active, c.last_fetch_at, c.last_post_at, c.last_error, c.created_at,
+              c.is_active, c.last_fetch_at, c.last_post_at, c.last_error, c.error_streak, c.created_at,
               (SELECT COUNT(*) FROM tg_posts p WHERE p.channel_id = c.id) AS post_count
        FROM tg_channels c
        ORDER BY c.created_at DESC`
     );
     const channels = result.rows.map((r: any) => {
-      const streak = getErrorStreak(String(r.id));
+      const streak = Number(r.error_streak) || 0; // персистентный стрик — из колонки (бэкпорт ТЗ-294 v1.2)
       const isActive = USE_SQLITE ? r.is_active === 1 : r.is_active === true;
       return {
         id: String(r.id),

@@ -57,6 +57,8 @@ RUN cp src/migrations/lms_v18_expansion_admin_seen.sql dist/migrations/lms_v18_e
 RUN cp src/migrations/proactive_v1.sql dist/migrations/proactive_v1.sql
 # ТЗ-184: инжест TG-каналов через RSS для POST /migrate-tg-ingest
 RUN cp src/migrations/tg_ingest_v2.sql dist/migrations/tg_ingest_v2.sql
+# ТЗ-294: boot-apply миграций контура «Мнения» в БД pulse_opinions (M3)
+RUN cp src/migrations/opinions_v1.sql dist/migrations/opinions_v1.sql
 # Метка коммита для deploy-скрипта: update-backend.sh сверяет её с HEAD и
 # принудительно пересобирает, если образ отстал (инцидент: pull прошёл,
 # сборка умерла — следующий запрос скрипта видел BEHIND=0 и пропускал сборку)

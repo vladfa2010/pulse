@@ -103,10 +103,11 @@ async function main() {
   console.log('── 1. Создание пулов: параметры web/bg (ТЗ-289 Задача 1) ─────────');
 
   let db = freshDb();
-  check('создано ровно два пула', FakePool.instances.length === 2, FakePool.instances.length);
+  check('создано ровно три пула (ТЗ-294: + opinions)', FakePool.instances.length === 3, FakePool.instances.length);
 
   const web = FakePool.instances[0];
   const bg = FakePool.instances[1];
+  const opinions = FakePool.instances[2];
   check('web: max=10 (дефолт DB_POOL_WEB_MAX)', web.options.max === 10, web.options.max);
   check('web: connectionTimeoutMillis=5000 (fail-fast)', web.options.connectionTimeoutMillis === 5000, web.options.connectionTimeoutMillis);
   check(`web: application_name='pulse-web'`, web.options.application_name === 'pulse-web', web.options.application_name);
@@ -119,10 +120,22 @@ async function main() {
   check(`bg: application_name='pulse-bg'`, bg.options.application_name === 'pulse-bg', bg.options.application_name);
   check('bg: statement_timeout=30000', bg.options.statement_timeout === 30000, bg.options.statement_timeout);
 
-  check('boot-проверка SHOW statement_timeout идёт через poolBg',
+  // ТЗ-294 M1: poolOpinions парсингом DATABASE_URL с подменой имени БД
+  check('opinions: max=5 (ТЗ-294)', opinions.options.max === 5, opinions.options.max);
+  check(`opinions: application_name='pulse-opinions'`, opinions.options.application_name === 'pulse-opinions', opinions.options.application_name);
+  check('opinions: connectionTimeoutMillis=10000', opinions.options.connectionTimeoutMillis === 10000, opinions.options.connectionTimeoutMillis);
+  check('M1: DATABASE_URL парсится, имя БД подменено на pulse_opinions',
+    typeof opinions.options.connectionString === 'string' &&
+    opinions.options.connectionString.startsWith('postgres://pulse:secret@localhost:5432/') &&
+    opinions.options.connectionString.endsWith('/pulse_opinions'),
+    opinions.options.connectionString);
+  check('M1: localhost в URL → ssl=false',
+    opinions.options.ssl === false, opinions.options.ssl);
+  check('boot-проверка SHOW statement_timeout идёт через poolBg (opinions не тронут)',
     bg.queries.some(q => q.text === 'SHOW statement_timeout') &&
-    !web.queries.some(q => q.text === 'SHOW statement_timeout'),
-    { web: web.queries.length, bg: bg.queries.length });
+    !web.queries.some(q => q.text === 'SHOW statement_timeout') &&
+    !opinions.queries.some(q => q.text === 'SHOW statement_timeout'),
+    { web: web.queries.length, bg: bg.queries.length, opinions: opinions.queries.length });
 
   console.log('── 2. Маршрутизация query по ALS (ТЗ-289 Задача 2, критерий 3) ────');
 
@@ -180,19 +193,23 @@ async function main() {
   check('web-контекст: pool.connect() → web-пул', web.connectCalls === 1, web.connectCalls);
   check('runInBg: pool.connect() → bg-пул', bg.connectCalls === 1, bg.connectCalls);
 
-  console.log('── 3. getPoolMetrics: структура (ТЗ-289 Задача 3, критерий 4) ─────');
+  console.log('── 3. getPoolMetrics: структура (ТЗ-289 Задача 3 + ТЗ-294 opinions) ──');
 
   const metrics = db.getPoolMetrics();
-  check('метрики: два пула', Array.isArray(metrics) && metrics.length === 2, metrics.length);
+  check('метрики: три пула (web/bg/opinions)', Array.isArray(metrics) && metrics.length === 3, metrics.length);
   const mWeb = metrics.find((m: any) => m.name === 'web');
   const mBg = metrics.find((m: any) => m.name === 'bg');
+  const mOpinions = metrics.find((m: any) => m.name === 'opinions');
   const fields = ['name', 'max', 'totalCount', 'idleCount', 'waitingCount', 'acquireTimeouts'];
   check('web: все поля контракта на месте',
     !!mWeb && fields.every(f => f in mWeb), mWeb);
   check('bg: все поля контракта на месте',
     !!mBg && fields.every(f => f in mBg), mBg);
+  check('opinions: все поля контракта на месте (ТЗ-294 v1.2)',
+    !!mOpinions && fields.every(f => f in mOpinions), mOpinions);
   check('web: max из env', mWeb && mWeb.max === 10, mWeb);
   check('bg: max из env', mBg && mBg.max === 25, mBg);
+  check('opinions: max=5', mOpinions && mOpinions.max === 5, mOpinions);
 
   // acquireTimeouts: симулируем timeout-ошибку acquire
   bg.failNextConnectWith = new Error('timeout expired');
@@ -209,6 +226,58 @@ async function main() {
   check('DB_POOL_WEB_MAX=6 → web max=6', mWeb6 && mWeb6.max === 6, mWeb6);
   const mBgDef = db.getPoolMetrics().find((m: any) => m.name === 'bg');
   check('bg без своего env → max=25', mBgDef && mBgDef.max === 25, mBgDef);
+
+  console.log('── 4б. ТЗ-294 M1: OPINIONS_DB_* override + маршрутизация oquery ──────');
+
+  process.env.OPINIONS_DB_NAME = 'pulse_opinions_custom';
+  db = freshDb();
+  const mOpCustom = FakePool.instances[2];
+  check('M1: OPINIONS_DB_NAME подменяет имя БД в connectionString',
+    typeof mOpCustom.options.connectionString === 'string' &&
+    mOpCustom.options.connectionString.endsWith('/pulse_opinions_custom'),
+    mOpCustom.options.connectionString);
+  delete process.env.OPINIONS_DB_NAME;
+
+  // Override полным набором env (без DATABASE_URL) → объектный конфиг
+  const savedDbUrl = process.env.DATABASE_URL;
+  delete process.env.DATABASE_URL;
+  process.env.OPINIONS_DB_HOST = 'db.opinions.internal';
+  process.env.OPINIONS_DB_PORT = '6432';
+  process.env.OPINIONS_DB_USER = 'op_user';
+  process.env.OPINIONS_DB_PASSWORD = 'op_secret';
+  db = freshDb();
+  const mOpOverride = FakePool.instances[2];
+  check('M1: override host/port/user/password → объектный конфиг',
+    mOpOverride.options.host === 'db.opinions.internal' &&
+    mOpOverride.options.port === 6432 &&
+    mOpOverride.options.user === 'op_user' &&
+    mOpOverride.options.password === 'op_secret' &&
+    mOpOverride.options.database === 'pulse_opinions',
+    mOpOverride.options);
+  check('M1: не-localhost override → ssl rejectUnauthorized',
+    mOpOverride.options.ssl && mOpOverride.options.ssl.rejectUnauthorized === false,
+    mOpOverride.options.ssl);
+  delete process.env.OPINIONS_DB_HOST;
+  delete process.env.OPINIONS_DB_PORT;
+  delete process.env.OPINIONS_DB_USER;
+  delete process.env.OPINIONS_DB_PASSWORD;
+  process.env.DATABASE_URL = savedDbUrl;
+
+  // oquery маршрутизируется строго в poolOpinions, query — в bg-пул
+  db = freshDb();
+  const opPool = FakePool.instances[2];
+  const bgPool = FakePool.instances[1];
+  opPool.queries = []; bgPool.queries = [];
+  await db.oquery('SELECT 11');
+  await db.query('SELECT 12');
+  check('oquery → poolOpinions (контур «Мнения»)',
+    opPool.queries.some((q: any) => q.text === 'SELECT 11') &&
+    !bgPool.queries.some((q: any) => q.text === 'SELECT 11'),
+    { op: opPool.queries.length, bg: bgPool.queries.length });
+  check('query → bg-пул (инфраструктура основного контура)',
+    bgPool.queries.some((q: any) => q.text === 'SELECT 12') &&
+    !opPool.queries.some((q: any) => q.text === 'SELECT 12'),
+    { op: opPool.queries.length, bg: bgPool.queries.length });
 
   console.log('── 5. SQLite-режим: getPoolMetrics пустой, pool=null ───────────────');
 

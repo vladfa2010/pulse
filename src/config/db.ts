@@ -17,6 +17,16 @@
  *   DB_POOL_WEB_MAX=10   → размер web-пула (HTTP-трафик, ТЗ-289)
  *   DB_POOL_BG_MAX=25    → размер bg-пула (кроны/воркеры/fire-and-forget, ТЗ-289)
  *
+ * ТЗ-294 (эпик ТЗ-182, этап 2): второй контур «Мнения» — отдельная БД
+ * pulse_opinions на том же кластере PG. Третий пул poolOpinions (max 5,
+ * application_name 'pulse-opinions'); фасад oquery(text, params) — все запросы
+ * контура мнений только через него (bg-пул, ALS-контекст не нужен — контур
+ * сам фоновый). Конфиг (M1, Render-safe): парсинг DATABASE_URL с подменой
+ * имени БД на OPINIONS_DB_NAME (default 'pulse_opinions'); env
+ * OPINIONS_DB_HOST/PORT/USER/PASSWORD — опциональный override. В SQLite-режиме
+ * oquery маршрутизируется на отдельный файл (db-sqlite-opinions.ts, M4).
+ * Сумма пулов: 10 + 25 + 5 = 40 ≤ 45 (v1.2, agent-24).
+ *
  * PostgreSQL-режимы (ТЗ-289, инцидент 26.12): вместо одного пула создаются два —
  *   poolWeb (max DB_POOL_WEB_MAX, connectionTimeoutMillis 5000, application_name
  *   'pulse-web') — только HTTP-трафик; poolBg (max DB_POOL_BG_MAX,
@@ -54,12 +64,15 @@ const DATABASE_URL = process.env.DATABASE_URL || '';
 // ═══════════════════════════════════════════════════════════════════════════
 let poolWeb: any = null;
 let poolBg: any = null;
+let poolOpinions: any = null;   // ТЗ-294: контур «Мнения» → БД pulse_opinions
 
 // Единая функция query — работает одинаково для SQLite и PostgreSQL
 let queryFn: (text: string, params?: any[]) => Promise<{ rows: any[]; rowCount?: number }>;
+// ТЗ-294: фасад контура «Мнения» — в PG на poolOpinions, в SQLite на отдельный файл
+let oqueryFn: (text: string, params?: any[]) => Promise<{ rows: any[]; rowCount?: number }>;
 
 // Счётчики acquire-timeout ошибок (ТЗ-289, Задача 3 — poolMetrics)
-const acquireTimeouts = { web: 0, bg: 0 };
+const acquireTimeouts = { web: 0, bg: 0, opinions: 0 };
 
 /** Пул текущего ALS-контекста: web-контекст → poolWeb, иначе → poolBg. */
 function activePool(): any {
@@ -71,7 +84,7 @@ function activePool(): any {
  * pool.query() внутри pg-пула тоже идёт через this.connect() (callback-стиль)
  * — обёртка покрывает и прямые connect(), и query().
  */
-function trackAcquireTimeouts(pool: any, kind: 'web' | 'bg'): void {
+function trackAcquireTimeouts(pool: any, kind: 'web' | 'bg' | 'opinions'): void {
   const origConnect = pool.connect.bind(pool);
   const isTimeout = (err: any) =>
     !!err && typeof err.message === 'string' && err.message.includes('timeout');
@@ -102,8 +115,10 @@ function trackAcquireTimeouts(pool: any, kind: 'web' | 'bg'): void {
 if (USE_SQLITE) {
   const sqlite = require('./db-sqlite');
   queryFn = sqlite.query;
+  const sqliteOpinions = require('./db-sqlite-opinions'); // ТЗ-294 M4: отдельный файл
+  oqueryFn = sqliteOpinions.query;
   // SQLite не поддерживает pool — транзакции через sqlite3 напрямую
-  console.log('[DB] Using SQLite (file-based, zero-config)');
+  console.log('[DB] Using SQLite (file-based, zero-config; opinions → separate file)');
 
 // ═══════════════════════════════════════════════════════════════════════════
 // РЕЖИМ 2+3: PostgreSQL — два пула (web/bg) с ALS-маршрутизацией (ТЗ-289)
@@ -160,11 +175,76 @@ if (USE_SQLITE) {
   trackAcquireTimeouts(poolWeb, 'web');
   trackAcquireTimeouts(poolBg, 'bg');
 
+  // ─── ТЗ-294 M1: poolOpinions (контур «Мнения», БД pulse_opinions) ────────
+  // Render-safe: на проде есть только DATABASE_URL (имя основной БД) —
+  // парсим его и подменяем имя БД на OPINIONS_DB_NAME. OPINIONS_DB_* —
+  // опциональный override (host/port/user/password). Ни URL, ни override
+  // нет → дефолт host=postgres (compose-сеть), name=pulse_opinions.
+  const OPINIONS_DB_NAME = process.env.OPINIONS_DB_NAME || 'pulse_opinions';
+  const OPINIONS_MAX = parseInt(process.env.DB_POOL_OPINIONS_MAX || '5', 10);
+  const hasOpinionsOverrides = !!(
+    process.env.OPINIONS_DB_HOST || process.env.OPINIONS_DB_PORT ||
+    process.env.OPINIONS_DB_USER || process.env.OPINIONS_DB_PASSWORD
+  );
+  let opinionsConfig: any;
+  if (hasOpinionsOverrides) {
+    opinionsConfig = {
+      host: process.env.OPINIONS_DB_HOST || 'postgres',
+      port: parseInt(process.env.OPINIONS_DB_PORT || '5432'),
+      database: OPINIONS_DB_NAME,
+      user: process.env.OPINIONS_DB_USER || 'pulse_user',
+      password: process.env.OPINIONS_DB_PASSWORD || '',
+      ssl: /localhost|127\.0\.0\.1|::1/.test(process.env.OPINIONS_DB_HOST || '')
+        ? false
+        : { rejectUnauthorized: false },
+    };
+  } else if (DATABASE_URL) {
+    try {
+      const opinionsUrl = new URL(DATABASE_URL);
+      opinionsUrl.pathname = `/${OPINIONS_DB_NAME}`;
+      opinionsConfig = {
+        connectionString: opinionsUrl.toString(),
+        ssl: /localhost|127\.0\.0\.1|::1/.test(opinionsUrl.hostname) ? false : { rejectUnauthorized: false },
+      };
+    } catch {
+      console.error('[DB] Failed to parse DATABASE_URL for poolOpinions — opinions contour disabled');
+      opinionsConfig = null;
+    }
+  } else {
+    opinionsConfig = {
+      host: 'postgres',
+      port: 5432,
+      database: OPINIONS_DB_NAME,
+      user: 'pulse_user',
+      password: '',
+      ssl: { rejectUnauthorized: false },
+    };
+  }
+
+  if (opinionsConfig) {
+    poolOpinions = new Pool({
+      ...opinionsConfig,
+      max: OPINIONS_MAX,
+      statement_timeout: 30000,
+      idleTimeoutMillis: 60000,
+      connectionTimeoutMillis: 10000,
+      keepAlive: true,
+      application_name: 'pulse-opinions',
+    });
+    poolOpinions.on('error', (err: any) => {
+      console.error('PostgreSQL pool error (opinions):', err);
+    });
+    trackAcquireTimeouts(poolOpinions, 'opinions');
+  }
+
   queryFn = (text: string, params?: any[]) => activePool().query(text, params);
+  oqueryFn = poolOpinions
+    ? (text: string, params?: any[]) => poolOpinions.query(text, params)
+    : () => Promise.reject(new Error('poolOpinions is not configured (DATABASE_URL unparseable)'));
 
   console.log(
     `[DB] Using PostgreSQL via ${DATABASE_URL ? 'DATABASE_URL' : 'individual config'} ` +
-    `(TZ-289: web pool max=${webMax}, bg pool max=${bgMax})`
+    `(TZ-289: web pool max=${webMax}, bg pool max=${bgMax}; TZ-294: opinions pool max=${OPINIONS_MAX} → ${OPINIONS_DB_NAME})`
   );
 
   // Boot-time check через poolBg (старт вне HTTP-контекста — бут-миграции
@@ -194,7 +274,7 @@ const poolFacade: any = USE_SQLITE
 // ═══════════════════════════════════════════════════════════════════════════
 
 export interface PoolMetricsEntry {
-  name: 'web' | 'bg';
+  name: 'web' | 'bg' | 'opinions';
   max: number;
   totalCount: number;
   idleCount: number;
@@ -203,13 +283,13 @@ export interface PoolMetricsEntry {
 }
 
 /**
- * Метрики обоих пулов (ТЗ-289, Задача 3). Контракт имени зафиксирован:
- * потребитель — [BootReport] ТЗ-290 (Задача 3.4).
+ * Метрики пулов (ТЗ-289, Задача 3; ТЗ-294 v1.2: + opinions). Контракт имени
+ * зафиксирован: потребитель — [BootReport] ТЗ-290 (Задача 3.4) и /debug/pools.
  * В SQLite-режиме пулов нет — возвращаем пустой массив.
  */
 export function getPoolMetrics(): PoolMetricsEntry[] {
   if (!poolWeb || !poolBg) return [];
-  return [
+  const metrics: PoolMetricsEntry[] = [
     {
       name: 'web',
       max: poolWeb.options.max,
@@ -227,8 +307,22 @@ export function getPoolMetrics(): PoolMetricsEntry[] {
       acquireTimeouts: acquireTimeouts.bg,
     },
   ];
+  if (poolOpinions) {
+    metrics.push({
+      name: 'opinions',
+      max: poolOpinions.options.max,
+      totalCount: poolOpinions.totalCount,
+      idleCount: poolOpinions.idleCount,
+      waitingCount: poolOpinions.waitingCount,
+      acquireTimeouts: acquireTimeouts.opinions,
+    });
+  }
+  return metrics;
 }
 
 export const query = queryFn;
+// ТЗ-294: фасад контура «Мнения» — БД pulse_opinions (pg poolOpinions или
+// отдельный SQLite-файл). Никогда не смешивать с основным query.
+export const oquery = oqueryFn;
 export const pool = poolFacade;  // ← для транзакций (null в SQLite)
 export default { query };

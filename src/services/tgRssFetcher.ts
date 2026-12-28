@@ -19,7 +19,12 @@
  *
  * Rate-limit к tgparsere (наш же сервис): последовательный обход каналов,
  * пауза 500 мс между фидами. Ошибка одного канала не роняет остальные:
- * last_error + streak, 3 подряд → warning [TgRss] + флаг в админке.
+ * last_error + персистентный error_streak (колонка tg_channels, бэкпорт
+ * ТЗ-294 v1.2 вместо in-memory Map: переживает рестарт и виден админке
+ * сразу из БД), 3 подряд → warning [TgRss] + флаг в админке.
+ * In-process guard (бэкпорт ТЗ-294 v1.2): предыдущий syncAllActive ещё
+ * работает → тик пропускается (защита от каскада при протухании CronLock
+ * TTL 10 мин на тике >10 мин).
  *
  * Интерфейс (задел под mtproto, source_type): syncChannel / syncAllActive /
  * healthcheck. Расписание регистрирует startTgIngestCron() (index.ts):
@@ -134,7 +139,11 @@ export function parseTgFeedItems(xml: string): TgPostItem[] {
     });
   }
 
-  return items;
+  // Предохранитель объёма тика: в один тик обрабатываем не более 100 постов
+  // фида (аналогичный предохранитель есть у news-контура — новостной parseRSS
+  // режет фид сверху). Без лимита «жирный» фид tgparsere растянул бы тик
+  // контура за окно CronLock TTL и сдвинул бы паузы rate-limit.
+  return items.slice(0, 100);
 }
 
 // ─── Fetch ──────────────────────────────────────────────────────────────────
@@ -179,27 +188,24 @@ export async function probeFeed(url: string): Promise<TgFeedProbeResult> {
   return res.ok ? { ok: true } : { ok: false, error: res.error };
 }
 
-// ─── Error-streak (флаг в админке: getErrorStreak) ──────────────────────────
-
-const errorStreaks = new Map<string, number>();
-
-export function getErrorStreak(channelId: string): number {
-  return errorStreaks.get(channelId) || 0;
-}
+// ─── Error-streak (персистентный: колонка tg_channels.error_streak) ─────────
+// Бэкпорт ТЗ-294 v1.2 в ТЗ-184: вместо in-memory Map стрик хранится в БД —
+// переживает рестарт, читается админ-роутом и healthcheck прямо из колонки.
+// Warning при streak ≥ ERROR_STREAK_WARN.
 
 async function recordChannelError(channelId: string, error: string): Promise<void> {
-  const streak = (errorStreaks.get(channelId) || 0) + 1;
-  errorStreaks.set(channelId, streak);
   try {
     await query(
-      `UPDATE tg_channels SET last_error = $1 WHERE id = $2`,
+      `UPDATE tg_channels SET last_error = $1, error_streak = error_streak + 1 WHERE id = $2`,
       [error.slice(0, 500), channelId]
     );
+    const r = await query(`SELECT error_streak FROM tg_channels WHERE id = $1`, [channelId]);
+    const streak = Number(r.rows[0]?.error_streak) || 0;
+    if (streak >= ERROR_STREAK_WARN) {
+      console.warn(`[TgRss] ⚠️ channel ${channelId}: ${streak} consecutive fetch errors — ${error}`);
+    }
   } catch (err: any) {
     console.warn(`[TgRss] failed to write last_error for ${channelId}:`, err.message);
-  }
-  if (streak >= ERROR_STREAK_WARN) {
-    console.warn(`[TgRss] ⚠️ channel ${channelId}: ${streak} consecutive fetch errors — ${error}`);
   }
 }
 
@@ -274,7 +280,6 @@ export async function syncChannel(channelId: string): Promise<{ saved: number; f
     await recordChannelError(channelId, feed.error || 'fetch failed');
     return { saved: 0, fetched: 0, edited: 0 };
   }
-  errorStreaks.set(channelId, 0);
 
   const items = parseTgFeedItems(feed.xml);
   let saved = 0;
@@ -290,16 +295,17 @@ export async function syncChannel(channelId: string): Promise<{ saved: number; f
     }
   }
 
-  // Успешный тик: last_fetch_at всегда; last_post_at — при новых постах
+  // Успешный тик: last_fetch_at всегда; стрик ошибок сбрасывается в 0;
+  // last_post_at — при новых постах
   const nowSql = USE_SQLITE ? "datetime('now')" : 'NOW()';
   if (maxPosted) {
     await query(
-      `UPDATE tg_channels SET last_fetch_at = ${nowSql}, last_error = NULL, last_post_at = $1 WHERE id = $2`,
+      `UPDATE tg_channels SET last_fetch_at = ${nowSql}, last_error = NULL, error_streak = 0, last_post_at = $1 WHERE id = $2`,
       [maxPosted.toISOString(), channelId]
     );
   } else {
     await query(
-      `UPDATE tg_channels SET last_fetch_at = ${nowSql}, last_error = NULL WHERE id = $1`,
+      `UPDATE tg_channels SET last_fetch_at = ${nowSql}, last_error = NULL, error_streak = 0 WHERE id = $1`,
       [channelId]
     );
   }
@@ -308,6 +314,15 @@ export async function syncChannel(channelId: string): Promise<{ saved: number; f
     console.log(`[TgRss] channel ${channelId}: +${saved} posts (${items.length} in feed, ${edited} edits)`);
   }
   return { saved, fetched: items.length, edited };
+}
+
+// ─── In-process guard (бэкпорт ТЗ-294 v1.2) ─────────────────────────────────
+
+let tickInProgress = false;
+
+/** Только для тестов: форсировать состояние guard. */
+export function __forceGuardForTests(busy: boolean): void {
+  tickInProgress = busy;
 }
 
 // ─── cron_log (локальные копии паттерна cron.ts — хелперы там приватные) ────
@@ -349,14 +364,22 @@ async function logCronFinish(logId: number, fetched: number, saved: number, erro
  * tgparsere: пауза 500 мс между фидами). Под cron-локом 'tg_ingest'
  * (TTL 10 мин, cron.ts) — идемпотентно для мультиистанса; тики в cron_log.
  * Ошибка канала не отменяет остальные (§5.2.4).
+ * In-process guard (бэкпорт ТЗ-294 v1.2): предыдущий тик ещё работает →
+ * пропуск — иначе при тике >TTL лока CronLock протухает и второй тик
+ * дублирует обход, каскадно нагружая tgparsere.
  */
 export async function syncAllActive(): Promise<{ channels: number; fetched: number; saved: number }> {
+  if (tickInProgress) {
+    console.log('[TgRss] ⏳ previous tick still running. Skipping (in-process guard).');
+    return { channels: 0, fetched: 0, saved: 0 };
+  }
   const acquired = await acquireCronLock('tg_ingest');
   if (!acquired) {
     console.log('[TgRss] ⏳ another instance is already running. Skipping.');
     return { channels: 0, fetched: 0, saved: 0 };
   }
 
+  tickInProgress = true;
   const logId = await logCronStart('tg_ingest');
   const errors: string[] = [];
   let channels = 0;
@@ -385,6 +408,7 @@ export async function syncAllActive(): Promise<{ channels: number; fetched: numb
     }
     console.log(`[TgRss] syncAllActive: ${channels} channels, ${fetched} fetched, ${saved} saved, ${errors.length} errors`);
   } finally {
+    tickInProgress = false;
     await logCronFinish(logId, fetched, saved, errors);
     await releaseCronLock('tg_ingest');
   }
@@ -412,7 +436,7 @@ function toMs(value: any): number | null {
 
 export async function healthcheck(): Promise<{ ok: boolean; channels: TgChannelHealth[] }> {
   const res = await query(
-    `SELECT id, title, is_active, last_fetch_at, last_post_at, last_error FROM tg_channels ORDER BY created_at ASC`
+    `SELECT id, title, is_active, last_fetch_at, last_post_at, last_error, error_streak FROM tg_channels ORDER BY created_at ASC`
   );
   const now = Date.now();
   const channels: TgChannelHealth[] = res.rows.map((r: any) => {
@@ -424,7 +448,7 @@ export async function healthcheck(): Promise<{ ok: boolean; channels: TgChannelH
       last_fetch_at: r.last_fetch_at ? new Date(r.last_fetch_at).toISOString() : null,
       last_post_at: r.last_post_at ? new Date(r.last_post_at).toISOString() : null,
       last_error: r.last_error || null,
-      error_streak: getErrorStreak(String(r.id)),
+      error_streak: Number(r.error_streak) || 0,
       silent: lastPostMs !== null && now - lastPostMs > SILENT_AFTER_MS,
     };
   });

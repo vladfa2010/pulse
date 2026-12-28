@@ -35,3 +35,7 @@ CREATE TABLE IF NOT EXISTS tg_posts (
 );
 CREATE INDEX IF NOT EXISTS idx_tg_posts_channel_date ON tg_posts(channel_id, posted_at DESC);
 CREATE INDEX IF NOT EXISTS idx_tg_posts_posted_at ON tg_posts(posted_at DESC);  -- глобальная лента (ТЗ-188)
+
+-- Бэкпорт ТЗ-294 v1.2: персистентный error_streak вместо in-memory Map.
+-- Идемпотентно; SQLite-шим runMigration дедупит по PRAGMA table_info.
+ALTER TABLE tg_channels ADD COLUMN IF NOT EXISTS error_streak INT NOT NULL DEFAULT 0;

@@ -19,7 +19,7 @@ import express from 'express';
 import cors from 'cors';
 import crypto from 'crypto';
 import axios from 'axios';
-import { query, pool, getPoolMetrics } from './config/db';  // ← query + pool (for transactions) + poolMetrics (ТЗ-289)
+import { query, pool, getPoolMetrics, oquery } from './config/db';  // ← query + pool (transactions) + poolMetrics (ТЗ-289) + oquery (ТЗ-294: контур «Мнения», БД pulse_opinions)
 import { webPoolMiddleware, runInBg } from './config/db-pool-context';  // ТЗ-289: ALS-маршрутизация web/bg пулов
 import { setCachedPopularTags, popularTagsCached } from './utils/tagCache';
 import { computePopularTags } from './services/popularTags';
@@ -45,6 +45,7 @@ import mcpTokensRoutes from './routes/mcpTokens'; // ТЗ-183: MCP-токены 
 import adminMcpRoutes from './routes/adminMcp'; // ТЗ-185: админ-таба «МСП» (реестр токенов, отзыв)
 import adminFactCheckingRoutes from './routes/adminFactChecking'; // ТЗ-207: админ-таба «Фактчекинг» (учёт токенов)
 import adminTgChannelsRoutes from './routes/adminTgChannels'; // ТЗ-184: админка TG-каналов (инжест через RSS, эпик ТЗ-182 этап 1)
+import adminOpinionChannelsRoutes from './routes/adminOpinionChannels'; // ТЗ-294: админка каналов «Мнения» (отдельная БД pulse_opinions, эпик ТЗ-182 этап 2)
 import globalSummaryRoutes from './routes/globalSummary';
 import { startGlobalSummaryCron } from './services/globalSummary';
 import translateRoutes from './routes/translate';
@@ -94,6 +95,7 @@ import { startCron, startHeatmapFreezeCron, startClusteringCron, startTopicsNami
 import { mountMcp } from './mcp/index'; // ТЗ-183 Задача 1: транспорт /mcp (streamable HTTP, токены)
 import { startTagFactoryBackfillFlush } from './services/tagFactory'; // TZ-288: батч-дренаж ретроскана фабрики (паттерн start*Cron, isShuttingDown инъекцией)
 import { startTgIngestCron } from './services/tgRssFetcher'; // ТЗ-184: инжест TG-каналов через RSS каждые 5 мин (эпик ТЗ-182, этап 1)
+import { startOpinionIngestCron } from './services/opinionRssFetcher'; // ТЗ-294: инжест каналов «Мнения» каждые 5 мин, БД pulse_opinions (эпик ТЗ-182, этап 2)
 import { startMcpCounterFlush } from './mcp/counters'; // ТЗ-185 Задача 1: requests_count, flush раз в минуту
 import { startMcpSecurityFlush } from './mcp/securityStats'; // ТЗ-190: счётчики безопасности /mcp, flush раз в минуту
 import { sendWeeklyReportForUser } from './services/reports'; // ← Еженедельные репорты (manual + API)
@@ -3747,6 +3749,7 @@ app.use('/api/admin/llm', adminLimiter, adminLlmRoutes); // ТЗ-217: LLM-про
 app.use('/api/admin/mcp', adminLimiter, adminMcpRoutes); // ТЗ-185: таба «МСП» — реестр токенов + отзыв (adminMiddleware внутри)
 app.use('/api/admin', adminLimiter, adminFactCheckingRoutes); // ТЗ-207: таба «Фактчекинг» — stats/list/detail сессий (adminMiddleware внутри)
 app.use('/api/admin', adminLimiter, adminTgChannelsRoutes); // ТЗ-184: таба «TG-каналы» — инжест через RSS (adminMiddleware внутри, посты не удаляются)
+app.use('/api/admin', adminLimiter, adminOpinionChannelsRoutes); // ТЗ-294: таба «TG-мнения» — контур мнений в БД pulse_opinions (adminMiddleware внутри, посты не удаляются)
 // ТЗ-118: dual mount. Legacy-префикс '/admin' удалить в Задаче 3.
 app.use(['/admin', '/api/admin'], adminLegacyRoutes); // legacy admin UI endpoints (moved from index.ts)
 
@@ -4554,6 +4557,10 @@ async function start() {
     const sqlite = await import('./config/db-sqlite');
     await sqlite.initSQLite();
     await sqlite.initSQLiteSchema();
+    // ТЗ-294 M4: второй файл БД контура «Мнения» (не смешивается с основным)
+    const sqliteOpinions = await import('./config/db-sqlite-opinions');
+    await sqliteOpinions.initSQLiteOpinions();
+    await sqliteOpinions.initSQLiteOpinionsSchema();
   } else {
     // PostgreSQL: создаём таблицы из schema.sql если их ещё нет
     try {
@@ -5298,12 +5305,41 @@ END $$`,
       name: 'idx_tg_posts_channel_date' },
     { sql: `CREATE INDEX IF NOT EXISTS idx_tg_posts_posted_at ON tg_posts(posted_at DESC)`,
       name: 'idx_tg_posts_posted_at' },
+    // ТЗ-294 v1.2 (бэкпорт в ТЗ-184): персистентный error_streak каналов —
+    // стрик ошибок фида в колонке БД вместо in-memory Map: переживает рестарт,
+    // читается админ-роутом/healthcheck из колонки. Идемпотентно
+    // (IF NOT EXISTS; SQLite-шим runMigration дедупит по PRAGMA table_info).
+    { sql: `ALTER TABLE tg_channels ADD COLUMN IF NOT EXISTS error_streak INT NOT NULL DEFAULT 0`,
+      name: 'tg_channels_error_streak' },
   ];
   for (const m of migrations) {
     try {
       await runMigration(m.sql, m.name);
     } catch (e: any) {
       console.log(`[DB] Migration warning for ${m.name}:`, e.message);
+    }
+  }
+
+  // ─── ТЗ-294 M3: boot-apply миграций контура «Мнения» в БД pulse_opinions ──
+  // Вариант третий, отдельно от основной БД: opinions_v1.sql через oquery
+  // сразу после подключения poolOpinions (контур фоновый, ручной endpoint
+  // не нужен). Идемпотентна (IF NOT EXISTS). Требует provisioning второй БД
+  // (M2, разовый SQL-ранбук для интегратора) — без него apply честно падает
+  // с ошибкой в лог, новостной контур не затронут. В SQLite-режиме схему
+  // создаёт initSQLiteOpinionsSchema() — здесь пропускаем.
+  if (!USE_SQLITE) {
+    try {
+      const fsOpinions = await import('fs');
+      const pathOpinions = await import('path');
+      // __dirname = /app/dist; opinions_v1.sql копируется в dist/migrations через Dockerfile
+      const opinionsSqlPath = pathOpinions.join(__dirname, 'migrations', 'opinions_v1.sql');
+      const opinionsSql = fsOpinions.readFileSync(opinionsSqlPath, 'utf-8');
+      for (const stmt of opinionsSql.split(';').map((s: string) => s.trim()).filter(Boolean)) {
+        await oquery(stmt);
+      }
+      console.log('[DB] opinions_v1.sql applied to pulse_opinions (boot-apply via oquery, idempotent)');
+    } catch (e: any) {
+      console.error('[DB] opinions_v1.sql boot-apply failed (pulse_opinions недоступна? нужен provisioning M2):', e.message);
     }
   }
 
@@ -5812,6 +5848,7 @@ END $$`,
       startMcpSecurityFlush(); // ТЗ-190: flush счётчиков безопасности /mcp раз в минуту
       startRadioCacheMaintenance({ isShuttingDown: () => shuttingDown }); // ТЗ-65: snapshot истории 60с + алерты 5м
       startTgIngestCron({ isShuttingDown: () => shuttingDown }); // ТЗ-184: инжест TG-каналов */5 мин, первый тик +7 мин после тихого окна
+      startOpinionIngestCron({ isShuttingDown: () => shuttingDown }); // ТЗ-294: инжест каналов «Мнения» */5 мин, первый тик +14 мин (офсет свободен)
     }
 
     // Sentiment Index — daily reset of vote_count_today / streak at 00:00 MSK (21:00 UTC)

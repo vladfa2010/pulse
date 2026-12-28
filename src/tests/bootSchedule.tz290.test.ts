@@ -258,6 +258,28 @@ async function main() {
     check('0 */6: 06:30 → false', m('0 */6 * * *', at('2026-12-27T06:30:00Z')) === false);
     // malformed
     check('невалидное выражение (4 поля) → false', m('0 * * *', at('2026-12-27T10:00:00Z')) === false);
+    // '1-59/5 * * * *' — ТЗ-294 фазовый сдвиг контура «Мнения»: тики :01/:06,
+    // новостной tg_ingest — в :00/:05 (*/5). Коллизии минут быть не должно.
+    check('1-59/5: 10:01 → true (тик мнений)', m('1-59/5 * * * *', at('2026-12-27T10:01:00Z')) === true);
+    check('1-59/5: 10:06 → true', m('1-59/5 * * * *', at('2026-12-27T10:06:00Z')) === true);
+    check('1-59/5: 10:56 → true (1+55)', m('1-59/5 * * * *', at('2026-12-27T10:56:00Z')) === true);
+    check('1-59/5: 10:00 → false (минута новостного тика)', m('1-59/5 * * * *', at('2026-12-27T10:00:00Z')) === false);
+    check('1-59/5: 10:05 → false (минута новостного тика)', m('1-59/5 * * * *', at('2026-12-27T10:05:00Z')) === false);
+    check('1-59/5: 10:02 → false', m('1-59/5 * * * *', at('2026-12-27T10:02:00Z')) === false);
+  }
+
+  console.log('── 12b. Фаза тиков мнений: исходник opinionRssFetcher регистрирует 1-59/5 ──');
+  {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+    const src = fs.readFileSync(path.join(__dirname, '..', 'services', 'opinionRssFetcher.ts'), 'utf-8');
+    check("opinionRssFetcher: расписание '1-59/5 * * * *' (не '*/5')",
+      src.includes("'1-59/5 * * * *'") && !src.includes("scheduleCronOnDispatcher('*/5"));
+    const newsSrc = fs.readFileSync(path.join(__dirname, '..', 'services', 'tgRssFetcher.ts'), 'utf-8');
+    check('новостной контур остался на */5 (фаза :00/:05)',
+      newsSrc.includes("scheduleCronOnDispatcher('*/5 * * * *'"));
   }
 
   console.log('── 13. TZ Europe/Moscow: сдвиг UTC+3 при матчинге ───────────────');
