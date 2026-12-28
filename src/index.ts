@@ -5333,7 +5333,17 @@ END $$`,
       const pathOpinions = await import('path');
       // __dirname = /app/dist; opinions_v1.sql копируется в dist/migrations через Dockerfile
       const opinionsSqlPath = pathOpinions.join(__dirname, 'migrations', 'opinions_v1.sql');
-      const opinionsSql = fsOpinions.readFileSync(opinionsSqlPath, 'utf-8');
+      // Стрип комментариев ДО split(';') — иначе «;» внутри «-- комментария»
+      // разрезает statement (класс инцидента ТЗ-215; поймано боем: «syntax error
+      // at end of input»).
+      const opinionsSqlRaw = fsOpinions.readFileSync(opinionsSqlPath, 'utf-8');
+      const opinionsSql = opinionsSqlRaw
+        .split('\n')
+        .map((line: string) => {
+          const ci = line.indexOf('--');
+          return ci >= 0 ? line.slice(0, ci) : line;
+        })
+        .join('\n');
       for (const stmt of opinionsSql.split(';').map((s: string) => s.trim()).filter(Boolean)) {
         await oquery(stmt);
       }
