@@ -202,9 +202,14 @@ if (USE_SQLITE) {
     try {
       const opinionsUrl = new URL(DATABASE_URL);
       opinionsUrl.pathname = `/${OPINIONS_DB_NAME}`;
+      // Render-наследие: DATABASE_URL может тащить ?sslmode=require — локальный
+      // контейнерный PG SSL не принимает («server does not support SSL»).
+      // Вырезаем ssl-параметры строки, дальше решает явная опция ssl ниже.
+      opinionsUrl.searchParams.delete('sslmode');
+      opinionsUrl.searchParams.delete('ssl');
       opinionsConfig = {
         connectionString: opinionsUrl.toString(),
-        ssl: /localhost|127\.0\.0\.1|::1/.test(opinionsUrl.hostname) ? false : { rejectUnauthorized: false },
+        ssl: /localhost|127\.0\.0\.1|::1|^postgres$|^pulse-postgres$/.test(opinionsUrl.hostname) ? false : { rejectUnauthorized: false },
       };
     } catch {
       console.error('[DB] Failed to parse DATABASE_URL for poolOpinions — opinions contour disabled');
