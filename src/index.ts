@@ -28,6 +28,7 @@ import { slugify } from './utils/slugify';
 import { debugGuard } from './middleware/debugGuard';
 import authRoutes from './routes/auth';
 import newsRoutes from './routes/news';
+import hubRoutes from './routes/hub';
 import factCheckRoutes from './routes/factCheck';
 import factCheckRequestsRoutes from './routes/factCheckRequests';
 import { startFactCheckCron } from './services/factCheck';
@@ -3713,6 +3714,7 @@ app.use('/api/auth/verify-code', passwordResetFlowLimiter);
 app.use('/api/auth/reset-password', passwordResetFlowLimiter);
 app.use('/api/auth', authLimiter, authRoutes);  // Строгий лимит (15/15min) — защита от брутфорса
 app.use('/api/news', newsRoutes);       // GET /api/news, /api/news/:tag (должен быть первым, т.к. содержит публичные маршруты)
+app.use('/api/hub', hubRoutes);         // ТЗ-295: хаб экспертов — лента TG-постов (только авторизованным)
 app.use('/api/news', factCheckRoutes);  // POST/GET /api/news/:id/fact-check
 app.use('/api/fact-check', factCheckRequestsRoutes); // Ad-hoc фактчекинг (TZ_FACTCHECK_PAGE v1.3)
 app.use('/api/market', marketPublicRoutes); // Public market data: /api/market/news-chart (TZ-3)
