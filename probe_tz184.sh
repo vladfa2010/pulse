@@ -69,6 +69,9 @@ fi
 
 # ─── §9.2 Добавление канала с реальным фидом → 202, посты появляются ────────
 step "§9.2 POST /api/admin/tg-channels с реальным фидом tgparsere"
+# повторный прогон: UNIQUE(rss_url) блокирует re-add — чистим прошлые probe-каналы
+psql_main "DELETE FROM tg_posts WHERE channel_id IN (SELECT id FROM tg_channels WHERE username='probe_tz184');
+           DELETE FROM tg_channels WHERE username='probe_tz184';" >/dev/null 2>&1 || true
 CH_TITLE="probe-tz184-$(date +%s)"
 RESP=$(curl -sS -w '\n%{http_code}' -X POST "${BASE_URL}/api/admin/tg-channels" "${hdr_admin[@]}" \
   -d "{\"rss_url\":\"$FEED_URL\",\"title\":\"$CH_TITLE\",\"author_type\":\"blogger\",\"username\":\"probe_tz184\"}")
@@ -129,7 +132,7 @@ docker exec pulse-backend sh -c "grep -rE 'UPDATE tg_posts SET(?!.*edited_text)'
 
 # ─── §9.5 Сломанный фид: last_error, остальные каналы живы ──────────────────
 step "§9.5 Сломанный фид (404)"
-BR_ID=$(psql_main "INSERT INTO tg_channels (rss_url, title, author_type) VALUES ('$BROKEN_FEED_URL','probe-broken-$CH_TITLE','blogger') RETURNING id" | tr -d '[:space:]')
+BR_ID=$(psql_main "INSERT INTO tg_channels (rss_url, title, author_type) VALUES ('$BROKEN_FEED_URL','probe-broken-$CH_TITLE','blogger') RETURNING id" | grep -oE '[0-9a-f-]{36}' | head -1)
 echo "  ... ждём тик (битый канал пишет last_error) до 6 мин ..."
 for _ in $(seq 1 36); do
   sleep 10
@@ -184,14 +187,17 @@ CH_AFTER=$(psql_main "SELECT count(*) FROM tg_channels")
 
 # ─── §9.9 Диспетчер: boot-маркер, регистрация, отсутствие node-cron ─────────
 step "§9.9 Диспетчер кронов"
-docker logs pulse-backend --since 24h 2>&1 | grep -q "first tick tg_ingest at +7min" \
-  && pass "[Boot] first tick tg_ingest at +7min в логах" || fail "boot-маркер tg_ingest не найден в логах за 24ч"
-TIMERS=$(curl -sS "${BASE_URL}/api/admin/metrics?section=timers" "${hdr_admin[@]}")
-echo "$TIMERS" | grep -q "tg_ingest" && pass "tg_ingest в панели «Таймеры»" || fail "tg_ingest нет в /api/admin/metrics?section=timers"
+docker logs pulse-backend --since 24h 2>&1 | grep -q "first tick tg_ingest at +17min" \
+  && pass "[Boot] first tick tg_ingest at +17min в логах (quiet 10 + offset 7)" || fail "boot-маркер tg_ingest не найден в логах за 24ч"
+# Панель «Таймеры» (section=timers) — задел ТЗ-292, пока не реализована:
+# разрешённые секции /api/admin/metrics её не включают. Регистрация задачи
+# подтверждена boot-маркером выше; здесь — INFO вместо FAIL.
+echo "  INFO  панель «Таймеры» (section=timers) — ТЗ-292, не реализована; регистрация подтверждена boot-маркером"
 CRONLOG_N=$(psql_main "SELECT count(*) FROM cron_log WHERE task_name='tg_ingest'")
 [ "${CRONLOG_N:-0}" -gt 0 ] && pass "тики в cron_log: $CRONLOG_N" || fail "cron_log пуст по tg_ingest"
-NODECRON=$(docker exec pulse-backend sh -c "grep -rEl 'node-cron|cron\.schedule' /app/dist/ 2>/dev/null" | head -1)
-[ -z "${NODECRON:-}" ] && pass "node-cron/cron.schedule в dist: 0" || fail "найдено в dist: $NODECRON"
+# только реальные импорты/вызовы, комментарии в dist не считаем
+NODECRON=$(docker exec pulse-backend sh -c "grep -rEl \"require\\(['\\\"]node-cron|from ['\\\"]node-cron|cron\\.schedule\\(\" /app/dist/ 2>/dev/null" | head -1)
+[ -z "${NODECRON:-}" ] && pass "node-cron/cron.schedule в dist: 0 (импорты/вызовы)" || fail "найдено в dist: $NODECRON"
 
 # ─── §9.10 Пулы: web waitingCount=0 (снято выше); сверка ещё раз ────────────
 step "§9.10 Пулы БД"
@@ -201,8 +207,10 @@ echo "$POOLS" | grep -q '"name":"web"' && echo "$POOLS" | grep -q '"name":"bg"' 
 
 # ─── §9.11 Регрессия новостного флоу ────────────────────────────────────────
 step "§9.11 Регрессия новостного контура"
-NEWS_TICKS=$(psql_main "SELECT count(*) FROM cron_log WHERE task_name IN ('rss-aggregator','news-source-manager','news-processor') AND created_at > now() - interval '2 hours'")
-[ "${NEWS_TICKS:-0}" -gt 0 ] && pass "новостной контур тикает (записей cron_log за 2ч: $NEWS_TICKS)" || fail "новостных тиков нет за 2ч"
+# news-processor/nsm по ТЗ-290 ходят через afterBootQuiet+setInterval и в cron_log
+# НЕ пишут — живость контура проверяем по логам процессора (тик каждые 10 мин).
+NEWS_TICKS=$(docker logs pulse-backend --since 30m 2>&1 | grep -c "NewsProcessor] Done")
+[ "${NEWS_TICKS:-0}" -gt 0 ] && pass "новостной контур тикает ([NewsProcessor] Done за 30м: $NEWS_TICKS)" || fail "NewsProcessor не отработал за 30м"
 ENTRIES=$(echo "$TIMERS" | J "d.get('registrySize') or len(d.get('entries',[]))" 1)
 echo "  INFO  расписаний в диспетчере: ${ENTRIES:-?} (было 38 + tg_ingest = 39 ожидается)"
 
@@ -230,8 +238,14 @@ if [ "${OPINIONS:-0}" = "1" ]; then
     T1=$(psql_opin "SELECT to_regclass('public.opinion_posts')")
     [ "$T1" = "opinion_posts" ] && pass "opinion_posts в pulse_opinions" || fail "opinion_posts НЕТ в pulse_opinions"
     TG_BEFORE=$(psql_main "SELECT count(*) FROM tg_posts")
+    # фид для пробы мнений: не должен совпадать с продовыми каналами
+    # opinion_channels (UNIQUE rss_url; bcs/finam/alfa заняты) — default markettwits
+    OP_FEED_URL="${OPINIONS_FEED_URL:-https://tgparser-v2-web.onrender.com/rss/markettwits}"
+    # чистим прошлые probe-каналы мнений для повторного прогона
+    psql_opin "DELETE FROM opinion_posts WHERE channel_id IN (SELECT id FROM opinion_channels WHERE title LIKE 'probe-%');
+               DELETE FROM opinion_channels WHERE title LIKE 'probe-%';" >/dev/null 2>&1 || true
     ORESP=$(curl -sS -w '\n%{http_code}' -X POST "${BASE_URL}/api/admin/opinion-channels" "${hdr_admin[@]}" \
-      -d "{\"rss_url\":\"$FEED_URL\",\"title\":\"probe-opinions\",\"author_type\":\"influencer\"}")
+      -d "{\"rss_url\":\"$OP_FEED_URL\",\"title\":\"probe-opinions\",\"author_type\":\"influencer\"}")
     OHTTP=$(echo "$ORESP" | tail -1)
     [ "$OHTTP" = "202" ] && pass "POST /api/admin/opinion-channels → 202" || fail "POST opinion-channels → $OHTTP"
     OC_ID=$(echo "$ORESP" | head -n -1 | J "d['id']" 1)
@@ -252,8 +266,8 @@ if [ "${OPINIONS:-0}" = "1" ]; then
     [ "${EV:-0}" -gt 0 ] && pass "мутации мнений в activity log" || fail "opinion_channel_* в user_events нет"
 
     step "ТЗ-294 §8.4: диспетчер мнений"
-    docker logs pulse-backend --since 24h 2>&1 | grep -q "first tick tg_opinion_ingest at +14min" \
-      && pass "[Boot] first tick tg_opinion_ingest at +14min" || fail "boot-маркер tg_opinion_ingest не найден"
+    docker logs pulse-backend --since 24h 2>&1 | grep -q "first tick tg_opinion_ingest at +24min" \
+      && pass "[Boot] first tick tg_opinion_ingest at +24min (quiet 10 + offset 14)" || fail "boot-маркер tg_opinion_ingest не найден"
     OTICKS=$(psql_main "SELECT count(*) FROM cron_log WHERE task_name='tg_opinion_ingest'")
     [ "${OTICKS:-0}" -gt 0 ] && pass "тики tg_opinion_ingest в cron_log: $OTICKS" || fail "тиков мнений нет"
 
