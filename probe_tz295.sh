@@ -117,7 +117,7 @@ F3=$(curl -sS "${BASE_URL}/api/hub/feed?channel_id=$CH_ID&author_type=broker&lim
 [ "$F3" = "25" ] && pass "комбинация фильтров → 25" || fail "комбинация → $F3"
 F4=$(curl -sS "${BASE_URL}/api/hub/feed?channel_id=$CH_ID&author_type=gov&limit=50" "${hdr[@]}" | J "len(d['posts'])")
 [ "$F4" = "0" ] && pass "комбинация без пересечений → 0" || fail "gov+channel → $F4"
-CODE=$(curl -sS -o /dev/null -w '%{http_code}' "${BASE_URL}/api/hub/feed?author_type=influencer" "${hdr[@]}")
+CODE=$(curl -sS -o /dev/null -w '%{http_code}' "${BASE_URL}/api/hub/feed?author_type=analyst" "${hdr[@]}")
 [ "$CODE" = "400" ] && pass "невалидный author_type → 400" || fail "невалидный author_type → $CODE"
 CODE=$(curl -sS -o /dev/null -w '%{http_code}' "${BASE_URL}/api/hub/feed?channel_id=junk" "${hdr[@]}")
 [ "$CODE" = "400" ] && pass "невалидный channel_id → 400" || fail "невалидный channel_id → $CODE"
@@ -168,8 +168,8 @@ TG_TICKS=$(psql_main "SELECT count(*) FROM cron_log WHERE task_name='tg_ingest' 
 step "Уборка probe-данных"
 psql_opin "DELETE FROM opinion_posts WHERE channel_id='$CH_ID';
            DELETE FROM opinion_channels WHERE id='$CH_ID';
-           DELETE FROM opinion_channels WHERE rss_url LIKE 'https://example.com/probe-tz295-inactive-%';
-           DELETE FROM user_sessions WHERE user_id='$TMP_UID';
+           DELETE FROM opinion_channels WHERE rss_url LIKE 'https://example.com/probe-tz295-inactive-%';" >/dev/null 2>&1
+psql_main "DELETE FROM user_sessions WHERE user_id='$TMP_UID';
            DELETE FROM user_events WHERE user_id='$TMP_UID';
            DELETE FROM users WHERE id='$TMP_UID';" >/dev/null 2>&1
 LEFT=$(($(psql_opin "SELECT (SELECT count(*) FROM opinion_posts WHERE channel_id='$CH_ID') + (SELECT count(*) FROM opinion_channels WHERE id='$CH_ID')") + $(psql_main "SELECT (SELECT count(*) FROM users WHERE id='$TMP_UID') + (SELECT count(*) FROM user_sessions WHERE user_id='$TMP_UID')")))
