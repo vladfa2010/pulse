@@ -1223,7 +1223,7 @@ export async function initSQLiteSchema(): Promise<void> {
     CREATE TABLE IF NOT EXISTS tg_post_analysis (
       post_id TEXT PRIMARY KEY REFERENCES tg_posts(id) ON DELETE CASCADE,
       post_type TEXT NOT NULL CHECK (post_type IN
-        ('forecast','forecast_conditional','trade','review','opinion','news','noise')),
+        ('forecast','forecast_conditional','trade','idea','review','opinion','news','noise')),
       sentiment TEXT NOT NULL CHECK (sentiment IN ('positive','negative','neutral')),
       sentiment_score INTEGER NOT NULL DEFAULT 0,  -- шкала -5..+5
       topics TEXT NOT NULL DEFAULT '[]',           -- JSON-строка (TEXT[] в PG)

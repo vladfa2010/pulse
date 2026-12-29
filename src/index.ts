@@ -5337,6 +5337,16 @@ END $$`,
       name: 'idx_tg_analysis_type' },
     { sql: `CREATE INDEX IF NOT EXISTS idx_tg_analysis_sentiment ON tg_post_analysis(sentiment)`,
       name: 'idx_tg_analysis_sentiment' },
+    // ТЗ-185 v2 (2026-12-29): таксономия +тип idea (решение владельца после
+    // ручной разметки). CHECK-констрейнт post_type пересоздаём идемпотентно;
+    // PG-полный DDL — src/migrations/tg_analysis_v3.sql. В SQLite CREATE TABLE
+    // выше (IF NOT EXISTS) не пересоздаёт старые dev-файлы — допустимо, dev-БД
+    // пересоздаются; свежие получат 8 типов сразу.
+    { sql: USE_SQLITE ? 'SELECT 1' : `ALTER TABLE tg_post_analysis DROP CONSTRAINT IF EXISTS tg_post_analysis_post_type_check`,
+      name: 'tg_analysis_drop_type_check' },
+    { sql: USE_SQLITE ? 'SELECT 1' : `ALTER TABLE tg_post_analysis ADD CONSTRAINT tg_post_analysis_post_type_check
+      CHECK (post_type IN ('forecast','forecast_conditional','trade','idea','review','opinion','news','noise'))`,
+      name: 'tg_analysis_type_check_v3' },
   ];
   for (const m of migrations) {
     try {
