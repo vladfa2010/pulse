@@ -130,6 +130,9 @@ export const USER_EVENT_TYPES = [
   'opinion_channel_added',
   'opinion_channel_updated',
   'opinion_channel_archived',
+  // ТЗ-185→контур «Мнения»: аудит ручного backfill LLM-анализа (эпик ТЗ-182,
+  // этап 3). Рутинный запуск админкой, в TG-алерты не добавляется.
+  'opinion_analysis_backfill_started',
 ] as const;
 
 export type UserEventType = typeof USER_EVENT_TYPES[number];

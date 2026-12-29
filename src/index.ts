@@ -97,6 +97,7 @@ import { mountMcp } from './mcp/index'; // ТЗ-183 Задача 1: трансп
 import { startTagFactoryBackfillFlush } from './services/tagFactory'; // TZ-288: батч-дренаж ретроскана фабрики (паттерн start*Cron, isShuttingDown инъекцией)
 import { startTgIngestCron } from './services/tgRssFetcher'; // ТЗ-184: инжест TG-каналов через RSS каждые 5 мин (эпик ТЗ-182, этап 1)
 import { startTgClassifyCron } from './services/tgPostProcessor'; // ТЗ-185: LLM-классификация TG-постов каждые 5 мин (эпик ТЗ-182, этап 2)
+import { startOpinionClassifyCron } from './services/opinionPostProcessor'; // ТЗ-185→«Мнения»: LLM-классификация постов контура «Мнения» каждые 5 мин (эпик ТЗ-182, этап 3)
 import { startOpinionIngestCron } from './services/opinionRssFetcher'; // ТЗ-294: инжест каналов «Мнения» каждые 5 мин, БД pulse_opinions (эпик ТЗ-182, этап 2)
 import { startMcpCounterFlush } from './mcp/counters'; // ТЗ-185 Задача 1: requests_count, flush раз в минуту
 import { startMcpSecurityFlush } from './mcp/securityStats'; // ТЗ-190: счётчики безопасности /mcp, flush раз в минуту
@@ -5389,6 +5390,33 @@ END $$`,
     }
   }
 
+  // ─── ТЗ-185→«Мнения»: boot-apply opinions_analysis_v1.sql в pulse_opinions ─
+  // Зеркало tg_post_analysis (ТЗ-185) на контур «Мнения»: opinion_post_analysis
+  // через oquery, тем же стрипом комментариев (класс инцидента ТЗ-215).
+  // SQLite-режим: схему создаёт initSQLiteOpinionsSchema() — пропускаем.
+  if (!USE_SQLITE) {
+    try {
+      const fsOp = await import('fs');
+      const pathOp = await import('path');
+      // __dirname = /app/dist; opinions_analysis_v1.sql копируется в dist/migrations через Dockerfile
+      const opSqlPath = pathOp.join(__dirname, 'migrations', 'opinions_analysis_v1.sql');
+      const opSqlRaw = fsOp.readFileSync(opSqlPath, 'utf-8');
+      const opSql = opSqlRaw
+        .split('\n')
+        .map((line: string) => {
+          const ci = line.indexOf('--');
+          return ci >= 0 ? line.slice(0, ci) : line;
+        })
+        .join('\n');
+      for (const stmt of opSql.split(';').map((s: string) => s.trim()).filter(Boolean)) {
+        await oquery(stmt);
+      }
+      console.log('[DB] opinions_analysis_v1.sql applied to pulse_opinions (boot-apply via oquery, idempotent)');
+    } catch (e: any) {
+      console.error('[DB] opinions_analysis_v1.sql boot-apply failed (pulse_opinions недоступна?):', e.message);
+    }
+  }
+
   // ─── Calendar v2: model + migration + canonical rebuild ─────────────────
   try {
     await runCalendarV2Migrations();
@@ -5896,6 +5924,7 @@ END $$`,
       startTgIngestCron({ isShuttingDown: () => shuttingDown }); // ТЗ-184: инжест TG-каналов */5 мин, первый тик +7 мин после тихого окна
       startOpinionIngestCron({ isShuttingDown: () => shuttingDown }); // ТЗ-294: инжест каналов «Мнения» */5 мин, первый тик +14 мин (офсет свободен)
       startTgClassifyCron({ isShuttingDown: () => shuttingDown }); // ТЗ-185: классификация TG-постов */5 мин, первый тик +8 мин (офсет свободен), boot-grace батч 10
+      startOpinionClassifyCron({ isShuttingDown: () => shuttingDown }); // ТЗ-185→«Мнения»: классификация постов «Мнений» */5 мин, первый тик +9 мин (офсет свободен), boot-grace батч 10
     }
 
     // Sentiment Index — daily reset of vote_count_today / streak at 00:00 MSK (21:00 UTC)

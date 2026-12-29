@@ -15,6 +15,11 @@ export const HUB_AUTHOR_TYPES = ['broker', 'influencer', 'company', 'blogger', '
 // обе диалектные ветки таблиц opinion_* контура «Мнения» (паттерн db-sqlite-opinions.ts).
 const CHANNEL_ID_RE = /^[0-9a-fA-F]{32}$|^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
+// Таксономия LLM-классификатора (ТЗ-185, 8 типов) — фильтр type ленты
+// (задача 1 ТЗ-188): type задан → INNER JOIN opinion_post_analysis, посты
+// без разметки из выдачи выпадают.
+export const HUB_POST_TYPES = ['forecast', 'forecast_conditional', 'trade', 'idea', 'review', 'opinion', 'news', 'noise'] as const;
+
 export const HubFeedQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(50).default(20),
   offset: z.coerce.number().int().min(0).default(0),
@@ -24,6 +29,8 @@ export const HubFeedQuerySchema = z.object({
   author_type: z.enum(HUB_AUTHOR_TYPES, {
     errorMap: () => ({ message: 'author_type: broker | influencer | company | blogger | gov' }),
   }).optional(),
-  // Зарезервирован под ТЗ-185 (классификация) — принимаем и игнорируем.
-  type: z.string().max(50).optional(),
+  // ТЗ-188 задача 1: фильтр по типу поста из opinion_post_analysis (ТЗ-185→«Мнения»)
+  type: z.enum(HUB_POST_TYPES, {
+    errorMap: () => ({ message: 'type: forecast | forecast_conditional | trade | idea | review | opinion | news | noise' }),
+  }).optional(),
 });

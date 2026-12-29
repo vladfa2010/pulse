@@ -13,6 +13,8 @@
  *   PATCH  /api/admin/opinion-channels/:id          — is_active/title/author_type
  *   DELETE /api/admin/opinion-channels/:id          — НЕ удаляет посты: is_active=false
  *   GET    /api/admin/opinion-channels/:id/posts    — архив (выжимка ≤ 200 символов)
+ *   POST   /api/admin/opinion-analysis/backfill     — ТЗ-185→«Мнения»: ручной LLM-backfill → 202 (409 при активном)
+ *   GET    /api/admin/opinion-analysis/stats?days= — ТЗ-185→«Мнения»: сводка по типам / сентимент по каналам / топ тем
  *
  * Данные мнений — только через oquery (БД pulse_opinions). activityLog /
  * adminMiddleware — инфраструктура основного контура (query). Мутации — в
@@ -21,7 +23,7 @@
 
 import { Router } from 'express';
 import crypto from 'crypto';
-import { oquery } from '../config/db';
+import { oquery, query } from '../config/db'; // oquery — данные мнений (pulse_opinions); query — инфраструктура (cron_log, activityLog)
 import { adminMiddleware } from '../middleware/admin';
 import { AuthRequest } from '../middleware/auth';
 import { validate } from '../middleware/validate';
@@ -29,9 +31,20 @@ import {
   CreateOpinionChannelSchema,
   UpdateOpinionChannelSchema,
   OpinionPostsQuerySchema,
+  OpinionAnalysisBackfillSchema,
+  OpinionAnalysisStatsQuerySchema,
 } from '../schemas/opinionChannels';
 import { probeFeed, syncChannelInBg, getErrorStreak } from '../services/opinionRssFetcher';
+import {
+  backfillAnalysis,
+  countPending,
+  getAnalysisStats,
+  tryAcquireBackfill,
+  releaseBackfill,
+  BATCH_SIZE,
+} from '../services/opinionPostProcessor'; // ТЗ-185→«Мнения»: LLM-классификация постов
 import { logUserEvent } from '../services/activityLog';
+import { runInBg } from '../config/db-pool-context'; // ТЗ-289: фон из web-роута — в bg-пул
 
 const router = Router();
 const USE_SQLITE = process.env.USE_SQLITE === 'true';
@@ -248,6 +261,100 @@ router.get('/opinion-channels/:id/posts', adminMiddleware, validate(OpinionPosts
   } catch (err: any) {
     console.error('[AdminOpinionChannels] posts failed:', err.message);
     res.status(500).json({ error: 'Failed to list opinion posts' });
+  }
+});
+
+// ─── ТЗ-185→«Мнения»: ручной backfill LLM-анализа + статистика ──────────────
+//
+// POST /api/admin/opinion-analysis/backfill {channel_id} → 202 сразу (runInBg —
+// LLM-цикл не жжёт web-пул, ТЗ-289), оценка posts_pending и posts_pending/20
+// LLM-вызовов. Повторный запуск при активном → 409 (атомарный гейт
+// tryAcquireBackfill ДО первого await; release при 404 канала).
+// GET  /api/admin/opinion-analysis/stats?days= — сводка по типам (все 8),
+// сентимент по каналам, топ-20 тем за период.
+
+router.post('/opinion-analysis/backfill', adminMiddleware, validate(OpinionAnalysisBackfillSchema), async (req: AuthRequest, res) => {
+  const { channel_id } = req.body;
+  const adminId = req.user!.userId;
+
+  // Антигонка: атомарный захват ДО первого await — иначе второй POST в
+  // окне ~1 RTT проскакивал на 202 вместо 409.
+  if (!tryAcquireBackfill()) {
+    return res.status(409).json({ error: 'Backfill already running', task: 'opinion_analysis_backfill' });
+  }
+
+  try {
+    const existing = await oquery(`SELECT id, title FROM opinion_channels WHERE id = $1`, [channel_id]);
+    if (existing.rows.length === 0) {
+      releaseBackfill();
+      return res.status(404).json({ error: 'Channel not found' });
+    }
+
+    const postsPending = await countPending(channel_id);
+    const estimatedCalls = Math.ceil(postsPending / BATCH_SIZE);
+
+    logUserEvent(adminId, 'opinion_analysis_backfill_started', {
+      channel_id, title: existing.rows[0].title, posts_pending: postsPending, estimated_llm_calls: estimatedCalls,
+    }).catch(() => undefined);
+
+    // LLM-цикл — строго в bg-пуле (ТЗ-289); гейт уже захвачен, сброс —
+    // в finally backfillAnalysis
+    void runInBg(async () => {
+      const logId = await (async () => {
+        try {
+          const r = await query(
+            `INSERT INTO cron_log (task_name, status) VALUES ($1, 'running') RETURNING id`,
+            ['opinion_analysis_backfill'],
+          );
+          return r.rows[0]?.id;
+        } catch {
+          return 0;
+        }
+      })();
+      try {
+        const r = await backfillAnalysis(channel_id);
+        if (logId) {
+          await query(
+            `UPDATE cron_log SET finished_at = ${USE_SQLITE ? "datetime('now')" : 'NOW()'}, articles_fetched = $1, articles_saved = $2, status = 'success' WHERE id = $3`,
+            [r.processed, r.processed, logId],
+          ).catch(() => undefined);
+        }
+      } catch (err: any) {
+        console.error('[AdminOpinionChannels] backfill failed:', err?.message);
+        if (logId) {
+          await query(
+            `UPDATE cron_log SET finished_at = ${USE_SQLITE ? "datetime('now')" : 'NOW()'}, errors = $1, status = 'warning' WHERE id = $2`,
+            [String(err?.message || err).slice(0, 300), logId],
+          ).catch(() => undefined);
+        }
+      }
+    });
+
+    return res.status(202).json({
+      status: 'accepted',
+      channel_id,
+      posts_pending: postsPending,
+      estimated_llm_calls: estimatedCalls,
+      message: 'Backfill started in background',
+    });
+  } catch (err: any) {
+    releaseBackfill();
+    console.error('[AdminOpinionChannels] backfill start failed:', err.message);
+    res.status(500).json({ error: 'Failed to start backfill' });
+  }
+});
+
+// ─── ТЗ-185→«Мнения»: статистика анализа ────────────────────────────────────
+
+router.get('/opinion-analysis/stats', adminMiddleware, validate(OpinionAnalysisStatsQuerySchema), async (req, res) => {
+  const { days } = req.query as unknown as { days: number };
+
+  try {
+    const stats = await getAnalysisStats(days);
+    res.json(stats);
+  } catch (err: any) {
+    console.error('[AdminOpinionChannels] opinion-analysis stats failed:', err.message);
+    res.status(500).json({ error: 'Failed to load opinion analysis stats' });
   }
 });
 

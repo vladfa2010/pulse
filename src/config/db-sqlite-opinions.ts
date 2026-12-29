@@ -180,6 +180,27 @@ export async function initSQLiteOpinionsSchema(): Promise<void> {
     );
     CREATE INDEX IF NOT EXISTS idx_op_posts_channel_date ON opinion_posts(channel_id, posted_at DESC);
     CREATE INDEX IF NOT EXISTS idx_op_posts_posted_at ON opinion_posts(posted_at DESC);
+
+    -- ═══════════════════════════════════════════════════════════════════════
+    -- ТЗ-185→контур «Мнения»: LLM-классификация постов (PG-зеркало:
+    -- src/migrations/opinions_analysis_v1.sql). UUID→TEXT, TIMESTAMPTZ→TEXT
+    -- datetime('now'), TEXT[]→JSON-строка (паритет с tg_post_analysis).
+    -- ═══════════════════════════════════════════════════════════════════════
+    CREATE TABLE IF NOT EXISTS opinion_post_analysis (
+      post_id TEXT PRIMARY KEY REFERENCES opinion_posts(id) ON DELETE CASCADE,
+      post_type TEXT NOT NULL CHECK (post_type IN
+        ('forecast','forecast_conditional','trade','idea','review','opinion','news','noise')),
+      sentiment TEXT NOT NULL CHECK (sentiment IN ('positive','negative','neutral')),
+      sentiment_score INTEGER NOT NULL DEFAULT 0,  -- шкала -5..+5
+      topics TEXT NOT NULL DEFAULT '[]',           -- JSON-строка (TEXT[] в PG)
+      tickers_mentioned TEXT NOT NULL DEFAULT '[]',-- JSON-строка (TEXT[] в PG)
+      llm_model TEXT NOT NULL,
+      llm_attempts INTEGER NOT NULL DEFAULT 0,
+      llm_error TEXT,
+      analyzed_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_op_analysis_type ON opinion_post_analysis(post_type);
+    CREATE INDEX IF NOT EXISTS idx_op_analysis_sentiment ON opinion_post_analysis(sentiment);
   `;
 
   const statements = schema.split(';').filter(s => s.trim());

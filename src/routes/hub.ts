@@ -7,8 +7,9 @@
  *
  * Решение 2026-12-29: лента читает контур «Мнения» (брокеры/инфлюенсеры) —
  * новостный контур tg_channels остаётся архивом под будущие сюжеты.
- * Задел ТЗ-188: саммари дня и фильтр type потребуют аналога tg_post_analysis
- * в pulse_opinions (этап 3) — параметр type уже зарезервирован в API.
+ * ТЗ-188 задача 1: фильтр type (по opinion_post_analysis, LLM-классификация
+ * ТЗ-185→контур «Мнения») активен: type задан → INNER JOIN, неразмеченные
+ * посты из выдачи выпадают.
  *
  * Read-only потребитель. Строго:
  *   - НЕТ записей в opinion_* и news — только SELECT;
@@ -35,14 +36,16 @@ const USE_SQLITE = process.env.USE_SQLITE === 'true';
 // ─── Лента постов ───────────────────────────────────────────────────────────
 
 router.get('/feed', authMiddleware, validate(HubFeedQuerySchema), async (req, res) => {
-  const { limit, offset, channel_id, author_type } = req.query as unknown as {
+  const { limit, offset, channel_id, author_type, type } = req.query as unknown as {
     limit: number;
     offset: number;
     channel_id?: string;
     author_type?: string;
+    type?: string;
   };
-  // type принимаем и игнорируем (зарезервирован под ТЗ-185/188, классификация
-  // контура «Мнения» — этап 3).
+  // ТЗ-188 задача 1: type — фильтр по post_type из opinion_post_analysis
+  // (LLM-классификация ТЗ-185→контур «Мнения»). Задан → INNER JOIN: посты
+  // без разметки из выдачи выпадают; не задан — запрос без изменений.
 
   try {
     const excerpt = USE_SQLITE ? 'SUBSTR(p.text, 1, 200)' : 'LEFT(p.text, 200)';
@@ -56,6 +59,13 @@ router.get('/feed', authMiddleware, validate(HubFeedQuerySchema), async (req, re
       params.push(author_type);
       cond.push(`c.author_type = $${params.length}`);
     }
+    const typeJoin = type
+      ? `JOIN opinion_post_analysis a ON a.post_id = p.id AND a.post_type = $${params.length + 1}`
+      : '';
+    if (type) {
+      params.push(type);
+      cond.push(`a.post_type = $${params.length}`);
+    }
     params.push(limit, offset);
 
     const result = await oquery(
@@ -64,6 +74,7 @@ router.get('/feed', authMiddleware, validate(HubFeedQuerySchema), async (req, re
               c.id AS channel_id, c.title, c.username, c.author_type
        FROM opinion_posts p
        JOIN opinion_channels c ON c.id = p.channel_id
+       ${typeJoin}
        WHERE ${cond.join(' AND ')}
        ORDER BY p.posted_at DESC, p.id DESC
        LIMIT $${params.length - 1} OFFSET $${params.length}`,
