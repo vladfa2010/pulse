@@ -45,7 +45,7 @@ import {
   type PostType,
 } from './tgPostProcessor'; // единый источник таксономии, промпта и пре-фильтра
 
-export { isHeuristicNoise };
+export { isHeuristicNoise, MAX_LLM_ATTEMPTS }; // паритет экспортов с tgPostProcessor
 
 const USE_SQLITE = process.env.USE_SQLITE === 'true';
 const KIMI_MODEL = process.env.KIMI_MODEL || 'kimi-k2.6';

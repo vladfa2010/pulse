@@ -63,8 +63,7 @@ router.get('/feed', authMiddleware, validate(HubFeedQuerySchema), async (req, re
       ? `JOIN opinion_post_analysis a ON a.post_id = p.id AND a.post_type = $${params.length + 1}`
       : '';
     if (type) {
-      params.push(type);
-      cond.push(`a.post_type = $${params.length}`);
+      params.push(type); // условие post_type живёт в ON джойна, в WHERE не дублируем
     }
     params.push(limit, offset);
 
