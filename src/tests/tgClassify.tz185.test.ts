@@ -296,6 +296,8 @@ async function main() {
 
   llmCalls = 0;
   const r1 = await tp.processUnanalyzedPosts(20);
+  check('usage проброшен в результат тика (tokens_in=100, tokens_out=50 из мока)',
+    r1.tokensIn === 100 && r1.tokensOut === 50, { tokensIn: r1.tokensIn, tokensOut: r1.tokensOut });
   check('«Сбер: цель 350 до конца года» → forecast',
     analysisOf(caseForecast)?.post_type === 'forecast', analysisOf(caseForecast));
   check('tickers_mentioned содержит SBER',
@@ -400,6 +402,15 @@ async function main() {
   check('только ссылка → noise', tp.isHeuristicNoise('https://t.me/channel/123') === true);
   check('только эмодзи → noise', tp.isHeuristicNoise('🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀') === true);
   check('эмодзи + текст → не noise', tp.isHeuristicNoise('🚀 Сбер отчитался лучше ожиданий, рынок растёт третий день') === false);
+
+  console.log('── 10. Антигонка 409-гейта backfill (правка по ревью) ─────────────');
+
+  check('первый tryAcquireBackfill → true', tp.tryAcquireBackfill() === true);
+  check('повторный tryAcquireBackfill при занятом → false', tp.tryAcquireBackfill() === false);
+  tp.releaseBackfill();
+  check('releaseBackfill → isBackfillRunning false', tp.isBackfillRunning() === false);
+  check('после release захват снова true', tp.tryAcquireBackfill() === true);
+  tp.releaseBackfill();
 
   console.log('── 9. Zod-схемы admin API ────────────────────────────────────────');
 

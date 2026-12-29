@@ -36,7 +36,8 @@ import {
   backfillAnalysis,
   countPending,
   getAnalysisStats,
-  isBackfillRunning,
+  tryAcquireBackfill,
+  releaseBackfill,
   BATCH_SIZE,
 } from '../services/tgPostProcessor'; // ТЗ-185: LLM-классификация постов
 import { logUserEvent } from '../services/activityLog';
@@ -273,14 +274,17 @@ router.post('/tg-analysis/backfill', adminMiddleware, validate(TgAnalysisBackfil
   const { channel_id } = req.body;
   const adminId = req.user!.userId;
 
+  // Антигонка: атомарный захват ДО первого await — иначе второй POST в
+  // окне ~1 RTT проскакивал на 202 вместо 409.
+  if (!tryAcquireBackfill()) {
+    return res.status(409).json({ error: 'Backfill already running', task: 'tg_analysis_backfill' });
+  }
+
   try {
     const existing = await query(`SELECT id, title FROM tg_channels WHERE id = $1`, [channel_id]);
     if (existing.rows.length === 0) {
+      releaseBackfill();
       return res.status(404).json({ error: 'Channel not found' });
-    }
-
-    if (isBackfillRunning()) {
-      return res.status(409).json({ error: 'Backfill already running', task: 'tg_analysis_backfill' });
     }
 
     const postsPending = await countPending(channel_id);
@@ -290,7 +294,8 @@ router.post('/tg-analysis/backfill', adminMiddleware, validate(TgAnalysisBackfil
       channel_id, title: existing.rows[0].title, posts_pending: postsPending, estimated_llm_calls: estimatedCalls,
     }).catch(() => undefined);
 
-    // LLM-цикл — строго в bg-пуле (ТЗ-289); флаг running держит сервис
+    // LLM-цикл — строго в bg-пуле (ТЗ-289); гейт уже захвачен, сброс —
+    // в finally backfillAnalysis
     void runInBg(async () => {
       const logId = await (async () => {
         try {

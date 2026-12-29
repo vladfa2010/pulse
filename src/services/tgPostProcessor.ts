@@ -300,10 +300,13 @@ function normalizeResult(raw: any): ClassifyResult {
 
 /**
  * Один LLM-вызов на батч (структура: массив {id, text} → массив
- * результатов, §2.1). Кидает при сетевой/парсинг-ошибке — retry-цикл
- * в вызывающем коде.
+ * результатов, §2.1). Возвращает карту результатов + usage вызова
+ * (LlmChatResult.usage из адаптера — prompt/completion токены).
+ * Кидает при сетевой/парсинг-ошибке — retry-цикл в вызывающем коде.
  */
-async function classifyBatchWithLlm(items: PendingPost[]): Promise<Map<string, ClassifyResult>> {
+async function classifyBatchWithLlm(
+  items: PendingPost[],
+): Promise<{ byId: Map<string, ClassifyResult>; tokensIn: number; tokensOut: number }> {
   const postsBlock = items
     .map((it, i) => `Пост ${i} [id:${it.id}]:\n${it.text.slice(0, MAX_POST_TEXT_CHARS)}`)
     .join('\n---\n');
@@ -336,16 +339,16 @@ async function classifyBatchWithLlm(items: PendingPost[]): Promise<Map<string, C
   if (byId.size < items.length) {
     throw new Error(`LLM response: results ${byId.size}/${items.length} posts — retrying`);
   }
-  return byId;
+  return { byId, tokensIn: result.usage.input, tokensOut: result.usage.output };
 }
 
 // ─── Ядро: обработка одного батча (пре-фильтр + LLM + retry fail-closed) ────
 
 export interface BatchOutcome {
   posts: number;        // постов в батче
-  llmCalls: number;     // LLM-вызовов (для лога §3.7 и probe)
-  tokensIn: number;
-  tokensOut: number;
+  llmCalls: number;     // LLM-вызовов, включая ретраи (для лога §3.7)
+  tokensIn: number;     // prompt-токены успешных вызовов (LlmChatResult.usage)
+  tokensOut: number;    // completion-токены успешных вызовов
   prefiltered: number;  // noise без LLM-вызова
   classified: number;
   errored: number;      // остались с llm_error после тика
@@ -393,9 +396,9 @@ async function processBatch(items: PendingPost[]): Promise<BatchOutcome> {
     try {
       const r = await classifyBatchWithLlm(llmItems);
       outcome.llmCalls++;
-      // usage считаем по размеру ответа: chat() уже логирует in/out,
-      // здесь приблизительная оценка для сводки за тик (§3.7)
-      results = r;
+      outcome.tokensIn += r.tokensIn;   // usage успешных вызовов
+      outcome.tokensOut += r.tokensOut; // (LlmChatResult.usage адаптера)
+      results = r.byId;
       break;
     } catch (err: any) {
       lastError = err;
@@ -432,6 +435,8 @@ export interface TickResult {
   errored: number;
   failClosed: number;
   llmCalls: number;
+  tokensIn: number;
+  tokensOut: number;
 }
 
 /**
@@ -457,11 +462,14 @@ export async function processUnanalyzedPosts(batchSize: number = BATCH_SIZE): Pr
     errored: outcome.errored,
     failClosed: outcome.failClosed,
     llmCalls: outcome.llmCalls,
+    tokensIn: outcome.tokensIn,
+    tokensOut: outcome.tokensOut,
   };
   // §3.7: число LLM-вызовов и примерный расход токенов за тик — в логе
   console.log(
     `[TgClassify] tick: ${r.posts} posts (batch ${effectiveBatch}${inGrace ? ', boot-grace' : ''}), ` +
-    `llm_calls=${r.llmCalls}, prefiltered=${r.prefiltered}, classified=${r.classified}, ` +
+    `llm_calls=${r.llmCalls}, tokens_in=${r.tokensIn}, tokens_out=${r.tokensOut}, ` +
+    `prefiltered=${r.prefiltered}, classified=${r.classified}, ` +
     `errored=${r.errored} (fail_closed=${r.failClosed})`,
   );
   return r;
@@ -475,6 +483,23 @@ export function isBackfillRunning(): boolean {
   return backfillInProgress;
 }
 
+/**
+ * Атомарный захват гейта backfill: синхронно выставляет флаг, второй вызов
+ * в окне до сброса получает false → route отвечает 409 (антигонка:
+ * захват ДО первого await, иначе второй POST в окне ~1 RTT проскакивал
+ * на 202). Сброс — releaseBackfill() или finally в backfillAnalysis.
+ */
+export function tryAcquireBackfill(): boolean {
+  if (backfillInProgress) return false;
+  backfillInProgress = true;
+  return true;
+}
+
+/** Явный сброс гейта (route: 404/валидация после захвата). */
+export function releaseBackfill(): void {
+  backfillInProgress = false;
+}
+
 /** Только для тестов: форсировать флаг активного backfill. */
 export function __forceBackfillForTests(running: boolean): void {
   backfillInProgress = running;
@@ -484,19 +509,14 @@ export function __forceBackfillForTests(running: boolean): void {
  * Backfill истории канала: цикл батчей по BATCH_SIZE, пауза 2 с между
  * батчами (rate-limit к LLM), контрольная сумма прогресса в лог каждые
  * BACKFILL_PROGRESS_EVERY_BATCHES батчей. Безопасно прерывается: upsert-
- * идемпотентность — перезапуск продолжит с места. 409 при повторном
- * запуске обеспечивает isBackfillRunning() (вызывающий route).
+ * идемпотентность — перезапуск продолжит с места. Антигонка запуска —
+ * tryAcquireBackfill() в вызывающем route (флаг уже выставлен, здесь не
+ * трогаем; сброс — в finally).
  */
 export async function backfillAnalysis(
   channelId: string,
   onBatch?: (done: number) => void,
 ): Promise<{ processed: number; llmCalls: number; batches: number }> {
-  if (backfillInProgress) {
-    const e: any = new Error('Backfill already running');
-    e.code = 'BACKFILL_RUNNING';
-    throw e;
-  }
-  backfillInProgress = true;
   let processed = 0;
   let llmCalls = 0;
   let batches = 0;
@@ -690,7 +710,7 @@ export async function classifyTick(): Promise<TickResult | null> {
   tickInProgress = true;
   const logId = await logCronStart('tg_classify');
   const errors: string[] = [];
-  let result: TickResult = { posts: 0, prefiltered: 0, classified: 0, errored: 0, failClosed: 0, llmCalls: 0 };
+  let result: TickResult = { posts: 0, prefiltered: 0, classified: 0, errored: 0, failClosed: 0, llmCalls: 0, tokensIn: 0, tokensOut: 0 };
   try {
     result = await processUnanalyzedPosts();
   } catch (err: any) {
