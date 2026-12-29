@@ -1214,6 +1214,27 @@ export async function initSQLiteSchema(): Promise<void> {
     );
     CREATE INDEX IF NOT EXISTS idx_tg_posts_channel_date ON tg_posts(channel_id, posted_at DESC);
     CREATE INDEX IF NOT EXISTS idx_tg_posts_posted_at ON tg_posts(posted_at DESC);
+
+    -- ═══════════════════════════════════════════════════════════════════════
+    -- ТЗ-185: LLM-классификация TG-постов (PG-зеркало: src/migrations/
+    -- tg_analysis_v2.sql). UUID→TEXT, TIMESTAMPTZ→TEXT datetime('now'),
+    -- TEXT[]→JSON-строка (паритет с matched_tags контура новостей).
+    -- ═══════════════════════════════════════════════════════════════════════
+    CREATE TABLE IF NOT EXISTS tg_post_analysis (
+      post_id TEXT PRIMARY KEY REFERENCES tg_posts(id) ON DELETE CASCADE,
+      post_type TEXT NOT NULL CHECK (post_type IN
+        ('forecast','forecast_conditional','trade','review','opinion','news','noise')),
+      sentiment TEXT NOT NULL CHECK (sentiment IN ('positive','negative','neutral')),
+      sentiment_score INTEGER NOT NULL DEFAULT 0,  -- шкала -5..+5
+      topics TEXT NOT NULL DEFAULT '[]',           -- JSON-строка (TEXT[] в PG)
+      tickers_mentioned TEXT NOT NULL DEFAULT '[]',-- JSON-строка (TEXT[] в PG)
+      llm_model TEXT NOT NULL,
+      llm_attempts INTEGER NOT NULL DEFAULT 0,
+      llm_error TEXT,
+      analyzed_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_tg_analysis_type ON tg_post_analysis(post_type);
+    CREATE INDEX IF NOT EXISTS idx_tg_analysis_sentiment ON tg_post_analysis(sentiment);
   `;
 
   const statements = schema.split(';').filter(s => s.trim());

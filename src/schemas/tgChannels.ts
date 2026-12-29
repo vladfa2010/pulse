@@ -46,3 +46,13 @@ export const TgPostsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(20),
   offset: z.coerce.number().int().min(0).default(0),
 });
+
+// ─── ТЗ-185: ручной backfill LLM-анализа по каналу (body) ──────────────────
+export const TgAnalysisBackfillSchema = z.object({
+  channel_id: z.string().uuid('channel_id: валидный UUID'),
+});
+
+// ─── ТЗ-185: статистика анализа (query) ─────────────────────────────────────
+export const TgAnalysisStatsQuerySchema = z.object({
+  days: z.coerce.number().int().min(1).max(90).default(7),
+});

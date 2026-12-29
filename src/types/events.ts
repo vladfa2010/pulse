@@ -122,6 +122,9 @@ export const USER_EVENT_TYPES = [
   'tg_channel_added',
   'tg_channel_updated',
   'tg_channel_archived',
+  // ТЗ-185: LLM-анализ TG-постов — аудит ручного backfill (эпик ТЗ-182,
+  // этап 2). Рутинный запуск админкой, в TG-алерты не добавляется.
+  'tg_analysis_backfill_started',
   // ТЗ-294: админка каналов «Мнения» — аудит мутаций (эпик ТЗ-182, этап 2).
   // Аналогично ТЗ-184: в TG-алерты админам не добавляется.
   'opinion_channel_added',

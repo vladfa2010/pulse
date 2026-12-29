@@ -12,6 +12,8 @@
  *   PATCH  /api/admin/tg-channels/:id          — is_active/title/author_type
  *   DELETE /api/admin/tg-channels/:id          — НЕ удаляет посты: is_active=false
  *   GET    /api/admin/tg-channels/:id/posts    — архив (выжимка ≤ 200 символов)
+ *   POST   /api/admin/tg-analysis/backfill     — ТЗ-185: ручной LLM-backfill по каналу → 202 (409 при активном)
+ *   GET    /api/admin/tg-analysis/stats?days= — ТЗ-185: сводка по типам / сентимент по каналам / топ тем
  *
  * Мутации — в activityLog (user_events, типы tg_channel_*).
  */
@@ -26,9 +28,19 @@ import {
   CreateTgChannelSchema,
   UpdateTgChannelSchema,
   TgPostsQuerySchema,
+  TgAnalysisBackfillSchema,
+  TgAnalysisStatsQuerySchema,
 } from '../schemas/tgChannels';
 import { probeFeed, syncChannelInBg } from '../services/tgRssFetcher';
+import {
+  backfillAnalysis,
+  countPending,
+  getAnalysisStats,
+  isBackfillRunning,
+  BATCH_SIZE,
+} from '../services/tgPostProcessor'; // ТЗ-185: LLM-классификация постов
 import { logUserEvent } from '../services/activityLog';
+import { runInBg } from '../config/db-pool-context'; // ТЗ-289: фон из web-роута — в bg-пул
 
 const router = Router();
 const USE_SQLITE = process.env.USE_SQLITE === 'true';
@@ -244,6 +256,96 @@ router.get('/tg-channels/:id/posts', adminMiddleware, validate(TgPostsQuerySchem
   } catch (err: any) {
     console.error('[AdminTgChannels] posts failed:', err.message);
     res.status(500).json({ error: 'Failed to list tg posts' });
+  }
+});
+
+// ─── ТЗ-185: ручной backfill LLM-анализа по каналу ──────────────────────────
+//
+// POST /api/admin/tg-analysis/backfill {channel_id} → 202 сразу (runInBg —
+// LLM-цикл не жжёт web-пул, ТЗ-289), оценка объёма posts_pending и
+// posts_pending/20 LLM-вызовов. Повторный запуск при активном → 409
+// (in-memory флаг сервиса + строка cron_log 'tg_analysis_backfill' со
+// статусом running — та же семантика защиты, что у крон-тиков).
+// GET  /api/admin/tg-analysis/stats?days= — сводка по типам (все 7),
+// сентимент по каналам, топ-20 тем за период.
+
+router.post('/tg-analysis/backfill', adminMiddleware, validate(TgAnalysisBackfillSchema), async (req: AuthRequest, res) => {
+  const { channel_id } = req.body;
+  const adminId = req.user!.userId;
+
+  try {
+    const existing = await query(`SELECT id, title FROM tg_channels WHERE id = $1`, [channel_id]);
+    if (existing.rows.length === 0) {
+      return res.status(404).json({ error: 'Channel not found' });
+    }
+
+    if (isBackfillRunning()) {
+      return res.status(409).json({ error: 'Backfill already running', task: 'tg_analysis_backfill' });
+    }
+
+    const postsPending = await countPending(channel_id);
+    const estimatedCalls = Math.ceil(postsPending / BATCH_SIZE);
+
+    logUserEvent(adminId, 'tg_analysis_backfill_started', {
+      channel_id, title: existing.rows[0].title, posts_pending: postsPending, estimated_llm_calls: estimatedCalls,
+    }).catch(() => undefined);
+
+    // LLM-цикл — строго в bg-пуле (ТЗ-289); флаг running держит сервис
+    void runInBg(async () => {
+      const logId = await (async () => {
+        try {
+          const r = await query(
+            `INSERT INTO cron_log (task_name, status) VALUES ($1, 'running') RETURNING id`,
+            ['tg_analysis_backfill'],
+          );
+          return r.rows[0]?.id;
+        } catch {
+          return 0;
+        }
+      })();
+      try {
+        const r = await backfillAnalysis(channel_id);
+        if (logId) {
+          await query(
+            `UPDATE cron_log SET finished_at = ${USE_SQLITE ? "datetime('now')" : 'NOW()'}, articles_fetched = $1, articles_saved = $2, status = 'success' WHERE id = $3`,
+            [r.processed, r.processed, logId],
+          ).catch(() => undefined);
+        }
+      } catch (err: any) {
+        console.error('[AdminTgChannels] backfill failed:', err?.message);
+        if (logId) {
+          await query(
+            `UPDATE cron_log SET finished_at = ${USE_SQLITE ? "datetime('now')" : 'NOW()'}, errors = $1, status = 'warning' WHERE id = $2`,
+            [String(err?.message || err).slice(0, 300), logId],
+          ).catch(() => undefined);
+        }
+      }
+    });
+
+    return res.status(202).json({
+      status: 'accepted',
+      channel_id,
+      posts_pending: postsPending,
+      estimated_llm_calls: estimatedCalls,
+      message: 'Backfill started in background',
+    });
+  } catch (err: any) {
+    console.error('[AdminTgChannels] backfill start failed:', err.message);
+    res.status(500).json({ error: 'Failed to start backfill' });
+  }
+});
+
+// ─── ТЗ-185: статистика анализа ─────────────────────────────────────────────
+
+router.get('/tg-analysis/stats', adminMiddleware, validate(TgAnalysisStatsQuerySchema), async (req, res) => {
+  const { days } = req.query as unknown as { days: number };
+
+  try {
+    const stats = await getAnalysisStats(days);
+    res.json(stats);
+  } catch (err: any) {
+    console.error('[AdminTgChannels] tg-analysis stats failed:', err.message);
+    res.status(500).json({ error: 'Failed to load tg analysis stats' });
   }
 });
 

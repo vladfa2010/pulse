@@ -96,6 +96,7 @@ import { startCron, startHeatmapFreezeCron, startClusteringCron, startTopicsNami
 import { mountMcp } from './mcp/index'; // ТЗ-183 Задача 1: транспорт /mcp (streamable HTTP, токены)
 import { startTagFactoryBackfillFlush } from './services/tagFactory'; // TZ-288: батч-дренаж ретроскана фабрики (паттерн start*Cron, isShuttingDown инъекцией)
 import { startTgIngestCron } from './services/tgRssFetcher'; // ТЗ-184: инжест TG-каналов через RSS каждые 5 мин (эпик ТЗ-182, этап 1)
+import { startTgClassifyCron } from './services/tgPostProcessor'; // ТЗ-185: LLM-классификация TG-постов каждые 5 мин (эпик ТЗ-182, этап 2)
 import { startOpinionIngestCron } from './services/opinionRssFetcher'; // ТЗ-294: инжест каналов «Мнения» каждые 5 мин, БД pulse_opinions (эпик ТЗ-182, этап 2)
 import { startMcpCounterFlush } from './mcp/counters'; // ТЗ-185 Задача 1: requests_count, flush раз в минуту
 import { startMcpSecurityFlush } from './mcp/securityStats'; // ТЗ-190: счётчики безопасности /mcp, flush раз в минуту
@@ -5313,6 +5314,29 @@ END $$`,
     // (IF NOT EXISTS; SQLite-шим runMigration дедупит по PRAGMA table_info).
     { sql: `ALTER TABLE tg_channels ADD COLUMN IF NOT EXISTS error_streak INT NOT NULL DEFAULT 0`,
       name: 'tg_channels_error_streak' },
+    // ТЗ-185: LLM-классификация TG-постов (тип/сентимент/темы, эпик ТЗ-182
+    // этап 2). PG-полный DDL — в src/migrations/tg_analysis_v2.sql; здесь
+    // boot-apply идемпотентно создаёт таблицу на обеих диалектах
+    // (кросс-диалектные типы по паттерну fact_check_jobs: UUID→TEXT,
+    // TEXT[]→JSON-строка, TIMESTAMP вместо TIMESTAMPTZ — SQLite-шим).
+    { sql: `CREATE TABLE IF NOT EXISTS tg_post_analysis (
+      post_id ${USE_SQLITE ? 'TEXT' : 'UUID'} PRIMARY KEY REFERENCES tg_posts(id) ON DELETE CASCADE,
+      post_type TEXT NOT NULL CHECK (post_type IN
+        ('forecast','forecast_conditional','trade','review','opinion','news','noise')),
+      sentiment TEXT NOT NULL CHECK (sentiment IN ('positive','negative','neutral')),
+      sentiment_score SMALLINT NOT NULL DEFAULT 0,
+      topics ${USE_SQLITE ? 'TEXT' : 'TEXT[]'} NOT NULL DEFAULT ${USE_SQLITE ? `'[]'` : `'{}'`},
+      tickers_mentioned ${USE_SQLITE ? 'TEXT' : 'TEXT[]'} NOT NULL DEFAULT ${USE_SQLITE ? `'[]'` : `'{}'`},
+      llm_model TEXT NOT NULL,
+      llm_attempts INTEGER NOT NULL DEFAULT 0,
+      llm_error TEXT,
+      analyzed_at TIMESTAMP NOT NULL DEFAULT ${_SQL_NOW}
+    )`,
+      name: 'tg_post_analysis' },
+    { sql: `CREATE INDEX IF NOT EXISTS idx_tg_analysis_type ON tg_post_analysis(post_type)`,
+      name: 'idx_tg_analysis_type' },
+    { sql: `CREATE INDEX IF NOT EXISTS idx_tg_analysis_sentiment ON tg_post_analysis(sentiment)`,
+      name: 'idx_tg_analysis_sentiment' },
   ];
   for (const m of migrations) {
     try {
@@ -5861,6 +5885,7 @@ END $$`,
       startRadioCacheMaintenance({ isShuttingDown: () => shuttingDown }); // ТЗ-65: snapshot истории 60с + алерты 5м
       startTgIngestCron({ isShuttingDown: () => shuttingDown }); // ТЗ-184: инжест TG-каналов */5 мин, первый тик +7 мин после тихого окна
       startOpinionIngestCron({ isShuttingDown: () => shuttingDown }); // ТЗ-294: инжест каналов «Мнения» */5 мин, первый тик +14 мин (офсет свободен)
+      startTgClassifyCron({ isShuttingDown: () => shuttingDown }); // ТЗ-185: классификация TG-постов */5 мин, первый тик +8 мин (офсет свободен), boot-grace батч 10
     }
 
     // Sentiment Index — daily reset of vote_count_today / streak at 00:00 MSK (21:00 UTC)
