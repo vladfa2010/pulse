@@ -75,14 +75,24 @@ CH_ID=$(psql_opin "INSERT INTO opinion_channels (rss_url, title, username, autho
   VALUES ('https://example.com/probe-tz188-$TS.xml','probe-tz188-канал','probe_tz188_$TS','broker')
   RETURNING id" | grep -oE '[0-9a-f-]{36}' | head -1)
 [ -n "${CH_ID:-}" ] && pass "seed opinion-канал создан: $CH_ID" || { fail "seed канала"; exit 1; }
-# 12 постов СЕГОДНЯ: 5 «ленточных» типов (forecast×3 с permalink, opinion, review, trade, idea)
+# 12 постов СЕГОДНЯ по Europe/Moscow (01:00–08:00 МСК — гарантированно внутри
+# дня при любом времени прогона; NOW() в 00:00–03:00 МСК попадал бы во «вчера»):
+# 5 «ленточных» типов (forecast×3 с permalink, opinion, review, trade, idea)
 # + 1 noise (исключается из саммари). Все с llm-записями (llm_error NULL).
 psql_opin "INSERT INTO opinion_posts (channel_id, external_id, content_hash, text, posted_at, permalink)
   SELECT '$CH_ID', 'probe-' || g, md5('probe-tz188-' || g),
          'Содержательный текст probe-поста номер ' || g || ' про рынок и эмитентов',
-         NOW() - ((g % 3) || ' hours')::interval,
+         (((NOW() AT TIME ZONE 'Europe/Moscow')::date + interval '1 hour' + ((g % 420) || ' minutes')::interval) AT TIME ZONE 'Europe/Moscow'),
          'https://t.me/probe_tz188_$TS/' || g
   FROM generate_series(1, 12) g" >/dev/null
+# 2 неразмеченных поста (без записи в opinion_post_analysis) — для §3.2:
+# без type лента должна отдавать и их, с type=forecast — нет.
+psql_opin "INSERT INTO opinion_posts (channel_id, external_id, content_hash, text, posted_at, permalink)
+  SELECT '$CH_ID', 'probe-unmarked-' || g, md5('probe-unmarked-' || g),
+         'Неразмеченный probe-пост номер ' || g || ' с содержательным текстом про рынок',
+         (((NOW() AT TIME ZONE 'Europe/Moscow')::date + interval '9 hour' + (g || ' minutes')::interval) AT TIME ZONE 'Europe/Moscow'),
+         'https://t.me/probe_tz188_$TS/u' || g
+  FROM generate_series(1, 2) g" >/dev/null
 psql_opin "INSERT INTO opinion_post_analysis (post_id, post_type, sentiment, sentiment_score, topics, tickers_mentioned, llm_model, llm_attempts)
   SELECT id, 'news', 'neutral', 0, '{}', '{}', 'probe-seed', 1
   FROM opinion_posts WHERE channel_id='$CH_ID'" >/dev/null
@@ -102,6 +112,68 @@ FIRST_POST=$(psql_opin "SELECT id FROM opinion_posts WHERE channel_id='$CH_ID' O
 psql_opin "UPDATE opinion_post_analysis SET post_type='noise' WHERE post_id='$FIRST_POST'" >/dev/null
 SEEDED=$(psql_opin "SELECT count(*) FROM opinion_post_analysis a JOIN opinion_posts p ON p.id=a.post_id WHERE p.channel_id='$CH_ID' AND a.post_type IN ('forecast','opinion','review','trade','idea') AND a.llm_error IS NULL")
 [ "${SEEDED:-0}" -ge 7 ] && pass "seed: $SEEDED размеченных постов ленточных типов (1 noise исключён)" || fail "seed анализа: $SEEDED"
+
+# ─── §3.1 EXPLAIN ленты с фильтром type (10К размеченных, транзакция+ROLLBACK) ─
+step "§3.1 EXPLAIN feed?type=forecast на 10К размеченных постов (ROLLBACK)"
+PLAN=$(docker exec "$PG_CTN" psql -U "$PG_USER" -d pulse_opinions -tAc "
+  BEGIN;
+  WITH ins AS (
+    INSERT INTO opinion_posts (channel_id, external_id, content_hash, text, posted_at)
+    SELECT '$CH_ID', 'explain-' || g, md5('explain-' || g), 'x',
+           (((NOW() AT TIME ZONE 'Europe/Moscow')::date + interval '1 hour') AT TIME ZONE 'Europe/Moscow') - (g || ' minutes')::interval
+    FROM generate_series(1, 10000) g
+    RETURNING id, external_id
+  )
+  INSERT INTO opinion_post_analysis (post_id, post_type, sentiment, llm_model)
+  SELECT ins.id,
+         CASE WHEN right(ins.external_id, 1)::int % 4 = 0 THEN 'forecast' ELSE 'review' END,
+         'neutral', 'probe-explain'
+  FROM ins;
+  ANALYZE opinion_posts;
+  ANALYZE opinion_post_analysis;
+  EXPLAIN
+  SELECT p.id, LEFT(p.text, 200) AS excerpt, p.posted_at, p.permalink, p.edit_detected_at,
+         c.id AS channel_id, c.title, c.username, c.author_type
+  FROM opinion_posts p
+  JOIN opinion_channels c ON c.id = p.channel_id
+  JOIN opinion_post_analysis a ON a.post_id = p.id AND a.post_type = 'forecast'
+  WHERE c.is_active = true AND a.post_type = 'forecast'
+  ORDER BY p.posted_at DESC, p.id DESC
+  LIMIT 20 OFFSET 0;
+  ROLLBACK;" 2>&1)
+echo "$PLAN" | grep -qE "idx_op_analysis_type|idx_op_posts_posted_at" \
+  && pass "план использует idx_op_analysis_type / idx_op_posts_posted_at" \
+  || fail "индексы не используются: $(echo "$PLAN" | head -3)"
+echo "$PLAN" | grep -q "Seq Scan on opinion_posts" \
+  && fail "Seq Scan on opinion_posts в плане" || pass "Seq Scan на opinion_posts отсутствует"
+psql_opin "SELECT count(*) FROM opinion_posts WHERE external_id LIKE 'explain-%'" | grep -q "^0$" \
+  && pass "rollback-проба 10К строк ничего не оставила" || fail "после ROLLBACK остались explain-строки"
+
+# ─── §3.2 Лента: type=forecast → только размеченные; без type → все; junk → 400 ─
+step "§3.2 feed: type=forecast / без type / type=junk"
+EXP_FCAST=$(psql_opin "SELECT string_agg(p.id::text, ',' ORDER BY p.posted_at DESC, p.id DESC)
+  FROM opinion_posts p JOIN opinion_post_analysis a ON a.post_id = p.id AND a.post_type = 'forecast'
+  WHERE p.channel_id = '$CH_ID'")
+API_FCAST=$(curl -sS "${BASE_URL}/api/hub/feed?type=forecast&channel_id=$CH_ID&limit=50" "${hdr_user[@]}" \
+  | python3 -c "import sys,json; print(','.join(p['id'] for p in json.load(sys.stdin)['posts']))" 2>/dev/null)
+[ -n "$EXP_FCAST" ] && [ "$API_FCAST" = "$EXP_FCAST" ] \
+  && pass "type=forecast → ровно размеченные forecast-посты (JOIN-ветка)" \
+  || fail "type=forecast: API != БД (API='$API_FCAST' БД='$EXP_FCAST')"
+
+ALL_N=$(psql_opin "SELECT count(*) FROM opinion_posts WHERE channel_id='$CH_ID'")
+UNMARKED_IDS=$(psql_opin "SELECT string_agg(p.id::text, ',') FROM opinion_posts p WHERE p.channel_id='$CH_ID' AND p.external_id LIKE 'probe-unmarked-%'")
+API_ALL=$(curl -sS "${BASE_URL}/api/hub/feed?channel_id=$CH_ID&limit=50" "${hdr_user[@]}")
+API_ALL_N=$(echo "$API_ALL" | J "len(d['posts'])")
+[ "$API_ALL_N" = "$ALL_N" ] && pass "без type → все $ALL_N постов включая неразмеченные" || fail "без type: API=$API_ALL_N, БД=$ALL_N"
+UNM_PRESENT=$(echo "$API_ALL" | python3 -c "
+import sys,json
+ids=set(p['id'] for p in json.load(sys.stdin)['posts'])
+unmarked='$UNMARKED_IDS'.split(',')
+missing=[x for x in unmarked if x and x not in ids]
+print('OK' if not missing else 'MISS:'+','.join(missing))" 2>/dev/null)
+[ "$UNM_PRESENT" = "OK" ] && pass "неразмеченные посты присутствуют в выдаче без type" || fail "неразмеченные: $UNM_PRESENT"
+JUNK_CODE=$(curl -sS -o /dev/null -w '%{http_code}' "${BASE_URL}/api/hub/feed?type=junk" "${hdr_user[@]}")
+[ "$JUNK_CODE" = "400" ] && pass "type=junk → 400" || fail "type=junk → $JUNK_CODE"
 
 # ─── Rebuild: 403 юзер / 202 админ / web-пул чист / created_at обновился ────
 step "Rebuild: 403 → 202 (created_at обновился, web waitingCount=0), payload-схема"
