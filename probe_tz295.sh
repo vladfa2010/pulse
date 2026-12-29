@@ -26,7 +26,9 @@ fail() { FAIL_N=$((FAIL_N+1)); echo "  FAIL  $1"; }
 step() { echo; echo "── $1 ─────────────────────────────────────────"; }
 
 J() { python3 -c "import sys,json; d=json.load(sys.stdin); print(eval(sys.argv[1]))" "$1" 2>/dev/null; }
-psql_main() { docker exec "$PG_CTN" psql -U "$PG_USER" -d pulse -tAc "$1"; }
+psql_main()  { docker exec "$PG_CTN" psql -U "$PG_USER" -d pulse -tAc "$1"; }
+# Контур «Мнения» (ТЗ-294) — лента хаба читает pulse_opinions (решение 2026-12-29)
+psql_opin()  { docker exec "$PG_CTN" psql -U "$PG_USER" -d pulse_opinions -tAc "$1"; }
 
 # ─── Временный юзер (hub API — только authMiddleware, админ не нужен) ───────
 step "Служебное: временный юзер + seed-канал с постами"
@@ -42,39 +44,39 @@ hdr=(-H "Authorization: Bearer $JWT_T" -H "Content-Type: application/json")
 
 # Seed: активный брокерский канал (25 постов, один edited, один без permalink)
 # + неактивный канал (должен быть исключён из /api/hub/channels).
-CH_ID=$(psql_main "INSERT INTO tg_channels (rss_url, title, username, author_type)
+CH_ID=$(psql_opin "INSERT INTO opinion_channels (rss_url, title, username, author_type)
   VALUES ('https://example.com/probe-tz295-$TS.xml','probe-hub-канал','probe_hub_$TS','broker')
   RETURNING id" | grep -oE '[0-9a-f-]{36}' | head -1)
-psql_main "INSERT INTO tg_channels (rss_url, title, author_type, is_active)
+psql_opin "INSERT INTO opinion_channels (rss_url, title, author_type, is_active)
   VALUES ('https://example.com/probe-tz295-inactive-$TS.xml','probe-inactive','blogger',false)" >/dev/null
 LONG_TEXT=$(python3 -c "print('А'*300)")
-psql_main "INSERT INTO tg_posts (channel_id, external_id, content_hash, text, posted_at, permalink, edit_detected_at)
+psql_opin "INSERT INTO opinion_posts (channel_id, external_id, content_hash, text, posted_at, permalink, edit_detected_at)
   SELECT '$CH_ID', 'probe-' || g, md5('probe-' || g),
          CASE WHEN g = 1 THEN '$LONG_TEXT' ELSE 'Текст probe-поста номер ' || g END,
          NOW() - (g || ' minutes')::interval,
          CASE WHEN g = 2 THEN NULL ELSE 'https://t.me/probe_hub_$TS/' || g END,
          CASE WHEN g = 1 THEN NOW() ELSE NULL END
   FROM generate_series(1, 25) g" >/dev/null
-[ "$(psql_main "SELECT count(*) FROM tg_posts WHERE channel_id='$CH_ID'")" = "25" ] \
+[ "$(psql_opin "SELECT count(*) FROM opinion_posts WHERE channel_id='$CH_ID'")" = "25" ] \
   && pass "seed: 25 постов (1 длинный, 1 без permalink, 1 edited)" || fail "seed постов"
 
-# ─── §3.1 EXPLAIN: индекс idx_tg_posts_posted_at, нет seq scan (10К, ROLLBACK) ─
+# ─── §3.1 EXPLAIN: индекс idx_op_posts_posted_at, нет seq scan (10К, ROLLBACK) ─
 step "§3.1 EXPLAIN ленты на 10К строк (транзакция + ROLLBACK)"
-PLAN=$(docker exec "$PG_CTN" psql -U "$PG_USER" -d pulse -tAc "
+PLAN=$(docker exec "$PG_CTN" psql -U "$PG_USER" -d pulse_opinions -tAc "
   BEGIN;
-  INSERT INTO tg_posts (channel_id, external_id, content_hash, text, posted_at)
+  INSERT INTO opinion_posts (channel_id, external_id, content_hash, text, posted_at)
     SELECT '$CH_ID', 'explain-' || g, md5('explain-' || g), 'x', NOW() - (g || ' minutes')::interval
     FROM generate_series(1, 10000) g;
   EXPLAIN SELECT p.id, LEFT(p.text, 200) AS excerpt, p.posted_at, p.permalink, p.edit_detected_at,
                  c.id, c.title, c.username, c.author_type
-          FROM tg_posts p JOIN tg_channels c ON c.id = p.channel_id
+          FROM opinion_posts p JOIN opinion_channels c ON c.id = p.channel_id
           WHERE c.is_active = true
           ORDER BY p.posted_at DESC, p.id DESC LIMIT 20 OFFSET 0;
   ROLLBACK;" 2>&1)
-echo "$PLAN" | grep -q "idx_tg_posts_posted_at" \
-  && pass "план использует idx_tg_posts_posted_at" || fail "индекс не используется: $(echo "$PLAN" | head -3)"
-echo "$PLAN" | grep -q "Seq Scan on tg_posts" \
-  && fail "Seq Scan on tg_posts в плане" || pass "Seq Scan отсутствует"
+echo "$PLAN" | grep -q "idx_op_posts_posted_at" \
+  && pass "план использует idx_op_posts_posted_at" || fail "индекс не используется: $(echo "$PLAN" | head -3)"
+echo "$PLAN" | grep -q "Seq Scan on opinion_posts" \
+  && fail "Seq Scan on opinion_posts в плане" || pass "Seq Scan отсутствует"
 
 # ─── §3.2 Лента: сортировка, выжимка ≤200, нет text/edited_text, permalink ───
 step "§3.2 GET /api/hub/feed под JWT"
@@ -164,13 +166,13 @@ TG_TICKS=$(psql_main "SELECT count(*) FROM cron_log WHERE task_name='tg_ingest' 
 
 # ─── Уборка (жёсткая: контура продовых данных нет — probe только наш) ───────
 step "Уборка probe-данных"
-psql_main "DELETE FROM tg_posts WHERE channel_id='$CH_ID';
-           DELETE FROM tg_channels WHERE id='$CH_ID';
-           DELETE FROM tg_channels WHERE rss_url LIKE 'https://example.com/probe-tz295-inactive-%';
+psql_opin "DELETE FROM opinion_posts WHERE channel_id='$CH_ID';
+           DELETE FROM opinion_channels WHERE id='$CH_ID';
+           DELETE FROM opinion_channels WHERE rss_url LIKE 'https://example.com/probe-tz295-inactive-%';
            DELETE FROM user_sessions WHERE user_id='$TMP_UID';
            DELETE FROM user_events WHERE user_id='$TMP_UID';
            DELETE FROM users WHERE id='$TMP_UID';" >/dev/null 2>&1
-LEFT=$(psql_main "SELECT (SELECT count(*) FROM tg_posts WHERE channel_id='$CH_ID') + (SELECT count(*) FROM tg_channels WHERE id='$CH_ID') + (SELECT count(*) FROM users WHERE id='$TMP_UID') + (SELECT count(*) FROM user_sessions WHERE user_id='$TMP_UID')")
+LEFT=$(($(psql_opin "SELECT (SELECT count(*) FROM opinion_posts WHERE channel_id='$CH_ID') + (SELECT count(*) FROM opinion_channels WHERE id='$CH_ID')") + $(psql_main "SELECT (SELECT count(*) FROM users WHERE id='$TMP_UID') + (SELECT count(*) FROM user_sessions WHERE user_id='$TMP_UID')")))
 [ "$LEFT" = "0" ] && pass "probe-канал, посты и временный юзер удалены" || fail "остаток probe-строк: $LEFT"
 
 echo

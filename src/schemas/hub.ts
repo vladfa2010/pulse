@@ -8,7 +8,8 @@
 
 import { z } from 'zod';
 
-export const HUB_AUTHOR_TYPES = ['broker', 'company', 'blogger', 'gov'] as const;
+// Контур «Мнения» (ТЗ-294): broker | influencer | company | blogger | gov
+export const HUB_AUTHOR_TYPES = ['broker', 'influencer', 'company', 'blogger', 'gov'] as const;
 
 // channel_id: PG uuid (36 симв. с дефисами) или SQLite hex(16) (32 симв.) —
 // обе диалектные ветки таблиц tg_* (паттерн db-sqlite.ts).
@@ -21,7 +22,7 @@ export const HubFeedQuerySchema = z.object({
     .regex(CHANNEL_ID_RE, 'channel_id: UUID')
     .optional(),
   author_type: z.enum(HUB_AUTHOR_TYPES, {
-    errorMap: () => ({ message: 'author_type: broker | company | blogger | gov' }),
+    errorMap: () => ({ message: 'author_type: broker | influencer | company | blogger | gov' }),
   }).optional(),
   // Зарезервирован под ТЗ-185 (классификация) — принимаем и игнорируем.
   type: z.string().max(50).optional(),

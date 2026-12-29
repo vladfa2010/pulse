@@ -1,13 +1,18 @@
 /**
  * =============================================================================
  * ТЗ-295 — Хаб экспертов: клиентская лента TG-постов (эпик ТЗ-182 этап 2)
+ * Источник: контур «Мнения» (ТЗ-294) — БД pulse_opinions, таблицы
+ * opinion_channels / opinion_posts, фасад oquery (src/config/db.ts).
  * =============================================================================
  *
- * Read-only потребитель таблиц ТЗ-184 (tg_posts + tg_channels). Строго:
- *   - НЕТ записей в tg_* и news — только SELECT;
+ * Решение 2026-12-29: лента читает контур «Мнения» (брокеры/инфлюенсеры) —
+ * новостный контур tg_channels остаётся архивом под будущие сюжеты.
+ *
+ * Read-only потребитель. Строго:
+ *   - НЕТ записей в opinion_* и news — только SELECT;
  *   - нет кронов/миграций/LLM;
  *   - наружу — выжимка ≤ 200 символов + permalink (правовая рамка ТЗ-182 §8;
- *     полный текст — только в админке, adminTgChannels.ts).
+ *     полный текст — только в админке, OpinionChannelsTab).
  *
  * Все эндпоинты за authMiddleware (src/middleware/auth.ts:153). MVP — всем
  * авторизованным; тарифный гейтинг — отдельное решение владельца, не ТЗ-295.
@@ -17,7 +22,7 @@
  */
 
 import { Router } from 'express';
-import { query } from '../config/db';
+import { oquery } from '../config/db';
 import { authMiddleware } from '../middleware/auth';
 import { validate } from '../middleware/validate';
 import { HubFeedQuerySchema } from '../schemas/hub';
@@ -34,7 +39,8 @@ router.get('/feed', authMiddleware, validate(HubFeedQuerySchema), async (req, re
     channel_id?: string;
     author_type?: string;
   };
-  // type принимаем и игнорируем (зарезервирован под ТЗ-185, классификация).
+  // type принимаем и игнорируем (зарезервирован под ТЗ-185/188, классификация
+  // контура «Мнения» — этап 3).
 
   try {
     const excerpt = USE_SQLITE ? 'SUBSTR(p.text, 1, 200)' : 'LEFT(p.text, 200)';
@@ -50,12 +56,12 @@ router.get('/feed', authMiddleware, validate(HubFeedQuerySchema), async (req, re
     }
     params.push(limit, offset);
 
-    const result = await query(
+    const result = await oquery(
       `SELECT p.id, p.posted_at, ${excerpt} AS excerpt, p.permalink,
               p.edit_detected_at,
               c.id AS channel_id, c.title, c.username, c.author_type
-       FROM tg_posts p
-       JOIN tg_channels c ON c.id = p.channel_id
+       FROM opinion_posts p
+       JOIN opinion_channels c ON c.id = p.channel_id
        WHERE ${cond.join(' AND ')}
        ORDER BY p.posted_at DESC, p.id DESC
        LIMIT $${params.length - 1} OFFSET $${params.length}`,
@@ -89,11 +95,11 @@ router.get('/channels', authMiddleware, async (_req, res) => {
     const since30d = USE_SQLITE
       ? "REPLACE(datetime('now', '-30 days'), ' ', 'T')" // ISO 'T' как у toISOString()
       : "NOW() - INTERVAL '30 days'";
-    const result = await query(
+    const result = await oquery(
       `SELECT c.id, c.title, c.username, c.author_type,
-              (SELECT COUNT(*) FROM tg_posts p
+              (SELECT COUNT(*) FROM opinion_posts p
                 WHERE p.channel_id = c.id AND p.posted_at >= ${since30d}) AS post_count_30d
-       FROM tg_channels c
+       FROM opinion_channels c
        WHERE c.is_active = $1
        ORDER BY c.title ASC`,
       [USE_SQLITE ? 1 : true]

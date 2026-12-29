@@ -95,7 +95,7 @@ function fakeQuery(text: string, params: any[] = []): Promise<any> {
     return Promise.resolve({ rows: [], rowCount: 0 });
   }
   // GET /api/hub/feed: params [is_active, (channel_id)?, (author_type)?, limit, offset]
-  if (/FROM tg_posts p\s+JOIN tg_channels c/.test(text)) {
+  if (/FROM opinion_posts p\s+JOIN opinion_channels c/.test(text)) {
     let idx = 1;
     const active = params[0];
     const channelId = text.includes('p.channel_id = $') ? params[idx++] : undefined;
@@ -129,7 +129,7 @@ function fakeQuery(text: string, params: any[] = []): Promise<any> {
     return Promise.resolve({ rows: mapped, rowCount: mapped.length });
   }
   // GET /api/hub/channels
-  if (/FROM tg_channels c\s+WHERE c\.is_active/.test(text)) {
+  if (/FROM opinion_channels c\s+WHERE c\.is_active/.test(text)) {
     const active = params[0];
     const rows = DB.channels
       .filter((c) => c.is_active === active)
@@ -147,7 +147,12 @@ function fakeQuery(text: string, params: any[] = []): Promise<any> {
   return Promise.resolve({ rows: [], rowCount: 0 });
 }
 
-const fakeDb = { query: fakeQuery, getPoolMetrics: () => [], nowSql: () => 'NOW()' };
+const fakeDb = {
+  query: fakeQuery,          // основной контур (не используется хабом)
+  oquery: fakeQuery,         // контур «Мнения» (ТЗ-294) — его читает hub.ts
+  getPoolMetrics: () => [],
+  nowSql: () => 'NOW()',
+};
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const Module = require('module');
@@ -253,7 +258,7 @@ async function main() {
     ? ok('комбинация без пересечений → пустой массив')
     : bad('комбинация без пересечений', { status: comboEmpty.status, n: comboEmpty.data?.posts?.length });
 
-  const badType = await req('GET', '/api/hub/feed?author_type=influencer', USER_JWT);
+  const badType = await req('GET', '/api/hub/feed?author_type=analyst', USER_JWT);
   badType.status === 400 ? ok('невалидный author_type → 400') : bad('невалидный author_type → 400', { status: badType.status });
 
   const badChan = await req('GET', '/api/hub/feed?channel_id=not-a-uuid', USER_JWT);
