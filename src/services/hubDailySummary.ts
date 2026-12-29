@@ -321,8 +321,18 @@ async function upsertSummary(row: DailySummaryRow): Promise<void> {
 
 function rowToSummary(r: any): DailySummaryRow {
   const rawPayload = typeof r.payload === 'string' ? JSON.parse(r.payload) : r.payload;
+  // DATE из pg может прийти строкой 'YYYY-MM-DD' или Date-объектом (local
+  // midnight) — нормализуем в ISO-календарную дату через локальные компоненты
+  // (toISOString/String(Date) съезжают по TZ: 'Tue Dec 29' или минус день).
+  let dateStr: string;
+  if (r.date instanceof Date) {
+    const p = (x: number) => String(x).padStart(2, '0');
+    dateStr = `${r.date.getFullYear()}-${p(r.date.getMonth() + 1)}-${p(r.date.getDate())}`;
+  } else {
+    dateStr = String(r.date).slice(0, 10);
+  }
   return {
-    date: String(r.date).slice(0, 10),
+    date: dateStr,
     payload: rawPayload,
     posts_count: Number(r.posts_count) || 0,
     model: String(r.model),

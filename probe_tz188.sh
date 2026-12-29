@@ -258,10 +258,21 @@ D2=$(echo "$R2" | J "d.get('date','')")
 curl -sS -o /dev/null -X POST "${BASE_URL}/api/admin/hub/summary-daily/rebuild" "${hdr_admin[@]}"
 
 # ─── Регрессия: cron_log tg_ingest / tg_classify / opinion_classify ─────────
+# После рестарта первые тики — на +17…+19 мин (quiet 10 + офсет), probe может
+# стартовать сразу после деплоя — окно 25 мин, как в probe_tz185.sh.
 step "Регрессия: tg_ingest, tg_classify, opinion_classify тикают"
 for TASK in tg_ingest tg_classify opinion_classify; do
-  N=$(psql_main "SELECT count(*) FROM cron_log WHERE task_name='$TASK' AND started_at > NOW() - interval '12 minutes'")
-  [ "${N:-0}" -gt 0 ] && pass "$TASK тикает (строк за 12 мин: $N)" || fail "$TASK молчит > 12 мин"
+  N=$(psql_main "SELECT count(*) FROM cron_log WHERE task_name='$TASK' AND started_at > NOW() - interval '26 minutes'")
+  if [ "${N:-0}" -gt 0 ]; then
+    pass "$TASK тикает (строк: $N)"
+    continue
+  fi
+  for _ in $(seq 1 20); do
+    sleep 15
+    N=$(psql_main "SELECT count(*) FROM cron_log WHERE task_name='$TASK' AND started_at > NOW() - interval '26 minutes'")
+    [ "${N:-0}" -gt 0 ] && break
+  done
+  [ "${N:-0}" -gt 0 ] && pass "$TASK тикает (после ожидания: $N)" || fail "$TASK молчит > 25 мин"
 done
 
 # ─── Уборка (жёсткая, только probe-строки) ──────────────────────────────────
