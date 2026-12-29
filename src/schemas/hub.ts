@@ -12,7 +12,7 @@ import { z } from 'zod';
 export const HUB_AUTHOR_TYPES = ['broker', 'influencer', 'company', 'blogger', 'gov'] as const;
 
 // channel_id: PG uuid (36 симв. с дефисами) или SQLite hex(16) (32 симв.) —
-// обе диалектные ветки таблиц tg_* (паттерн db-sqlite.ts).
+// обе диалектные ветки таблиц opinion_* контура «Мнения» (паттерн db-sqlite-opinions.ts).
 const CHANNEL_ID_RE = /^[0-9a-fA-F]{32}$|^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
 export const HubFeedQuerySchema = z.object({
