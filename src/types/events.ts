@@ -133,6 +133,9 @@ export const USER_EVENT_TYPES = [
   // ТЗ-185→контур «Мнения»: аудит ручного backfill LLM-анализа (эпик ТЗ-182,
   // этап 3). Рутинный запуск админкой, в TG-алерты не добавляется.
   'opinion_analysis_backfill_started',
+  // ТЗ-188: админ-пересборка саммари дня ленты экспертов. Рутинная, в
+  // TG-алерты не добавляется.
+  'hub_daily_summary_rebuild',
 ] as const;
 
 export type UserEventType = typeof USER_EVENT_TYPES[number];

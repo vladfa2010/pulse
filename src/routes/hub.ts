@@ -28,7 +28,8 @@ import { Router } from 'express';
 import { oquery } from '../config/db';
 import { authMiddleware } from '../middleware/auth';
 import { validate } from '../middleware/validate';
-import { HubFeedQuerySchema } from '../schemas/hub';
+import { HubFeedQuerySchema, HubSummaryQuerySchema } from '../schemas/hub';
+import { getLatestSummary } from '../services/hubDailySummary'; // ТЗ-188: саммари дня
 
 const router = Router();
 const USE_SQLITE = process.env.USE_SQLITE === 'true';
@@ -127,6 +128,29 @@ router.get('/channels', authMiddleware, async (_req, res) => {
   } catch (err: any) {
     console.error('[Hub] channels failed:', err.message);
     res.status(500).json({ error: 'Failed to load experts channels' });
+  }
+});
+
+// ─── Саммари дня «что в фокусе» (ТЗ-188) ────────────────────────────────────
+//
+// GET /api/hub/summary-daily?date=YYYY-MM-DD: из hub_daily_summary (основная
+// БД). Без date — за сегодня (МСК); если за сегодня нет (крон ещё не прошёл)
+// — последнее доступное (вчерашнее/позднее) с честным полем date — клиент
+// показывает дату, не выдаёт за сегодняшнюю. Нет записей вообще → 404,
+// клиент ленту без саммари не рендерит.
+
+router.get('/summary-daily', authMiddleware, validate(HubSummaryQuerySchema), async (req, res) => {
+  const { date } = req.query as unknown as { date?: string };
+
+  try {
+    const summary = await getLatestSummary(date);
+    if (!summary) {
+      return res.status(404).json({ error: 'No daily summary available yet' });
+    }
+    res.json(summary);
+  } catch (err: any) {
+    console.error('[Hub] summary-daily failed:', err.message);
+    res.status(500).json({ error: 'Failed to load daily summary' });
   }
 });
 

@@ -122,6 +122,9 @@ export interface DispatcherEntryState {
   dueAt: string | null;
   expr: string | null;
   periodMs: number | null;
+  /** Таймзона расписания, мин от UTC (180 = Europe/Moscow; 0 = UTC). ТЗ-188:
+   *  внешние проверки (probe) верят, что суточники с MSK-таймзоной зарегистрированы. */
+  tzOffsetMin: number;
   lastFiredAt: string | null;
   fireCount: number;
   /** once: ещё не исполнена; recur — всегда true. */
@@ -207,6 +210,7 @@ export function getDispatcherState(): {
       dueAt: e.kind === 'once' ? new Date(e.dueAt).toISOString() : null,
       expr: e.kind === 'recur' ? (e.expr ?? null) : null,
       periodMs: e.kind === 'recur' ? (e.periodMs ?? null) : null,
+      tzOffsetMin: e.kind === 'recur' ? e.tzOffsetMin : 0,
       lastFiredAt: e.lastFiredAt ? new Date(e.lastFiredAt).toISOString() : null,
       fireCount: e.fireCount,
       pending: e.kind === 'once' ? e.lastFiredAt === null : true,

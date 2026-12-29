@@ -1235,6 +1235,19 @@ export async function initSQLiteSchema(): Promise<void> {
     );
     CREATE INDEX IF NOT EXISTS idx_tg_analysis_type ON tg_post_analysis(post_type);
     CREATE INDEX IF NOT EXISTS idx_tg_analysis_sentiment ON tg_post_analysis(sentiment);
+
+    -- ═══════════════════════════════════════════════════════════════════════
+    -- ТЗ-188: саммари дня «что в фокусе» для ленты экспертов (PG-зеркало:
+    -- src/migrations/hub_summary_v1.sql, основная БД). DATE→TEXT,
+    -- JSONB→JSON-строка, TIMESTAMPTZ→TEXT datetime('now').
+    -- ═══════════════════════════════════════════════════════════════════════
+    CREATE TABLE IF NOT EXISTS hub_daily_summary (
+      date TEXT PRIMARY KEY,
+      payload TEXT NOT NULL,            -- JSON-строка (JSONB в PG)
+      posts_count INTEGER NOT NULL,
+      model TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
   `;
 
   const statements = schema.split(';').filter(s => s.trim());

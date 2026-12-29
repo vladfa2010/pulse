@@ -34,3 +34,8 @@ export const HubFeedQuerySchema = z.object({
     errorMap: () => ({ message: 'type: forecast | forecast_conditional | trade | idea | review | opinion | news | noise' }),
   }).optional(),
 });
+
+// ─── ТЗ-188: query GET /api/hub/summary-daily ───────────────────────────────
+export const HubSummaryQuerySchema = z.object({
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'date: YYYY-MM-DD').optional(),
+});

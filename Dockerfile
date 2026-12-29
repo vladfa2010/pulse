@@ -64,6 +64,8 @@ RUN cp src/migrations/tg_analysis_v3.sql dist/migrations/tg_analysis_v3.sql
 RUN cp src/migrations/opinions_v1.sql dist/migrations/opinions_v1.sql
 # ТЗ-185→«Мнения»: LLM-классификация постов контура «Мнения»
 RUN cp src/migrations/opinions_analysis_v1.sql dist/migrations/opinions_analysis_v1.sql
+# ТЗ-188: саммари дня для ленты экспертов (основная БД)
+RUN cp src/migrations/hub_summary_v1.sql dist/migrations/hub_summary_v1.sql
 # Метка коммита для deploy-скрипта: update-backend.sh сверяет её с HEAD и
 # принудительно пересобирает, если образ отстал (инцидент: pull прошёл,
 # сборка умерла — следующий запрос скрипта видел BEHIND=0 и пропускал сборку)

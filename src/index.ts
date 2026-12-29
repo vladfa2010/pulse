@@ -98,6 +98,7 @@ import { startTagFactoryBackfillFlush } from './services/tagFactory'; // TZ-288:
 import { startTgIngestCron } from './services/tgRssFetcher'; // ТЗ-184: инжест TG-каналов через RSS каждые 5 мин (эпик ТЗ-182, этап 1)
 import { startTgClassifyCron } from './services/tgPostProcessor'; // ТЗ-185: LLM-классификация TG-постов каждые 5 мин (эпик ТЗ-182, этап 2)
 import { startOpinionClassifyCron } from './services/opinionPostProcessor'; // ТЗ-185→«Мнения»: LLM-классификация постов контура «Мнения» каждые 5 мин (эпик ТЗ-182, этап 3)
+import { startHubDailySummaryCron } from './services/hubDailySummary'; // ТЗ-188: саммари дня ленты экспертов 21:00 МСК (boot-сдвиг не нужен — первый тик ближайшие 21:00)
 import { startOpinionIngestCron } from './services/opinionRssFetcher'; // ТЗ-294: инжест каналов «Мнения» каждые 5 мин, БД pulse_opinions (эпик ТЗ-182, этап 2)
 import { startMcpCounterFlush } from './mcp/counters'; // ТЗ-185 Задача 1: requests_count, flush раз в минуту
 import { startMcpSecurityFlush } from './mcp/securityStats'; // ТЗ-190: счётчики безопасности /mcp, flush раз в минуту
@@ -5348,6 +5349,18 @@ END $$`,
     { sql: USE_SQLITE ? 'SELECT 1' : `ALTER TABLE tg_post_analysis ADD CONSTRAINT tg_post_analysis_post_type_check
       CHECK (post_type IN ('forecast','forecast_conditional','trade','idea','review','opinion','news','noise'))`,
       name: 'tg_analysis_type_check_v3' },
+    // ТЗ-188: саммари дня «что в фокусе» для ленты экспертов (хаб). Таблица
+    // в ОСНОВНОЙ БД (query-фасад): summary — клиентский артефакт хаба,
+    // данные постов читаются из pulse_opinions через oquery. Кросс-диалектные
+    // типы по паттерну выше (DATE→TEXT, JSONB→TEXT, TIMESTAMP вместо TIMESTAMPTZ).
+    { sql: `CREATE TABLE IF NOT EXISTS hub_daily_summary (
+      date ${USE_SQLITE ? 'TEXT' : 'DATE'} PRIMARY KEY,
+      payload ${USE_SQLITE ? 'TEXT' : 'JSONB'} NOT NULL,
+      posts_count INTEGER NOT NULL,
+      model TEXT NOT NULL,
+      created_at TIMESTAMP NOT NULL DEFAULT ${_SQL_NOW}
+    )`,
+      name: 'hub_daily_summary' },
   ];
   for (const m of migrations) {
     try {
@@ -5925,6 +5938,7 @@ END $$`,
       startOpinionIngestCron({ isShuttingDown: () => shuttingDown }); // ТЗ-294: инжест каналов «Мнения» */5 мин, первый тик +14 мин (офсет свободен)
       startTgClassifyCron({ isShuttingDown: () => shuttingDown }); // ТЗ-185: классификация TG-постов */5 мин, первый тик +8 мин (офсет свободен), boot-grace батч 10
       startOpinionClassifyCron({ isShuttingDown: () => shuttingDown }); // ТЗ-185→«Мнения»: классификация постов «Мнений» */5 мин, первый тик +9 мин (офсет свободен), boot-grace батч 10
+      startHubDailySummaryCron({ isShuttingDown: () => shuttingDown }); // ТЗ-188: саммари дня 21:00 Europe/Moscow (tz обязательна), лок + cron_log
     }
 
     // Sentiment Index — daily reset of vote_count_today / streak at 00:00 MSK (21:00 UTC)

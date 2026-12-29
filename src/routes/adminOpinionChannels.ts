@@ -15,6 +15,7 @@
  *   GET    /api/admin/opinion-channels/:id/posts    — архив (выжимка ≤ 200 символов)
  *   POST   /api/admin/opinion-analysis/backfill     — ТЗ-185→«Мнения»: ручной LLM-backfill → 202 (409 при активном)
  *   GET    /api/admin/opinion-analysis/stats?days= — ТЗ-185→«Мнения»: сводка по типам / сентимент по каналам / топ тем
+ *   POST   /api/admin/hub/summary-daily/rebuild     — ТЗ-188: пересборка саммари дня ленты → 202 (runInBg)
  *
  * Данные мнений — только через oquery (БД pulse_opinions). activityLog /
  * adminMiddleware — инфраструктура основного контура (query). Мутации — в
@@ -43,6 +44,7 @@ import {
   releaseBackfill,
   BATCH_SIZE,
 } from '../services/opinionPostProcessor'; // ТЗ-185→«Мнения»: LLM-классификация постов
+import { buildDailySummary, mskToday } from '../services/hubDailySummary'; // ТЗ-188: саммари дня ленты экспертов
 import { logUserEvent } from '../services/activityLog';
 import { runInBg } from '../config/db-pool-context'; // ТЗ-289: фон из web-роута — в bg-пул
 
@@ -356,6 +358,31 @@ router.get('/opinion-analysis/stats', adminMiddleware, validate(OpinionAnalysisS
     console.error('[AdminOpinionChannels] opinion-analysis stats failed:', err.message);
     res.status(500).json({ error: 'Failed to load opinion analysis stats' });
   }
+});
+
+// ─── ТЗ-188: админ-пересборка саммари дня ленты экспертов ───────────────────
+//
+// POST /api/admin/hub/summary-daily/rebuild — пересобрать саммари за сегодня
+// (Europe/Moscow). LLM-вызов строго внутри runInBg (ТЗ-289: не жжём web-пул),
+// ответ 202 сразу; готовность видна по обновлённому created_at в
+// GET /api/hub/summary-daily. Мутация — в activityLog (hub_daily_summary_rebuild).
+
+router.post('/hub/summary-daily/rebuild', adminMiddleware, async (req: AuthRequest, res) => {
+  const adminId = req.user!.userId;
+  const today = mskToday();
+
+  logUserEvent(adminId, 'hub_daily_summary_rebuild', { date: today }).catch(() => undefined);
+
+  void runInBg(async () => {
+    try {
+      const row = await buildDailySummary(today);
+      console.log(`[AdminOpinionChannels] hub summary rebuild for ${today}: ${row ? 'ok' : '0 posts — not written'}`);
+    } catch (err: any) {
+      console.error(`[AdminOpinionChannels] hub summary rebuild for ${today} failed:`, err?.message);
+    }
+  });
+
+  return res.status(202).json({ status: 'accepted', date: today, message: 'Summary rebuild started in background' });
 });
 
 export default router;
