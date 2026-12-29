@@ -95,7 +95,8 @@ psql_opin "INSERT INTO opinion_posts (channel_id, external_id, content_hash, tex
   FROM generate_series(1, 2) g" >/dev/null
 psql_opin "INSERT INTO opinion_post_analysis (post_id, post_type, sentiment, sentiment_score, topics, tickers_mentioned, llm_model, llm_attempts)
   SELECT id, 'news', 'neutral', 0, '{}', '{}', 'probe-seed', 1
-  FROM opinion_posts WHERE channel_id='$CH_ID'" >/dev/null
+  FROM opinion_posts WHERE channel_id='$CH_ID'
+  ON CONFLICT (post_id) DO UPDATE SET post_type = EXCLUDED.post_type, llm_model = 'probe-seed'" >/dev/null
 # типы по свежести: 3 forecast, далее opinion, review, trade, idea; остальные news
 psql_opin "UPDATE opinion_post_analysis SET post_type='forecast', sentiment='positive', sentiment_score=2
   WHERE post_id IN (SELECT id FROM opinion_posts WHERE channel_id='$CH_ID' ORDER BY posted_at DESC LIMIT 3 OFFSET 0)" >/dev/null
