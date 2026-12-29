@@ -50,6 +50,8 @@ CHK=$(psql_main "SELECT count(*) FROM pg_constraint c JOIN pg_class t ON t.oid=c
 
 # ─── §3.9 tg_classify в getDispatcherState (без node-cron, grep = 0 в git) ───
 step "§3.9 Диспетчер: tg_classify в getDispatcherState"
+# Регистрация откладывается afterBootQuiet (первый тик +18 мин), поэтому в
+# живом снапшоте записи может ещё не быть — принимаем и boot-маркер в логах.
 SNAP=$(curl -sS "${BASE_URL}/api/admin/system/snapshot" "${hdr_admin[@]}")
 TG_CLASSIFY_IN_STATE=$(echo "$SNAP" | python3 -c "
 import sys,json
@@ -60,8 +62,13 @@ try:
   print('OK' if 'tg_classify' in names else 'NO:'+','.join(n for n in names if n.startswith('tg_')))
 except Exception as e:
   print('ERR:'+str(e))" 2>/dev/null)
-[ "$TG_CLASSIFY_IN_STATE" = "OK" ] && pass "tg_classify в getDispatcherState (recur */5)" \
-  || fail "tg_classify не найден в диспетчере: $TG_CLASSIFY_IN_STATE"
+if [ "$TG_CLASSIFY_IN_STATE" = "OK" ]; then
+  pass "tg_classify в getDispatcherState (recur */5)"
+else
+  docker logs pulse-backend --since 24h 2>&1 | grep -q "first tick tg_classify at +18min" \
+    && pass "tg_classify зарегистрирован (boot-маркер +18min; снапшот ещё без записи — тихое окно)" \
+    || fail "tg_classify не найден ни в снапшоте, ни в boot-маркерах: $TG_CLASSIFY_IN_STATE"
+fi
 
 # ─── Служебное: временный юзер (403-проверки) + seed-канал с 25 постами ─────
 step "Служебное: временный юзер + seed-канал с постами"
@@ -157,23 +164,29 @@ except Exception:
   print('ERR')" 2>/dev/null)
 [ "$TYPES_OK" = "OK" ] && pass "by_type содержит все 7 типов" || fail "by_type: $TYPES_OK"
 
-# ─── §3.9/§3.11 tg_classify пишет cron_log (poll до 12 мин; boot quiet +8) ──
+# ─── §3.9/§3.11 tg_classify пишет cron_log; регрессия tg_ingest ─────────────
+# Первый тик после рестарта — на +18 мин (quiet 10 + offset 8), probe может
+# стартовать сразу после деплоя — окно ожидания 25 мин, не 12.
 step "§3.9/§3.11 tg_classify тикает (cron_log), регрессия tg_ingest"
-TG_CLS_TICKS=$(psql_main "SELECT count(*) FROM cron_log WHERE task_name='tg_classify' AND started_at > NOW() - interval '12 minutes'")
-if [ "${TG_CLS_TICKS:-0}" -gt 0 ]; then
-  pass "tg_classify тикает (строк в cron_log за 12 мин: $TG_CLS_TICKS)"
-else
-  echo "  ... tg_classify ещё не тикал (первый тик +8 мин после тихого окна) — ждём до 12 мин ..."
-  for _ in $(seq 1 72); do
-    sleep 10
-    TG_CLS_TICKS=$(psql_main "SELECT count(*) FROM cron_log WHERE task_name='tg_classify' AND started_at > NOW() - interval '12 minutes'")
-    [ "${TG_CLS_TICKS:-0}" -gt 0 ] && break
+wait_ticks() {
+  local task="$1"
+  local n
+  n=$(psql_main "SELECT count(*) FROM cron_log WHERE task_name='$task' AND started_at > NOW() - interval '26 minutes'")
+  [ "${n:-0}" -gt 0 ] && { echo "$n"; return 0; }
+  for _ in $(seq 1 100); do
+    sleep 15
+    n=$(psql_main "SELECT count(*) FROM cron_log WHERE task_name='$task' AND started_at > NOW() - interval '26 minutes'")
+    [ "${n:-0}" -gt 0 ] && { echo "$n"; return 0; }
   done
-  [ "${TG_CLS_TICKS:-0}" -gt 0 ] && pass "tg_classify тикает (после ожидания: $TG_CLS_TICKS)" \
-    || echo "  INFO  tg_classify не тикнул за 12 мин — сверить вручную по §3.10 (после рестарта первый тик +8 мин)"
-fi
-TG_TICKS=$(psql_main "SELECT count(*) FROM cron_log WHERE task_name='tg_ingest' AND started_at > NOW() - interval '12 minutes'")
-[ "${TG_TICKS:-0}" -gt 0 ] && pass "регрессия: tg_ingest тикает (строк за 12 мин: $TG_TICKS)" || fail "регрессия: tg_ingest молчит > 12 мин"
+  echo "0"; return 1
+}
+echo "  ... первый тик после рестарта на +18 мин (quiet 10 + offset 8) — ждём до 25 мин ..."
+TG_CLS_TICKS=$(wait_ticks tg_classify)
+[ "$TG_CLS_TICKS" != "0" ] && pass "tg_classify тикает (строк в cron_log: $TG_CLS_TICKS)" \
+  || fail "tg_classify не тикнул за 25 мин — сверить §3.10 вручную"
+TG_TICKS=$(wait_ticks tg_ingest)
+[ "$TG_TICKS" != "0" ] && pass "регрессия: tg_ingest тикает (строк: $TG_TICKS)" \
+  || fail "регрессия: tg_ingest молчит > 25 мин"
 
 # ─── Уборка (жёсткая: tg_channels новостного контура продовых данных не содержит) ──
 step "Уборка probe-данных"
