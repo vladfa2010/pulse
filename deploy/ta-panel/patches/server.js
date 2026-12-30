@@ -789,16 +789,25 @@ function finamSession(secret) {
     rq.end(body);
   });
 }
+let finamJwtInflight = null; // single-flight: два параллельных запроса при пустом кэше → один обмен
 async function finamJwt() {
   const cfg = loadPanelConfig();
   const tok = (cfg.finamToken || "").trim();
   if (!tok) return { error: "нет токена Finam — задайте finamToken в panel_config.json" };
   if (tok.startsWith("eyJ")) return { jwt: tok }; // уже JWT
   if (finamJwtCache.token && Date.now() - finamJwtCache.at < 15 * 60 * 1000) return { jwt: finamJwtCache.token };
-  const s = await finamSession(tok);
-  if (s.error) return { error: s.error };
-  finamJwtCache = { token: s.token, at: Date.now() };
-  return { jwt: s.token };
+  if (finamJwtInflight) return finamJwtInflight;
+  finamJwtInflight = (async () => {
+    try {
+      const s = await finamSession(tok);
+      if (s.error) return { error: s.error };
+      finamJwtCache = { token: s.token, at: Date.now() };
+      return { jwt: s.token };
+    } finally {
+      finamJwtInflight = null;
+    }
+  })();
+  return finamJwtInflight;
 }
 async function finamRequest(path) {
   const jr = await finamJwt();
@@ -1550,6 +1559,7 @@ const server = http.createServer(async (req, res) => {
       // ТЗ-298 доп.: живой справочник Finam /v1/assets (кэш 24 ч, как в бэкенде),
       // а не только статичные FINAM_ALIASES.
       const qRaw = (u.searchParams.get("q") || "").trim();
+      if (qRaw.length < 1 || qRaw.length > 20) return json(res, 200, { quotes: [] }); // как в US-ветке
       const q = qRaw.toUpperCase();
       const qRu = qRaw.toLowerCase();
       const assets = await finamAssetsCached();

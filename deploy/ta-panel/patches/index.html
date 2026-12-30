@@ -406,7 +406,6 @@
     <div class="sub">Мультиагентный анализ рынка · 5 этапов · локальные и облачные модели</div>
   </div>
   <div style="display:flex; gap:8px; flex-wrap:wrap;">
-    <span class="chip" id="llmChip"><span class="dot" id="llmDot"></span><span id="llmText">проверка LM Studio…</span></span>
     <span style="position:relative;">
       <span class="chip" id="hbChip" title="Время последнего автообновления данных · клик — детали ошибки" style="cursor:pointer;">обновлено: —</span>
       <div id="errPop" style="display:none; position:absolute; right:0; top:calc(100% + 6px); z-index:60; min-width:280px; max-width:340px; background:#111827; border:1px solid #374151; border-radius:10px; padding:10px 12px; font-size:12px; line-height:1.5; color:#D1D5DB; box-shadow:0 8px 24px rgba(0,0,0,.5); white-space:normal;"></div>
@@ -1977,24 +1976,11 @@ async function poll() {
   }
 }
 
-async function pollLlm() {
-  try {
-    const r = await fetch("/api/llm");
-    const j = await r.json();
-    $("llmDot").className = "dot " + (j.online ? "on" : "off");
-    $("llmText").textContent = j.online ? "LM Studio: " + (j.models.find((m) => !m.includes("embed")) || j.models[0] || "online") : "LM Studio офлайн — запустите сервер";
-  } catch {
-    $("llmDot").className = "dot off";
-    $("llmText").textContent = "LM Studio недоступен";
-  }
-}
 
 poll();
-pollLlm();
 loadPendingVerdicts();
 loadDuel();
 loadTape();
-setInterval(pollLlm, 15000);
 // ТЗ-299: клик по чипу статуса — раскрытие деталей последней ошибки
 $("hbChip").addEventListener("click", () => {
   const pop = $("errPop");
