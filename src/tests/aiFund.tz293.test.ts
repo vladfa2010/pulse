@@ -361,10 +361,10 @@ async function main() {
     !/["'`]\/api\//.test(rewritten), rewritten.match(/["'`]\/api\//g));
   check('rewrite: ни одной /lib/ с кавычкой',
     !/["'`]\/lib\//.test(rewritten));
-  check('rewrite: три кавычки заменены (двойные, backtick, одинарные)',
-    rewritten.includes('"/ta-api/status"') &&
-    rewritten.includes('`/ta-api/run`') &&
-    rewritten.includes("'/ta-api/lib'"));
+  check('rewrite: три кавычки заменены (двойные, backtick, одинарные) — /api/ сохраняется',
+    rewritten.includes('"/ta-api/api/status"') &&
+    rewritten.includes('`/ta-api/api/run`') &&
+    rewritten.includes("'/ta-api/api/lib'"));
   check('rewrite: /lib/ → /ai-fund/lib/ (двойные кавычки)',
     rewritten.includes('"/ai-fund/lib/main.js"'));
 

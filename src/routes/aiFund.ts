@@ -55,10 +55,14 @@ export function getTaEngineUrl(): string {
 // Строки-мишени сверены с panel/public/index.html (архив/сервер, строки
 // 405/406/1629/1652/1859/1894/1896).
 const REWRITE_MAP: Array<[string, string]> = [
-  // Пути API и статики — три кавычки
-  ['"/api/', '"/ta-api/'],
-  ['`/api/', '`/ta-api/'],
-  ["'/api/", "'/ta-api/"],
+  // Пути API и статики — три кавычки.
+  // ВАЖНО: «/api/» → «/ta-api/api/» (не «/ta-api/»): прокси снимает только
+  // префикс /ta-api, движок ждёт полные пути /api/* — иначе всё уходит в
+  // fallthrough-404 «not found» (инцидент 2026-12-30: дроплист тикеров,
+  // статус-поллинг, запуск прогонов).
+  ['"/api/', '"/ta-api/api/'],
+  ['`/api/', '`/ta-api/api/'],
+  ["'/api/", "'/ta-api/api/"],
   ['"/lib/', '"/ai-fund/lib/'],
   ['`/lib/', '`/ai-fund/lib/'],
   ["'/lib/", "'/ai-fund/lib/"],
