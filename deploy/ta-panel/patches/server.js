@@ -760,11 +760,16 @@ function finamRequest(path) {
       let b = "";
       rs.on("data", (c) => (b += c));
       rs.on("end", () => {
+        // ТЗ-299: HTTP≠200 — логируем код (тело не логируем)
+        if (rs.statusCode !== 200) {
+          console.error("[TA-DATA] finam http failed:", rs.statusCode, path.split("?")[0]);
+          return resolve({ error: "Finam HTTP " + rs.statusCode });
+        }
         try { resolve(JSON.parse(b)); } catch { resolve({ error: "неразборчивый ответ Finam: " + b.slice(0, 120) }); }
       });
     });
-    rq.on("timeout", () => { rq.destroy(); resolve({ error: "таймаут Finam" }); });
-    rq.on("error", (e) => resolve({ error: "сбой связи с Finam: " + e.message }));
+    rq.on("timeout", () => { rq.destroy(); console.error("[TA-DATA] finam request failed:", path.split("?")[0], "timeout"); resolve({ error: "таймаут Finam" }); });
+    rq.on("error", (e) => { console.error("[TA-DATA] finam request failed:", path.split("?")[0], e.code || e.message); resolve({ error: "сбой связи с Finam: " + e.message }); });
     rq.end();
   });
 }
@@ -785,12 +790,19 @@ async function fetchFinamCandles(ticker) {
 }
 const finamFetchedAt = {};
 
-/** Загрузка дневных свечей с Yahoo (1 год), с кэшем 10 минут. */
+/** Загрузка дневных свечей с Yahoo (1 год), с кэшем 10 минут.
+ * ТЗ-299: ошибки больше не глотаем молча — лог [TA-DATA] + причина в /api/chart. */
+const yahooErrors = {}; // ticker → { detail, at } — последняя причина неудачи
 function fetchYahooCandles(ticker) {
   return new Promise((resolve) => {
     const cacheKey = "chart:" + ticker;
     if (cache[cacheKey] && Date.now() - cache[cacheKey].at < 600000) return resolve(cache[cacheKey].data);
     yahooFetchedAt[ticker] = 0; // помечаем «обновляется», чтобы не показывать ложную свежесть
+    const fail = (detail) => {
+      yahooErrors[ticker] = { detail, at: Date.now() };
+      console.error("[TA-DATA] yahoo fetch failed:", ticker, detail);
+      resolve(null);
+    };
     const rq = https.request(
       { hostname: "query1.finance.yahoo.com", path: `/v8/finance/chart/${encodeURIComponent(ticker)}?range=1y&interval=1d`, headers: { "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36" }, timeout: 10000 },
       (rs) => {
@@ -800,7 +812,7 @@ function fetchYahooCandles(ticker) {
           try {
             const data = JSON.parse(b);
             const result = data && data.chart && data.chart.result && data.chart.result[0];
-            if (!result) return resolve(null);
+            if (!result) return fail("bad payload, http " + rs.statusCode);
             const ts = result.timestamp || [];
             const q = (result.indicators && result.indicators.quote && result.indicators.quote[0]) || {};
             const candles = [];
@@ -812,13 +824,14 @@ function fetchYahooCandles(ticker) {
             const payload = { ticker, currency: (result.meta && result.meta.currency) || "", candles };
             cache[cacheKey] = { at: Date.now(), data: payload };
             yahooFetchedAt[ticker] = Date.now();
+            delete yahooErrors[ticker];
             resolve(payload);
-          } catch { resolve(null); }
+          } catch { fail("bad json, http " + rs.statusCode); }
         });
       }
     );
-    rq.on("timeout", () => { rq.destroy(); resolve(null); });
-    rq.on("error", () => resolve(null));
+    rq.on("timeout", () => { rq.destroy(); fail("timeout"); });
+    rq.on("error", (e) => fail(e.code || e.message || "network error"));
     rq.end();
   });
 }
@@ -1274,12 +1287,21 @@ const server = http.createServer(async (req, res) => {
     const dept = u.searchParams.get("dept") || "world";
     if (dept === "ru" || /\.(ME|MCX|MOEX)$/.test(ticker)) {
       const payload = await fetchFinamCandles(ticker);
-      if (payload.error) return json(res, 502, { error: String(payload.error) });
+      if (payload.error) return json(res, 502, { error: String(payload.error), source: "finam" });
       return json(res, 200, payload);
     }
     if (!/^[A-Z0-9.\-^_]+$/.test(ticker)) return json(res, 400, { error: "bad ticker" });
     const payload = await fetchYahooCandles(ticker);
-    if (!payload) return json(res, 502, { error: "Yahoo Finance не ответил" });
+    if (!payload) {
+      // ТЗ-299: честная причина вместо агрегата «не ответил»
+      const yf = yahooErrors[ticker];
+      return json(res, 502, {
+        error: "yahoo_unavailable",
+        detail: yf ? yf.detail : "unknown",
+        at: yf ? yf.at : null,
+        source: "yahoo",
+      });
+    }
     return json(res, 200, { ...payload, freshAt: yahooFetchedAt[ticker] || null });
   }
 

@@ -1,0 +1,2067 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TradingAgents Panel</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<style>
+  /* Палитра по PULSE DESIGN_SYSTEM v1.1 (github.com/vladfa2010/pulse-frontend) */
+  :root {
+    --bg: #060606;                 /* bg-primary */
+    --glass: rgba(255, 255, 255, 0.03);
+    --glass-strong: rgba(255, 255, 255, 0.06);
+    --stroke: rgba(255, 255, 255, 0.08);
+    --stroke-bright: rgba(255, 255, 255, 0.16);
+    --text: #FFFFFF;               /* text-primary */
+    --dim: #9CA3AF;                /* text-secondary */
+    --muted: #6B7280;              /* text-muted */
+    --accent: #00D4FF;             /* accent-primary — действие */
+    --accent2: #A78BFA;            /* фиолетовый (feature color) */
+    --success: #34D399;            /* позитив */
+    --red: #EF4444;                /* ошибка/негатив */
+    --amber: #F59E0B;              /* предупреждение */
+    --blue: #A78BFA;               /* клиент/против (contrarian) */
+    --radius: 16px;                /* rounded-2xl */
+    --ease: cubic-bezier(0.16, 1, 0.3, 1);
+    --blur: blur(16px) saturate(180%);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html { color-scheme: dark; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.55 Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    min-height: 100vh;
+    overflow-x: hidden;
+  }
+  /* аврора-фон */
+  .aurora { position: fixed; inset: 0; z-index: -1; overflow: hidden; pointer-events: none; }
+  .aurora::before, .aurora::after {
+    content: ""; position: absolute; border-radius: 50%; filter: blur(110px); opacity: .35;
+  }
+  .aurora::before {
+    width: 60vw; height: 60vw; top: -25vw; right: -15vw;
+    background: radial-gradient(circle at 40% 40%, #1c6f5f, transparent 65%);
+    animation: drift1 26s ease-in-out infinite alternate;
+  }
+  .aurora::after {
+    width: 55vw; height: 55vw; bottom: -30vw; left: -12vw;
+    background: radial-gradient(circle at 60% 60%, #3b2f8f, transparent 65%);
+    animation: drift2 32s ease-in-out infinite alternate;
+  }
+  @keyframes drift1 { to { transform: translate(-8vw, 6vh) scale(1.15); } }
+  @keyframes drift2 { to { transform: translate(9vw, -7vh) scale(1.1); } }
+
+  .wrap { max-width: 1140px; margin: 0 auto; padding: 28px 20px 80px; }
+
+  /* стеклянная карточка */
+  .card {
+    background: var(--glass);
+    border: 1px solid var(--stroke);
+    border-radius: var(--radius);
+    backdrop-filter: var(--blur);
+    -webkit-backdrop-filter: var(--blur);
+    box-shadow: 0 24px 60px rgba(0, 0, 0, .45), inset 0 1px 0 rgba(255, 255, 255, .06);
+    padding: 22px;
+    margin-bottom: 18px;
+    transition: border-color .25s ease, box-shadow .25s ease, transform .25s ease;
+  }
+  .card:hover { border-color: var(--stroke-bright); }
+  .card h2 {
+    font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 1.6px;
+    color: var(--dim); margin-bottom: 16px;
+  }
+
+  /* шапка */
+  header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-bottom: 22px; }
+  h1 { font-size: 26px; font-weight: 800; letter-spacing: -.5px; }
+  h1 .grad {
+    background: linear-gradient(135deg, #ffffff 0%, #a5f3fc 50%, #00D4FF 100%);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  .sub { color: var(--dim); font-size: 12.5px; margin-top: 2px; }
+
+  .chip {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 6px 13px; border-radius: 100px; font-size: 12px; color: var(--dim);
+    background: var(--glass); border: 1px solid var(--stroke);
+    backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.06);
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #555; flex: none; }
+  .dot.on { background: var(--accent); box-shadow: 0 0 10px rgba(0, 212, 255, .8); animation: pulse 2s infinite; }
+  .dot.off { background: var(--red); box-shadow: 0 0 8px rgba(255,92,122,.7); }
+  @keyframes pulse { 50% { opacity: .55; } }
+
+  /* форма */
+  form { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-end; }
+  label { display: block; font-size: 11.5px; color: var(--dim); margin-bottom: 6px; letter-spacing: .3px; }
+  input[type=text], input[type=date], input[type=password], select {
+    background: rgba(0, 0, 0, .28); border: 1px solid var(--stroke);
+    color: var(--text); border-radius: 12px; padding: 10px 13px; font-size: 14px;
+    backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+    transition: border-color .2s ease, box-shadow .2s ease;
+  }
+  input:focus, select:focus {
+    outline: none; border-color: rgba(52, 224, 180, .55);
+    box-shadow: 0 0 0 3px rgba(52, 224, 180, .14);
+  }
+  .checks { display: flex; gap: 14px; flex-wrap: wrap; padding-bottom: 4px; }
+  .checks label { display: flex; align-items: center; gap: 7px; color: var(--text); font-size: 13px; margin: 0; cursor: pointer; }
+  .checks .dim, .dim { color: var(--dim); }
+  input[type=checkbox], input[type=radio] { accent-color: var(--accent); width: 15px; height: 15px; }
+
+  /* кнопки */
+  button {
+    background: linear-gradient(135deg, #00D4FF, #0099CC);
+    color: #060606; border: 0; border-radius: 9999px; padding: 10px 22px;
+    font-size: 14px; font-weight: 600; cursor: pointer;
+    transition: filter .2s var(--ease);
+  }
+  button:hover:not(:disabled) { filter: brightness(1.15); }
+  button:disabled { opacity: .4; cursor: not-allowed; box-shadow: none; }
+  button.danger {
+    background: rgba(255, 92, 122, .1); border: 1px solid rgba(255, 92, 122, .4);
+    color: var(--red); box-shadow: none;
+  }
+  button.danger:hover { background: rgba(255, 92, 122, .18); box-shadow: 0 8px 22px rgba(255,92,122,.2); }
+  button.vbtn { background: transparent; box-shadow: none; font-weight: 650; border: 1px solid; padding: 9px 16px; font-size: 13px; }
+  button.vbtn.agree { color: var(--accent); border-color: rgba(52, 224, 180, .5); }
+  button.vbtn.against { color: var(--red); border-color: rgba(255, 92, 122, .5); }
+  button.vbtn.partial { color: var(--amber); border-color: rgba(255, 195, 92, .5); }
+  button.vbtn:hover:not(:disabled) { background: rgba(255, 255, 255, .05); transform: none; }
+  a.btnlink {
+    display: inline-block; padding: 6px 14px; border-radius: 11px;
+    border: 1px solid var(--stroke); color: var(--blue); text-decoration: none; font-size: 12.5px;
+    background: var(--glass); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+    margin-right: 8px; transition: border-color .2s ease, background .2s ease;
+  }
+  a.btnlink:hover { border-color: rgba(106, 168, 255, .55); background: var(--glass-strong); }
+
+  /* пайплайн */
+  .stages { display: grid; grid-template-columns: repeat(auto-fit, minmax(195px, 1fr)); gap: 12px; }
+  .stage {
+    background: rgba(0, 0, 0, .24); border: 1px solid var(--stroke);
+    border-radius: 16px; padding: 14px;
+    backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+    transition: border-color .3s ease, box-shadow .3s ease, transform .3s ease;
+  }
+  .stage .num { font-size: 10.5px; color: var(--dim); letter-spacing: 1px; }
+  .stage .name { font-weight: 650; margin: 3px 0 10px; font-size: 13.5px; }
+  .stage.active { border-color: rgba(255, 195, 92, .55); box-shadow: 0 0 24px rgba(255, 195, 92, .12); }
+  .stage.done { border-color: rgba(52, 211, 153, .4); box-shadow: 0 0 24px rgba(52, 211, 153, .1); }
+  .stage.done .name { color: var(--success); }
+  .agents { display: flex; flex-wrap: wrap; gap: 6px; }
+  .agent {
+    font-size: 11px; padding: 4px 9px; border-radius: 100px;
+    background: rgba(255, 255, 255, .04); border: 1px solid var(--stroke); color: var(--dim);
+  }
+  .agent.work { color: var(--amber); border-color: rgba(255, 195, 92, .5); }
+  .agent.done { color: var(--success); border-color: rgba(52, 211, 153, .45); }
+  .chatRow { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 10px; }
+  .chatIco {
+    font-size: 11px; line-height: 1; padding: 4px 8px; border-radius: 100px; cursor: pointer;
+    background: rgba(0, 212, 255, .07); border: 1px solid rgba(0, 212, 255, .28); color: var(--blue);
+    transition: background .15s ease, box-shadow .15s ease;
+  }
+  .chatIco:hover { background: rgba(0, 212, 255, .18); box-shadow: 0 0 12px rgba(0, 212, 255, .25); }
+  .chat-msg.agent.report { max-height: 300px; overflow-y: auto; font-size: 12px; line-height: 1.5; background: rgba(0, 0, 0, .18); border: 1px solid var(--stroke); overscroll-behavior: contain; }
+  .chat-msg.agent.report .rephead { font-weight: 650; font-size: 12px; margin-bottom: 8px; color: var(--dim); }
+  #chatDrawer .dbody { overscroll-behavior: contain; }
+  .provBtn { font-size: 11.5px; padding: 4px 12px; border-radius: 100px; cursor: pointer; background: rgba(255,255,255,.04); border: 1px solid var(--stroke); color: var(--dim); transition: .15s ease; }
+  .provBtn.on { color: var(--blue); border-color: rgba(0, 212, 255, .45); background: rgba(0, 212, 255, .08); }
+  .spinner {
+    display: inline-block; width: 10px; height: 10px; border: 2px solid var(--amber);
+    border-top-color: transparent; border-radius: 50%; animation: spin .8s linear infinite;
+    vertical-align: -1px; margin-right: 4px;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @keyframes nrcPulse { 0% { box-shadow: 0 0 0 0 rgba(0,212,255,.45); } 100% { box-shadow: 0 0 0 20px rgba(0,212,255,0); } }
+
+  /* вкладки */
+  .tabs { display: flex; gap: 6px; margin-bottom: 14px; flex-wrap: wrap; }
+  .tab {
+    padding: 8px 16px; border-radius: 100px;
+    background: rgba(255, 255, 255, .04); border: 1px solid var(--stroke); color: var(--dim);
+    cursor: pointer; font-size: 13px;
+    backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+    transition: all .2s ease;
+  }
+  .tab:hover { color: var(--text); border-color: var(--stroke-bright); }
+  .tab.on {
+    color: #060606; background: linear-gradient(135deg, #00D4FF, #0099CC);
+    border-color: transparent; font-weight: 600;
+    box-shadow: 0 6px 18px rgba(0, 212, 255, .25);
+  }
+
+  pre.log {
+    background: rgba(0, 0, 0, .38); border: 1px solid var(--stroke); border-radius: 14px;
+    padding: 14px; font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace;
+    white-space: pre-wrap; word-break: break-word; max-height: 480px; overflow: auto;
+    backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+  }
+  .report-body {
+    background: rgba(0, 0, 0, .24); border: 1px solid var(--stroke); border-radius: 14px;
+    padding: 20px; max-height: 560px; overflow: auto; font-size: 14px;
+  }
+  .report-body h3 { background: linear-gradient(92deg, var(--accent), var(--accent2)); -webkit-background-clip: text; background-clip: text; color: transparent; margin: 16px 0 10px; font-size: 17px; }
+  .report-body h4 { color: var(--blue); margin: 14px 0 8px; font-size: 15px; }
+  .report-body p { margin: 8px 0; }
+  .report-body ul { margin: 8px 0 8px 22px; }
+  .report-body table { border-collapse: collapse; margin: 12px 0; width: 100%; font-size: 13px; }
+  .report-body th, .report-body td { border: 1px solid var(--stroke); padding: 7px 11px; text-align: left; }
+  .report-body th { background: rgba(255, 255, 255, .05); }
+  .files { display: flex; gap: 7px; flex-wrap: wrap; margin-bottom: 12px; }
+  .file {
+    font-size: 12px; padding: 6px 13px; border-radius: 100px;
+    background: rgba(255, 255, 255, .04); border: 1px solid var(--stroke); color: var(--dim);
+    cursor: pointer; transition: all .2s ease;
+  }
+  .file:hover { color: var(--text); border-color: var(--stroke-bright); }
+  .file.on {
+    color: #060606; background: linear-gradient(135deg, #00D4FF, #0099CC);
+    border-color: transparent; font-weight: 600;
+  }
+  .statusline { font-size: 13px; color: var(--dim); margin-bottom: 14px; }
+  .statusline b { color: var(--text); }
+  .err { color: var(--red); }
+  .empty { color: var(--dim); padding: 30px 10px; text-align: center; }
+
+  /* --- LangGraph-схема --- */
+  #stages svg { width: 100%; height: auto; display: block; }
+  .gedge { stroke: rgba(255, 255, 255, .13); fill: none; stroke-width: 1.6; transition: stroke .4s ease; }
+  .gedge.done { stroke: rgba(52, 224, 180, .55); }
+  .gedge.active { stroke: rgba(255, 195, 92, .75); stroke-dasharray: 7 9; animation: dashmove 1s linear infinite; }
+  @keyframes dashmove { to { stroke-dashoffset: -32; } }
+  .gnode rect, .gnode circle { transition: all .4s ease; }
+  .gnode { cursor: default; }
+  .gnode.idle rect { fill: rgba(255, 255, 255, .04); stroke: var(--stroke); }
+  .gnode.active rect { fill: rgba(255, 195, 92, .08); stroke: rgba(255, 195, 92, .7); filter: drop-shadow(0 0 12px rgba(255, 195, 92, .35)); }
+  .gnode.done rect { fill: rgba(52, 224, 180, .09); stroke: rgba(52, 224, 180, .55); filter: drop-shadow(0 0 10px rgba(52, 224, 180, .22)); }
+  .gnode .ntitle { fill: var(--text); font-size: 12.5px; font-weight: 650; }
+  .gnode .nsub { fill: var(--dim); font-size: 10px; }
+  .gnode.active .ntitle { fill: var(--amber); }
+  .gnode.done .ntitle { fill: var(--accent); }
+  .ring { fill: none; stroke: rgba(255, 195, 92, .6); stroke-width: 1.4; animation: ringpulse 1.6s ease-out infinite; }
+  @keyframes ringpulse { 0% { opacity: .9; transform: scale(.96); } 100% { opacity: 0; transform: scale(1.12); } }
+  .ring, .loop { transform-origin: center; transform-box: fill-box; }
+  .loop { animation: loopspin 2.4s linear infinite; }
+  @keyframes loopspin { to { transform: rotate(360deg); } }
+  .flowdot { fill: var(--amber); filter: drop-shadow(0 0 6px rgba(255, 195, 92, .9)); }
+  .flowdot.done { fill: var(--accent); filter: drop-shadow(0 0 6px rgba(52, 224, 180, .9)); }
+
+  /* --- лента событий --- */
+  .feed { max-height: 540px; overflow-y: auto; border: 1px solid var(--stroke); border-radius: 14px; background: rgba(0,0,0,.24); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
+  .fev { display: flex; gap: 11px; padding: 10px 14px; border-bottom: 1px solid rgba(255,255,255,.05); font-size: 13px; align-items: flex-start; }
+  .fev:last-child { border-bottom: 0; }
+  .fav {
+    width: 30px; height: 30px; border-radius: 50%; flex: none;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 12px; font-weight: 700; color: #061018;
+    background: linear-gradient(135deg, hsl(var(--h, 160), 70%, 65%), hsl(calc(var(--h, 160) + 40), 70%, 55%));
+    margin-top: 2px;
+  }
+  .fbody { flex: 1; min-width: 0; }
+  .fhead { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+  .fagent { font-weight: 650; font-size: 13px; }
+  .ftime { color: var(--dim); font-size: 11px; }
+  .fkind { color: var(--dim); font-size: 11px; }
+  .ftext { color: var(--text); margin-top: 3px; word-break: break-word; }
+  .ftext.quote { border-left: 2px solid var(--stroke-bright); padding-left: 10px; color: #cfd6e4; font-style: italic; }
+  .ftool { color: var(--blue); font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+
+  /* дашборд дуэли ИИ vs Клиент */
+  .duel-side { flex: 1; min-width: 220px; background: rgba(0,0,0,.24); border: 1px solid var(--stroke); border-radius: 16px; padding: 16px 18px; backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); }
+  .duel-side .dname { font-size: 11px; text-transform: uppercase; letter-spacing: 1.4px; color: var(--dim); margin-bottom: 6px; }
+  .duel-side .dscore { font-size: 34px; font-weight: 800; line-height: 1.1; }
+  .duel-side .dstat { font-size: 12px; color: var(--dim); margin-top: 8px; line-height: 1.7; }
+  .duel-side .dstat b { color: var(--text); }
+
+  /* карусель «Требует решения» внизу страницы */
+  .vdeck-row { display: flex; gap: 12px; overflow-x: auto; padding: 4px 2px 10px; scroll-snap-type: x proximity; }
+  .vbanner { flex: 0 0 340px; scroll-snap-align: start; background: rgba(14, 18, 28, .8); border: 1px solid var(--stroke); border-left: 3px solid var(--accent); border-radius: 16px; backdrop-filter: blur(24px) saturate(160%); -webkit-backdrop-filter: blur(24px) saturate(160%); box-shadow: 0 18px 45px rgba(0, 0, 0, .5); padding: 14px 16px; }
+  .vbanner .vclose { float: right; color: var(--dim); text-decoration: none; font-size: 13px; margin-left: 6px; }
+  .vbanner .vclose:hover { color: var(--text); }
+
+  /* бегущая лента котировок */
+  @keyframes tapemove { from { transform: translateX(0); } to { transform: translateX(-50%); } }
+  .tape-item { display: inline-flex; gap: 7px; align-items: baseline; font-size: 13px; cursor: pointer; }
+  .tape-item:hover .t-sym { color: var(--accent); }
+  .t-sym { color: var(--dim); font-weight: 650; font-size: 12px; letter-spacing: .4px; }
+  .t-price { color: var(--text); font-weight: 600; }
+  .t-up { color: var(--success); } .t-down { color: var(--red); }
+
+  /* ── §4.4 PulseLine — индикатор загрузки ── */
+  .pulse-line { position: relative; width: 100%; height: 1px; overflow: hidden;
+    background: linear-gradient(90deg, transparent 0%, rgba(0,212,255,.15) 30%, rgba(0,212,255,.15) 70%, transparent 100%); }
+  .pulse-dot-line { position: absolute; top: 50%; transform: translateY(-50%); width: 8px; height: 8px; border-radius: 50%;
+    background: #00D4FF; box-shadow: 0 0 6px rgba(0,212,255,.6), 0 0 20px rgba(0,212,255,.3);
+    animation: pulseTravel 3s linear infinite; }
+  @keyframes pulseTravel { 0% { left: 0%; opacity: .3; } 50% { opacity: 1; } 100% { left: 100%; opacity: .3; } }
+
+  /* ── §5.2 Liquid Glass — градиентная рамка и блик ── */
+  .card, .vbanner, .duel-side { position: relative; overflow: hidden; }
+  .card::before, .vbanner::before, .duel-side::before {
+    content: ''; position: absolute; inset: 0; border-radius: inherit; padding: 1.4px; pointer-events: none;
+    background: linear-gradient(180deg, rgba(255,255,255,.5) 0%, rgba(255,255,255,.15) 20%, rgba(255,255,255,0) 40%, rgba(255,255,255,0) 60%, rgba(255,255,255,.15) 80%, rgba(255,255,255,.5) 100%);
+    -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+    -webkit-mask-composite: xor; mask-composite: exclude;
+    mix-blend-mode: screen; opacity: .25;
+  }
+  .card::after, .vbanner::after, .duel-side::after {
+    content: ''; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
+    background: radial-gradient(ellipse 90% 40% at 50% 0%, rgba(255,255,255,.18) 0%, transparent 55%),
+                radial-gradient(ellipse 60% 35% at 65% 10%, rgba(255,255,255,.08) 0%, transparent 50%);
+    mix-blend-mode: overlay;
+  }
+  .card:hover::before, .vbanner:hover::before { opacity: .4; }
+
+  /* ── §4.1/§6 Карточки решений: sentiment-подсветка, glow-линии, hover ── */
+  @keyframes newsSlideIn {
+    0% { opacity: 0; transform: translateY(-12px) scale(.96); }
+    60% { opacity: 1; transform: translateY(2px) scale(1.01); }
+    100% { opacity: 1; transform: translateY(0) scale(1); }
+  }
+  .vbanner { transition: transform 300ms var(--ease), box-shadow 300ms var(--ease), border-color 300ms var(--ease); animation: newsSlideIn .5s var(--ease); }
+  .vbanner:hover { transform: scale(1.02) translateY(-2px); }
+  .vbanner .top-hl { position: absolute; top: 0; left: 16px; right: 16px; height: 1px; opacity: .6; pointer-events: none;
+    background: linear-gradient(90deg, transparent, var(--sc, #9CA3AF), transparent); }
+  .vbanner .bot-glow { position: absolute; bottom: 0; left: 8px; right: 8px; height: 2px; border-radius: 9999px; opacity: .4; pointer-events: none;
+    background: linear-gradient(90deg, transparent, var(--sc, #9CA3AF), transparent); transition: opacity 150ms; }
+  .vbanner:hover .bot-glow { opacity: .7; }
+  .vbanner.v-pos { --sc: #34D399; background: linear-gradient(180deg, rgba(52,211,153,.06) 0%, rgba(52,211,153,.02) 100%); border-color: rgba(52,211,153,.15);
+    box-shadow: 0 4px 20px -4px rgba(52,211,153,.15), inset 0 -1px 0 0 rgba(52,211,153,.1); }
+  .vbanner.v-pos:hover { border-color: rgba(52,211,153,.35); box-shadow: 0 8px 30px -4px rgba(52,211,153,.25), inset 0 -1px 0 0 rgba(52,211,153,.2); }
+  .vbanner.v-neg { --sc: #EF4444; background: linear-gradient(180deg, rgba(239,68,68,.06) 0%, rgba(239,68,68,.02) 100%); border-color: rgba(239,68,68,.15);
+    box-shadow: 0 4px 20px -4px rgba(239,68,68,.15), inset 0 -1px 0 0 rgba(239,68,68,.1); }
+  .vbanner.v-neg:hover { border-color: rgba(239,68,68,.35); box-shadow: 0 8px 30px -4px rgba(239,68,68,.25), inset 0 -1px 0 0 rgba(239,68,68,.2); }
+  .vbanner.v-neu { --sc: #9CA3AF; }
+  .vbanner.v-neu .bot-glow { display: none; }
+  /* sentiment-бейдж рейтинга (§6) */
+  .rating-badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 10px; border-radius: 9999px; backdrop-filter: blur(4px);
+    font-size: 11px; font-weight: 600; background: color-mix(in srgb, var(--sc, #9CA3AF) 12%, transparent); color: var(--sc, #9CA3AF); }
+
+  /* ── §14.3 AI-плашка (предложение системы) ── */
+  .ai-summary { background: rgba(0, 212, 255, .04); backdrop-filter: blur(16px) saturate(180%); -webkit-backdrop-filter: blur(16px) saturate(180%);
+    border: 1px solid rgba(0, 212, 255, .18); border-left: 3px solid var(--accent); border-radius: 16px; padding: 12px 16px; }
+  .ai-summary .label { font-size: 11px; font-weight: 600; letter-spacing: .1em; text-transform: uppercase; color: var(--accent); }
+  .ai-summary .text { font-size: 13.5px; line-height: 1.65; color: #E5E7EB; }
+
+  /* ── §12.2 Ghost-кнопки ── */
+  button.vbtn { background: rgba(255, 255, 255, .03); border: 1px solid rgba(255, 255, 255, .08); color: var(--text);
+    border-radius: 9999px; padding: 8px 18px; font-size: 13px; font-weight: 500; transition: border-color .2s var(--ease), background .2s var(--ease); }
+  button.vbtn:hover:not(:disabled) { border-color: var(--accent); background: rgba(255,255,255,.03); filter: none; }
+  button.vbtn.agree { color: var(--success); }
+  button.vbtn.against { color: var(--red); }
+  button.vbtn.partial { color: var(--amber); }
+  button.danger { background: rgba(255,255,255,.03); border: 1px solid rgba(239,68,68,.4); color: var(--red); border-radius: 9999px; }
+  button.danger:hover { border-color: var(--red); filter: none; background: rgba(239,68,68,.08); }
+
+  /* ── §4.3 Navbar-стиль шапки ── */
+  header { position: sticky; top: 0; z-index: 50; padding: 12px 16px; margin: -12px -16px 18px;
+    background: linear-gradient(180deg, rgba(255,255,255,.04) 0%, rgba(255,255,255,.01) 100%);
+    backdrop-filter: blur(20px) saturate(160%); -webkit-backdrop-filter: blur(20px) saturate(160%);
+    border-bottom: 1px solid rgba(255,255,255,.08); border-radius: 0; }
+
+  /* ── §7 newsGlow для новых элементов дуэли ── */
+  @keyframes newsGlow { 0% { box-shadow: 0 0 0 0 rgba(0,212,255,0); } 50% { box-shadow: 0 0 12px 2px rgba(0,212,255,.15); } 100% { box-shadow: 0 0 0 0 rgba(0,212,255,0); } }
+
+  /* ── Drawer режима интервью (допрос агента) ── */
+  #chatDrawer { position: fixed; top: 0; right: -420px; bottom: 0; width: 400px; max-width: calc(100vw - 30px);
+    z-index: 300; transition: right .3s var(--ease); display: flex; flex-direction: column;
+    background: rgba(10, 12, 18, .96); border-left: 1px solid var(--stroke);
+    backdrop-filter: blur(24px) saturate(160%); -webkit-backdrop-filter: blur(24px) saturate(160%);
+    box-shadow: -20px 0 60px rgba(0,0,0,.55); }
+  #chatDrawer.open { right: 0; }
+  #chatDrawer .dhead { padding: 14px 16px; border-bottom: 1px solid var(--stroke); display: flex; gap: 10px; align-items: center; }
+  #chatDrawer .dbody { flex: 1; overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
+  .chat-msg { max-width: 88%; padding: 9px 13px; border-radius: 14px; font-size: 13.5px; line-height: 1.6; white-space: pre-wrap; word-break: break-word; }
+  .chat-msg.user { align-self: flex-end; background: linear-gradient(135deg, #00D4FF, #0099CC); color: #060606; border-bottom-right-radius: 4px; }
+  .chat-msg.agent { align-self: flex-start; background: rgba(255,255,255,.05); border: 1px solid var(--stroke); border-bottom-left-radius: 4px; }
+  .chat-msg.sys { align-self: center; color: var(--muted); font-size: 11.5px; background: none; }
+  #chatDrawer .dfoot { padding: 12px 16px; border-top: 1px solid var(--stroke); display: flex; gap: 8px; }
+  #chatDrawer .dfoot input { flex: 1; background: rgba(0,0,0,.3); border: 1px solid var(--stroke); color: var(--text); border-radius: 999px; padding: 10px 16px; font-size: 13.5px; }
+  #chatDrawer .dfoot input:focus { outline: none; border-color: rgba(0,212,255,.55); }
+  .gnode { cursor: pointer; }
+  button.chatbtn { padding: 7px 14px; font-size: 12.5px; }
+
+  ::selection { background: rgba(0, 212, 255, .25); color: #fff; }
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: #333; border-radius: 3px; }
+  ::-webkit-scrollbar-thumb:hover { background: #444; }
+</style>
+</head>
+<body>
+<div class="aurora"></div>
+<div class="wrap">
+
+<header>
+  <div>
+    <h1><span class="grad">TradingAgents</span> Panel</h1>
+    <div class="sub">Мультиагентный анализ рынка · 5 этапов · локальные и облачные модели</div>
+  </div>
+  <div style="display:flex; gap:8px; flex-wrap:wrap;">
+    <span class="chip" id="llmChip"><span class="dot" id="llmDot"></span><span id="llmText">проверка LM Studio…</span></span>
+    <span style="position:relative;">
+      <span class="chip" id="hbChip" title="Время последнего автообновления данных · клик — детали ошибки" style="cursor:pointer;">обновлено: —</span>
+      <div id="errPop" style="display:none; position:absolute; right:0; top:calc(100% + 6px); z-index:60; min-width:280px; max-width:340px; background:#111827; border:1px solid #374151; border-radius:10px; padding:10px 12px; font-size:12px; line-height:1.5; color:#D1D5DB; box-shadow:0 8px 24px rgba(0,0,0,.5); white-space:normal;"></div>
+    </span>
+  </div>
+</header>
+
+<div class="card" style="margin-bottom:18px; padding:18px 22px;">
+  <div style="display:flex; gap:6px; align-items:center; margin-bottom:12px; flex-wrap:wrap;">
+    <button id="deptWorld" class="provBtn" onclick="setDept('world')">🌍 Мировой департамент</button>
+    <button id="deptRu" class="provBtn" onclick="setDept('ru')">🇷🇺 Российский департамент</button>
+    <span id="deptNote" class="dim" style="font-size:11.5px; margin-left:auto;"></span>
+  </div>
+  <div id="finamTokenWrap" style="display:none; margin-bottom:10px; align-items:center; gap:8px;">
+    <input type="password" id="finamToken" placeholder="Токен Finam Trade API (api.finam.ru → личный кабинет)" style="width:340px;">
+    <span id="finamTokenState" class="dim" style="font-size:12px;"></span>
+  </div>
+  <div style="position:relative;">
+    <input type="text" id="quickTicker" placeholder="Тикер — например NVDA, 0700.HK, SBER.ME, BTC-USD…  Enter — запустить анализ"
+      style="width:100%; font-size:16px; padding:14px 18px 14px 46px; border-radius:100px; background:rgba(0,0,0,.3);">
+    <span style="position:absolute; left:17px; top:50%; transform:translateY(-50%); color:var(--dim); font-size:17px;">⌕</span>
+    <div id="suggestBox" style="display:none; position:absolute; top:calc(100% + 8px); left:0; right:0; z-index:50; background:rgba(14,18,28,.97); border:1px solid var(--stroke); border-radius:16px; backdrop-filter:blur(24px); -webkit-backdrop-filter:blur(24px); box-shadow:0 22px 55px rgba(0,0,0,.65); overflow:hidden;"></div>
+  </div>
+  <div id="tapeStrip" style="margin-top:12px; overflow:hidden; border-top:1px solid var(--stroke); padding-top:10px; position:relative;">
+    <div id="tapeInner" style="display:flex; gap:26px; white-space:nowrap; width:max-content; animation:tapemove 40s linear infinite;"></div>
+  </div>
+  <div class="dim" style="font-size:11.5px; margin-top:8px;"><span id="tapeFresh"></span>Enter — подготовить новый анализ по настройкам формы ниже (аналитики, модель, чекпоинты)</div>
+</div>
+
+<div id="newRunCard" class="card" style="display:none; margin-bottom:18px; padding:16px 22px; border-color:rgba(0,212,255,.4);"></div>
+
+<div id="duelDash" style="margin-bottom:18px;"></div>
+
+<div class="card">
+  <h2>Новый анализ</h2>
+  <form id="runForm">
+    <div><label>Тикер</label><input type="text" id="ticker" value="NVDA" style="width:110px"></div>
+    <div><label>Дата анализа</label><input type="date" id="date"></div>
+    <div><label>Аналитики</label>
+      <div class="checks">
+        <label><input type="checkbox" name="analyst" value="market" checked> Рыночный</label>
+        <label><input type="checkbox" name="analyst" value="news" checked> Новостной</label>
+        <label><input type="checkbox" name="analyst" value="fundamentals" checked> Фундаментальный</label>
+        <label><input type="checkbox" name="analyst" value="social" checked> Сентимент</label>
+      </div>
+    </div>
+    <div><label>Раунды дебатов</label>
+      <select id="debate"><option value="1" selected>1 (быстро)</option><option value="2">2</option><option value="3">3 (глубоко)</option></select>
+    </div>
+    <div><label>Раунды риска</label>
+      <select id="risk"><option value="1" selected>1</option><option value="2">2</option></select>
+    </div>
+    <div><label>&nbsp;</label>
+      <div class="checks">
+        <label title="Состояние сохраняется после каждого шага: остановленный прогон можно продолжить повторным запуском с тем же тикером и датой"><input type="checkbox" id="checkpoint"> Чекпоинты · можно остановить и продолжить</label>
+      </div>
+    </div>
+    <div style="width:100%;">
+      <details style="margin-top:4px;">
+        <summary style="cursor:pointer; color:var(--dim); font-size:13px;">Портфель (необязательно) — агенты посчитают объёмы от вашей книги</summary>
+        <div style="display:flex; gap:12px; flex-wrap:wrap; margin-top:10px; align-items:flex-end;">
+          <div><label>Наличные, $</label><input type="text" id="pfCash" placeholder="25000" style="width:110px;"></div>
+          <div style="flex:1; min-width:320px;"><label>Позиции (тикер:количество:средняя цена, по строкам)</label>
+            <textarea id="pfPositions" rows="2" placeholder="NVDA:120:150.0&#10;AAPL:50:190.25" style="width:100%; background:rgba(0,0,0,.28); border:1px solid var(--stroke); color:var(--text); border-radius:12px; padding:9px 12px; font:12px ui-monospace, Menlo, monospace; resize:vertical;"></textarea>
+          </div>
+        </div>
+      </details>
+    </div>
+    <div><label>Модель</label>
+      <div class="checks" style="flex-direction:column; align-items:flex-start; gap:8px;">
+        <label><input type="radio" name="provider" value="local" checked> Локально · LM Studio <span class="dim">(qwen3.8-27b-mlx, бесплатно, медленно)</span></label>
+        <label><input type="radio" name="provider" value="kimi"> Kimi API <span class="dim">(платно, ~10–20 мин)</span></label>
+        <label><input type="radio" name="provider" value="deepseek"> DeepSeek API <span class="dim">(платно, thinking по умолчанию)</span></label>
+        <span id="dsKeyWrap" style="display:none; margin-left:22px; flex-direction:column; gap:8px; align-items:flex-start;">
+          <span>
+            <input type="password" id="dsKey" placeholder="sk-… DeepSeek API ключ" style="width:260px;">
+            <span id="dsKeyState" class="dim" style="font-size:12px;"></span>
+          </span>
+          <span>
+            <select id="dsModel" style="width:430px;">
+              <option value="pro_flash" selected>deepseek-v4-pro (deep) + deepseek-flash (quick) — рекомендуется</option>
+              <option value="flash">deepseek-flash — оба яруса (быстро и дёшево)</option>
+              <option value="pro">deepseek-v4-pro — оба яруса (максимум качества)</option>
+            </select>
+          </span>
+        </span>
+        <span id="kimiKeyWrap" style="display:none; margin-left:22px; flex-direction:column; gap:8px; align-items:flex-start;">
+          <span>
+            <input type="password" id="kimiKey" placeholder="sk-… Moonshot API ключ" style="width:260px;">
+            <span id="kimiKeyState" class="dim" style="font-size:12px;"></span>
+          </span>
+          <span>
+            <select id="kimiModel" style="width:430px;">
+              <option value="k3_k26" selected>kimi-k3 (deep) + kimi-k2.6 (quick) — рекомендуется</option>
+              <option value="k31pro">kimi-k3.1-pro — оба яруса (новый флагман, 1M контекст)</option>
+              <option value="k31hs">kimi-k3.1-pro-highspeed — оба яруса (быстрее в 2–3×)</option>
+              <option value="k3">kimi-k3 — оба яруса</option>
+              <option value="k26">kimi-k2.6 — оба яруса (дешевле/быстрее)</option>
+            </select>
+          </span>
+        </span>
+      </div>
+    </div>
+    <div style="display:flex; gap:10px;">
+      <button type="submit" id="startBtn">Запросить анализ</button>
+      <button type="button" class="danger" id="stopBtn" style="display:none">■ Остановить</button>
+    </div>
+  </form>
+</div>
+
+<div class="card">
+  <h2>Прогресс</h2>
+  <div class="statusline" id="statusLine">Прогонов не было</div>
+  <div id="pulseLine" class="pulse-line" style="display:none; margin: -6px 0 14px;"><div class="pulse-dot-line"></div></div>
+  <div id="reportBtns" style="margin: -4px 0 14px;"></div>
+  <div class="stages" id="stages"></div>
+  <div id="graph" style="margin-top:18px;"></div>
+  <span id="memoryChip" class="chip" style="display:none; margin-top:14px;"><span class="spinner"></span>память: сверка прошлых решений и рефлексии…</span>
+  <details id="wallTimesBox" style="display:none; margin-top:14px;">
+    <summary style="cursor:pointer; color:var(--dim); font-size:13px;">Время работы агентов</summary>
+    <pre class="log" id="wallTimesPre" style="max-height:220px; margin-top:10px;"></pre>
+  </details>
+</div>
+
+<div class="card">
+  <h2>Бэктест по сетке дат · массовая проверка ИИ</h2>
+  <form id="btForm" style="align-items:flex-end;">
+    <div style="flex:1; min-width:220px;"><label>Тикеры (через запятую, до 5)</label><input type="text" id="btTickers" value="NVDA" style="width:100%;"></div>
+    <div><label>Старт</label><input type="date" id="btStart"></div>
+    <div><label>Конец</label><input type="date" id="btEnd"></div>
+    <div><label>Шаг, дней</label>
+      <select id="btEvery"><option value="3">3</option><option value="7" selected>7</option><option value="14">14</option></select>
+    </div>
+    <div style="display:flex; gap:10px;">
+      <button type="submit" id="btBtn">Запустить бэктест</button>
+    </div>
+  </form>
+  <div id="btProgress" class="statusline" style="margin-top:12px; margin-bottom:0; display:none;"></div>
+  <details id="btBox" style="display:none; margin-top:10px;">
+    <summary style="cursor:pointer; color:var(--dim); font-size:12.5px;">Вывод CLI</summary>
+    <pre class="log" id="btStdout" style="max-height:260px; margin-top:8px;"></pre>
+  </details>
+</div>
+
+<div class="card">
+  <div class="tabs">
+    <div class="tab on" data-tab="report">Отчёт</div>
+    <div class="tab" data-tab="chart">График</div>
+    <div class="tab" data-tab="feed">Лента</div>
+    <div class="tab" data-tab="msglog">Лог агентов</div>
+    <div class="tab" data-tab="stdout">Вывод CLI</div>
+    <div class="tab" data-tab="history">История решений</div>
+    <div class="tab" data-tab="performance">Эффективность</div>
+  </div>
+  <div id="pane-report">
+    <div id="archiveBanner" style="display:none; margin-bottom:12px;" class="chip">
+      <span id="archiveBannerText"></span>
+      <a href="#" id="archiveClose" style="color:var(--red); margin-left:8px; text-decoration:none;">✕ закрыть</a>
+    </div>
+    <div class="files" id="fileList"><span class="empty">Отчёт появится по мере готовности секций</span></div>
+    <div class="report-body" id="reportBody"><div class="empty">Секции отчёта: аналитики → дебаты → трейдер → риск-менеджмент → решение</div></div>
+  </div>
+  <div id="pane-chart" style="display:none">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+      <span id="chartLabel" class="dim" style="font-size:12.5px;"></span>
+      <span class="dim" style="font-size:11.5px;">SMA 50 · SMA 200 · объёмы · год, дневной таймфрейм</span>
+    </div>
+    <div id="chartBox" style="height:440px; border:1px solid var(--stroke); border-radius:14px; background:rgba(0,0,0,.24); overflow:hidden;"></div>
+  </div>
+  <div id="pane-feed" style="display:none">
+    <div class="files" id="feedFilters" style="margin-bottom:10px;"></div>
+    <div id="feedList" class="feed"><div class="empty">События появятся, когда агенты начнут работу…</div></div>
+  </div>
+  <div id="pane-msglog" style="display:none"><pre class="log" id="msgLog">—</pre></div>
+  <div id="pane-stdout" style="display:none"><pre class="log" id="stdoutLog">—</pre></div>
+  <div id="pane-history" style="display:none"><pre class="log" id="historyLog">Загрузка…</pre></div>
+  <div id="pane-performance" style="display:none">
+    <div id="perfSummary" style="margin-bottom:12px;"></div>
+    <div id="perfTable"><div class="empty">Загрузка…</div></div>
+  </div>
+</div>
+
+<div id="verdictDeck"></div>
+
+</div>
+
+<div class="card" style="margin-top:18px;">
+  <h2>Архив</h2>
+  <div id="archiveList"><div class="empty">Загрузка архива…</div></div>
+  <div id="archiveViewer" style="display:none; margin-top:14px; border-top:1px solid var(--stroke); padding-top:14px;">
+    <div id="avHead" style="display:flex; align-items:center; gap:10px; margin-bottom:10px; font-size:12.5px; color:var(--dim);"></div>
+    <div class="files" id="avFiles" style="margin-bottom:10px;"></div>
+    <div class="report-body" id="avBody"></div>
+  </div>
+</div>
+
+<div id="chatDrawer">
+  <div class="dhead">
+    <select id="chatAgent" style="flex:1; background:rgba(0,0,0,.3); border:1px solid var(--stroke); color:var(--text); border-radius:10px; padding:8px 10px; font-size:13px;"></select>
+    <a href="#" onclick="closeChat();return false;" style="color:var(--dim); text-decoration:none; font-size:16px;">✕</a>
+  </div>
+  <div style="padding:8px 16px; border-bottom:1px solid var(--stroke); display:flex; gap:6px; align-items:center;">
+    <span id="chatPresence" style="font-size:11.5px; white-space:nowrap; min-width:120px;"></span>
+    <button id="chatProvLocal" class="provBtn" onclick="setChatProv('local')">Локально</button>
+    <button id="chatProvKimi" class="provBtn" onclick="setChatProv('kimi')">Kimi API</button>
+    <button id="chatProvDs" class="provBtn" onclick="setChatProv('deepseek')">DeepSeek</button>
+    <span style="font-size:11px; color:var(--dim); margin-left:auto;">провайдер допроса</span>
+  </div>
+  <div id="chatMeta" style="padding:5px 16px; font-size:11px; color:var(--dim); border-bottom:1px solid var(--stroke); display:none;"></div>
+  <div class="dbody" id="chatBody"></div>
+  <div class="dfoot">
+    <div id="chatChips" style="display:flex; flex-wrap:wrap; gap:5px; margin-bottom:8px;"></div>
+    <input type="text" id="chatInput" placeholder="Спросите агента…">
+    <button class="chatbtn" onclick="loadAgentNotes()" title="Мои рабочие заметки из прогона (tool calls и данные)">📝</button>
+    <button class="chatbtn" onclick="sendChat()">➤</button>
+  </div>
+</div>
+<script src="/lib/lightweight-charts.js"></script>
+<script>
+
+const $ = (id) => document.getElementById(id);
+const STAGE_DEFS = [
+  { key: "analysts", num: "I",   name: "Команда аналитиков" },
+  { key: "research", num: "II",  name: "Исследователи (бычий/медвежий)" },
+  { key: "trader",   num: "III", name: "Трейдер" },
+  { key: "risk",     num: "IV",  name: "Риск-менеджмент" },
+  { key: "pm",       num: "V",   name: "Портфельный менеджер" },
+];
+const AGENT_LABELS = { market: "Рыночный", social: "Сентимент", news: "Новостной", fundamentals: "Фундаментальный" };
+let activeTab = "report", currentFile = null, pollTimer = null, lastArchiveLoad = 0, viewRun = null;
+let stRunTicker = null, stRunDate = null, lastRunStart = null, chartTicker = null, chartBusy = null, chartPending = null, chartObj = null;
+// ТЗ-299: диагностика ошибок данных — серия сбоев опроса и последняя ошибка фетча
+let pollFails = 0;
+let lastDataError = null; // { source, detail, at, ticker? }
+function setErrBadge(source, detail, ticker) {
+  lastDataError = { source, detail, at: Date.now(), ticker: ticker || null };
+  $("hbChip").textContent = "ошибка обновления";
+  $("hbChip").style.color = "var(--red)";
+  renderErrPop();
+}
+function renderErrPop() {
+  const pop = $("errPop");
+  if (!lastDataError) { pop.style.display = "none"; return; }
+  const e = lastDataError;
+  const srcLabel = e.source === "yahoo" ? "Yahoo Finance" : e.source === "finam" ? "Finam" : "панель (опрос)";
+  pop.innerHTML =
+    "<div style='color:#F87171;font-weight:600;margin-bottom:6px;'>Ошибка обновления данных</div>" +
+    "<div>источник: <b>" + srcLabel + "</b></div>" +
+    (e.ticker ? "<div>тикер: <b>" + escapeHtml(e.ticker) + "</b></div>" : "") +
+    "<div style='color:#9CA3AF;word-break:break-word;'>причина: " + escapeHtml(String(e.detail).slice(0, 200)) + "</div>" +
+    "<div style='color:#6B7280;'>время: " + new Date(e.at).toLocaleTimeString("ru-RU") + "</div>" +
+    "<div style='margin-top:8px;display:flex;gap:8px;'>" +
+    "<button type='button' onclick='retryDataFetch()' style='background:#1F2937;border:1px solid #4B5563;color:#E5E7EB;border-radius:6px;padding:4px 12px;cursor:pointer;font-size:12px;'>повторить</button>" +
+    "<button type='button' onclick='document.getElementById(\"errPop\").style.display=\"none\"' style='background:transparent;border:1px solid #374151;color:#9CA3AF;border-radius:6px;padding:4px 12px;cursor:pointer;font-size:12px;'>закрыть</button>" +
+    "</div>";
+}
+async function retryDataFetch() {
+  $("errPop").style.display = "none";
+  // повтор: график по текущему тикеру департамента + немедленный опрос
+  const t = (stRunTicker || $("ticker").value || "").toUpperCase().trim();
+  if (t && activeTab === "chart") loadChart(t);
+  clearTimeout(pollTimer);
+  pollFails = 0;
+  poll();
+}
+let feedEvents = [], feedFilter = null, lastFeedLoad = 0, lastPerfLoad = 0, lastVerdictLoad = 0, lastDuelLoad = 0;
+
+/* --- Всплывающие баннеры решений: система предлагает, пользователь выбирает --- */
+let pendingVerdicts = {};
+
+function dismissedSet() {
+  try { return new Set(JSON.parse(localStorage.getItem("vdismiss") || "[]")); } catch { return new Set(); }
+}
+
+async function loadPendingVerdicts() {
+  lastVerdictLoad = Date.now();
+  try {
+    const r = await fetch("/api/verdict/pending");
+    if (!r.ok) return;
+    const j = await r.json();
+    pendingVerdicts = {};
+    for (const v of j.pending || []) pendingVerdicts[v.ticker + "|" + v.date] = v;
+    renderBanners();
+  } catch {}
+}
+
+function renderBanners() {
+  const dismissed = dismissedSet();
+  let cards = "";
+  for (const [key, v] of Object.entries(pendingVerdicts)) {
+    if (dismissed.has(key)) continue;
+    const scls = v.bearish ? "v-neg" : /buy|overweight/i.test(v.rating) ? "v-pos" : "v-neu";
+    const chips = (v.levels || []).slice(0, 5).map((l) => `<span class="chip" style="font-size:11px; padding:2px 8px;">${l}</span>`).join(" ");
+    cards += `<div class="vbanner ${scls}">
+      <div class="top-hl"></div><div class="bot-glow"></div>
+      <a href="#" class="vclose" onclick="dismissVerdict('${key}');return false;" title="Скрыть (без выбора)">✕</a>
+      <div style="display:flex; gap:10px; align-items:center; margin-bottom:6px;">
+        <span class="rating-badge">${escapeHtml(v.rating)}</span>
+        <span class="dim" style="font-size:12px;">${v.ticker} · ${v.date}</span>
+      </div>
+      <div style="margin-bottom:8px;">${chips}</div>
+      <div class="ai-summary" style="margin-bottom:10px;">
+        <div class="label">Предложение системы</div>
+        <div class="text" style="max-height:56px; overflow:hidden;">«${escapeHtml((v.proposal || "").slice(0, 220))}»</div>
+      </div>
+      <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+        <button class="vbtn agree" onclick="submitVerdict('agree','${key}')">✓ Согласиться</button>
+        <button class="vbtn against" onclick="submitVerdict('against','${key}')">✗ Против</button>
+        <button class="vbtn partial" onclick="submitVerdict('partial','${key}')">◐ Частично</button>
+        <button class="vbtn" onclick="openChat('pm','${v.ticker}','${v.date}')" title="Допросить портфельного менеджера перед выбором">💬 Спросить</button>
+      </div></div>`;
+  }
+  if (!cards) {
+    $("verdictDeck").innerHTML = "";
+    return;
+  }
+  const n = cards ? Object.keys(pendingVerdicts).filter((k) => !dismissed.has(k)).length : 0;
+  $("verdictDeck").innerHTML = `<div class="card" style="border-color:rgba(255,195,92,.4);">
+    <h2>Требует решения · ${n}</h2>
+    <div class="vdeck-row">${cards}</div></div>`;
+}
+
+function dismissVerdict(key) {
+  const s = dismissedSet();
+  s.add(key);
+  localStorage.setItem("vdismiss", JSON.stringify([...s].slice(-50)));
+  renderBanners();
+}
+
+async function submitVerdict(choice, key) {
+  const v = pendingVerdicts[key];
+  if (!v) return;
+  await fetch("/api/verdict", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ticker: v.ticker, date: v.date, choice, rating: v.rating }) });
+  const s = dismissedSet();
+  s.add(key);
+  localStorage.setItem("vdismiss", JSON.stringify([...s].slice(-50)));
+  delete pendingVerdicts[key];
+  renderBanners();
+  if (activeTab === "performance") loadPerformance();
+}
+
+function parsePortfolioForm() {
+  const cash = parseFloat(($("pfCash").value || "").replace(",", "."));
+  const positions = [];
+  for (const line of $("pfPositions").value.split("\n")) {
+    const parts = line.split(":").map((s) => s.trim());
+    if (parts.length >= 2 && parts[0]) {
+      positions.push({ ticker: parts[0].toUpperCase(), quantity: parseFloat(parts[1]), average_price: parseFloat(parts[2]) || 0 });
+    }
+  }
+  localStorage.setItem("pfCash", $("pfCash").value);
+  localStorage.setItem("pfPositions", $("pfPositions").value);
+  if (!positions.length) return null;
+  return { cash: isNaN(cash) ? 0 : cash, positions };
+}
+
+function tradeChip(trade) {
+  if (!trade) return '<span class="dim">—</span>';
+  if (trade.status === "stop") return '<span style="color:var(--red); font-size:11.5px;" title="стоп-лосс сработал при ' + trade.exitPrice + '">стоп ⚠</span>';
+  if (trade.status === "target") return '<span style="color:var(--accent); font-size:11.5px;" title="цель достигнута при ' + trade.exitPrice + '">цель ✓</span>';
+  return '<span class="dim" style="font-size:11.5px;">открыто</span>';
+}
+
+/* --- Быстрый запуск: поисковая строка с подсказками Yahoo --- */
+let suggestTimer = null;
+
+function applyTicker(symbol) {
+  $("ticker").value = symbol.toUpperCase();
+  $("date").value = new Date().toLocaleDateString("sv-SE");
+$("btStart").value = new Date(Date.now() - 30 * 864e5).toLocaleDateString("sv-SE");
+$("btEnd").value = new Date().toLocaleDateString("sv-SE");
+  $("suggestBox").style.display = "none";
+  $("quickTicker").value = "";
+  showNewRunCard(symbol);
+}
+
+/** Карточка «Новый анализ» под строкой поиска: тикер + сводка настроек + запуск. */
+function showNewRunCard(symbol) {
+  const sym = symbol.toUpperCase();
+  const card = $("newRunCard");
+  const analysts = [...document.querySelectorAll('input[name=analyst]:checked')].map((x) => x.value);
+  const pvNow = (document.querySelector('input[name=provider]:checked') || {}).value;
+  const prov = pvNow === "kimi" ? "Kimi API" : pvNow === "deepseek" ? "DeepSeek API" : "Локально · LM Studio";
+  const running = $("startBtn").disabled;
+  const noAnalysts = !analysts.length;
+  card.innerHTML = `
+    <div style="display:flex; gap:18px; align-items:center; flex-wrap:wrap;">
+      <div>
+        <div class="dim" style="font-size:10.5px; letter-spacing:1.5px;">НОВЫЙ АНАЛИЗ</div>
+        <div style="font-size:26px; font-weight:800; color:var(--accent); line-height:1.15;">${sym}</div>
+      </div>
+      <div class="dim" style="font-size:12.5px; flex:1; min-width:240px;">
+        ${noAnalysts ? '<span style="color:var(--red)">выберите хотя бы одного аналитика в форме</span>' : "аналитики: " + analysts.map((a) => AGENT_LABELS[a] || a).join(", ")}
+        · дебаты ×${$("debate").value} · риск ×${$("risk").value}
+        · ${prov}${$("checkpoint").checked ? " · чекпоинты" : ""}
+        · дата ${$("date").value}
+      </div>
+      <div style="display:flex; gap:8px; align-items:center;">
+        ${running
+          ? '<span class="dim" style="font-size:12px;">занято — анализ в работе</span>'
+          : `<button type="button" id="nrcStart" style="padding:10px 20px; font-size:14px;" ${noAnalysts ? "disabled" : ""}>Запустить анализ</button>`}
+        <button type="button" class="chatIco" onclick="scrollToRunForm()">изменить в форме ↓</button>
+        <a href="#" onclick="dismissNewRunCard();return false;" style="color:var(--dim); text-decoration:none; font-size:15px;">✕</a>
+      </div>
+    </div>`;
+  if (!running && !noAnalysts) $("nrcStart").addEventListener("click", () => $("startBtn").click());
+  card.style.display = "";
+  card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  card.style.animation = "none"; void card.offsetWidth;
+  card.style.animation = "nrcPulse 1.1s ease";
+}
+let runFormHome = null; // исходное место формы настроек на странице
+function dismissNewRunCard() {
+  $("newRunCard").style.display = "none";
+  const f = $("runForm").closest(".card");
+  if (runFormHome && runFormHome.next.parentNode) {
+    runFormHome.parent.insertBefore(f, runFormHome.next);
+  }
+}
+/** «изменить в форме»: перемещаем форму настроек прямо под карточку и подсвечиваем. */
+function scrollToRunForm() {
+  const card = $("newRunCard");
+  const f = $("runForm").closest(".card");
+  if (!runFormHome) runFormHome = { parent: f.parentNode, next: f.nextSibling };
+  card.parentNode.insertBefore(f, card.nextSibling);
+  f.scrollIntoView({ behavior: "smooth", block: "center" });
+  f.style.transition = "box-shadow .3s ease";
+  f.style.boxShadow = "0 0 0 2px rgba(0,212,255,.55)";
+  setTimeout(() => (f.style.boxShadow = ""), 1300);
+}
+
+$("quickTicker").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    const v = $("quickTicker").value.trim();
+    if (v) applyTicker(v.split(/[\s,]+/)[0]);
+  } else if (e.key === "Escape") {
+    $("suggestBox").style.display = "none";
+  }
+});
+
+$("quickTicker").addEventListener("input", () => {
+  clearTimeout(suggestTimer);
+  const q = $("quickTicker").value.trim();
+  if (q.length < 1) { $("suggestBox").style.display = "none"; return; }
+  suggestTimer = setTimeout(async () => {
+    try {
+      const r = await fetch("/api/suggest?q=" + encodeURIComponent(q) + "&dept=" + dept);
+      const j = await r.json();
+      const box = $("suggestBox");
+      if (!j.quotes || !j.quotes.length) { box.style.display = "none"; return; }
+      box.innerHTML = j.quotes.map((x) => `
+        <div class="suggest-item" onclick="applyTicker('${x.symbol}')" style="padding:10px 16px; cursor:pointer; display:flex; gap:10px; align-items:baseline;">
+          <b style="color:var(--accent);">${x.symbol}</b>
+          <span style="color:var(--text); font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(x.name)}</span>
+          <span class="dim" style="font-size:11px; margin-left:auto;">${escapeHtml(x.exch)}</span>
+        </div>`).join("");
+      box.style.display = "";
+      box.querySelectorAll(".suggest-item").forEach((el) => {
+        el.addEventListener("mouseenter", () => (el.style.background = "rgba(255,255,255,.05)"));
+        el.addEventListener("mouseleave", () => (el.style.background = ""));
+      });
+    } catch { $("suggestBox").style.display = "none"; }
+  }, 250);
+});
+
+document.addEventListener("click", (e) => {
+  if (!e.target.closest("#quickTicker") && !e.target.closest("#suggestBox")) $("suggestBox").style.display = "none";
+});
+
+function tradeChip(trade) {
+  if (!trade) return '<span class="dim">—</span>';
+  if (trade.status === "stop") return '<span style="color:var(--red); font-size:11.5px;" title="стоп-лосс сработал при ' + trade.exitPrice + '">стоп ⚠</span>';
+  if (trade.status === "target") return '<span style="color:var(--accent); font-size:11.5px;" title="цель достигнута при ' + trade.exitPrice + '">цель ✓</span>';
+  return '<span class="dim" style="font-size:11.5px;">открыто</span>';
+}
+
+/* --- Режим интервью: допрос агентов --- */
+const CHAT_AGENTS = [
+  ["pm", "Портфельный менеджер"], ["manager", "Руководитель исследований"],
+  ["bull", "Бычий исследователь"], ["bear", "Медвежий исследователь"],
+  ["trader", "Трейдер"],
+  ["risk_conservative", "Риск: консервативный"], ["risk_neutral", "Риск: нейтральный"], ["risk_aggressive", "Риск: агрессивный"],
+  ["market", "Рыночный аналитик"], ["news", "Новостной аналитик"],
+  ["fundamentals", "Фундаментальный аналитик"], ["social", "Сентимент-аналитик"],
+];
+let chatState = { ticker: null, date: null, agent: "pm", messages: [] };
+
+/** Статус присутствия агента — «живой» индикатор в шапке чата. */
+let lastStatus = null;
+const AGENT_STAGE_KEY = { bull: "research", bear: "research", manager: "research", trader: "trader", risk_aggressive: "risk", risk_neutral: "risk", risk_conservative: "risk", pm: "pm" };
+function agentPresence(agentKey) {
+  const st = lastStatus;
+  if (!st || !st.run) return { label: "○ нет прогона", color: "var(--dim)" };
+  let stageDone;
+  if (AGENT_STAGE_KEY[agentKey]) stageDone = !!(st.stages && st.stages[AGENT_STAGE_KEY[agentKey]]);
+  else stageDone = !!(st.stages && st.stages.analysts && st.stages.analysts[agentKey] === "done");
+  if (stageDone) return { label: "● в сети · отчёт готов", color: "var(--success)" };
+  if (st.state === "done") return { label: "○ прогон завершён — отчёта у этого агента нет", color: "var(--dim)" };
+  if (st.state === "running") return { label: "⏳ на совещании…", color: "var(--amber)" };
+  return { label: "○ ожидание", color: "var(--dim)" };
+}
+function renderChatPresence() {
+  const el = $("chatPresence");
+  if (!el) return;
+  if (!chatState.ticker) { el.textContent = ""; return; }
+  const p = agentPresence(chatState.agent);
+  el.textContent = p.label;
+  el.style.color = p.color;
+}
+
+/** Личный документ агента: что показываем первым сообщением в чате. */
+const AGENT_REPORT_FILE = {
+  market: "market_report.md", social: "sentiment_report.md", news: "news_report.md", fundamentals: "fundamentals_report.md",
+  bull: "investment_plan.md", bear: "investment_plan.md", manager: "investment_plan.md",
+  trader: "trader_investment_plan.md",
+  risk_aggressive: "final_trade_decision.md", risk_neutral: "final_trade_decision.md", risk_conservative: "final_trade_decision.md",
+  pm: "final_trade_decision.md",
+};
+
+/** Первым сообщением — личный отчёт агента: чат не пустой.
+ *  Только визуально: в историю диалога не попадает (материалы уже есть в персоне). */
+async function preloadAgentReport(agentKey, ticker, date) {
+  const file = AGENT_REPORT_FILE[agentKey];
+  if (!file || !ticker) return;
+  try {
+    const r = await fetch("/api/report?file=" + encodeURIComponent(file) + "&ticker=" + encodeURIComponent(ticker) + "&date=" + date);
+    const j = await r.json();
+    if (j.error || !j.content) return;
+    if (chatState.ticker !== ticker || chatState.agent !== agentKey) return; // юзер уже переключился
+    const MAX = 4500;
+    const div = document.createElement("div");
+    div.className = "chat-msg agent report";
+    div.innerHTML = `<div class="rephead">📄 Мой отчёт · ${file.replace(/_report\.md$/, "").replace(/_/g, " ")}</div>` +
+      mdToHtml(j.content.slice(0, MAX)) +
+      (j.content.length > MAX ? '<div class="dim" style="font-size:11px; margin-top:8px;">… продолжение — во вкладке «Отчёт»</div>' : "");
+    $("chatBody").appendChild(div);
+    $("chatBody").scrollTop = $("chatBody").scrollHeight;
+  } catch {}
+}
+
+/** Департамент: мир (Yahoo) или Россия (Finam/MOEX). */
+let dept = localStorage.getItem("dept") || "world";
+function setDept(d) {
+  dept = d;
+  localStorage.setItem("dept", d);
+  syncDept();
+  loadTape();
+}
+function syncDept() {
+  $("deptWorld").classList.toggle("on", dept === "world");
+  $("deptRu").classList.toggle("on", dept === "ru");
+  $("deptNote").textContent = dept === "ru"
+    ? "данные Finam · тикеры MOEX (SBER.ME, YDEX.ME…)"
+    : "данные Yahoo Finance";
+  $("finamTokenWrap").style.display = dept === "ru" ? "flex" : "none";
+}
+
+/** Чипсы доступных инструментов: клик подставляет готовый вопрос в поле ввода. */
+const CHAT_CHIPS = [
+  ["Цена", "get_quote", "Какая сейчас цена {T} и динамика за неделю? Проверь get_quote."],
+  ["Новости", "get_news", "Что нового по {T} за последние дни? Возьми заголовки через get_news."],
+  ["Инсайдеры", "get_insider_transactions", "Проверь свежие сделки инсайдеров по {T} — get_insider_transactions."],
+  ["Макро", "get_macro_indicators", "Какая макрофон сейчас? Возьми vix и yield_curve через get_macro_indicators."],
+  ["Снимок", "get_verified_market_snapshot", "Дай проверенный снимок рынка {T}: последнее закрытие и ключевые индикаторы — get_verified_market_snapshot."],
+  ["Индикаторы", "get_indicators", "Посчитай для {T} rsi и macd через get_indicators."],
+  ["Фундаментал", "get_fundamentals", "Обнови фундаментальную картину по {T} через get_fundamentals."],
+  ["P&L", "get_income_statement", "Сверь последний квартальный отчёт P&L {T} — get_income_statement."],
+  ["Баланс", "get_balance_sheet", "Как выглядит баланс {T} сейчас? get_balance_sheet."],
+  ["Кэшфлоу", "get_cashflow", "Проверь денежный поток {T} — get_cashflow."],
+  ["Polymarket", "get_prediction_markets", "Что рынки событий говорят про крипторегулирование? get_prediction_markets."],
+  ["Мир", "get_global_news", "Что в глобальных новостях за 3 дня? get_global_news."],
+  ["Свечи", "get_stock_data", "Покажи свежие свечи {T} за последний месяц — get_stock_data."],
+];
+/** Компактная метка возраста: «сейчас», «3 ч», «09.11». */
+function ageLabel(ts) {
+  const h = Math.floor((Date.now() - ts) / 3600000);
+  if (h < 1) return "сейчас";
+  if (h < 24) return h + " ч";
+  return new Date(ts).toLocaleDateString("ru-RU", { day: "2-digit", month: "2-digit" });
+}
+function renderChatChips(ticker, toolUse) {
+  const box = $("chatChips");
+  box.innerHTML = "";
+  for (const [label, tool, tpl] of CHAT_CHIPS) {
+    const b = document.createElement("button");
+    b.className = "chatIco";
+    const u = (toolUse || {})[tool];
+    b.textContent = u ? `${label} · ${ageLabel(u.at)}` : label;
+    b.title = u ? `${tpl.replace("{T}", ticker)} — проверял ${u.count}×, последний раз: ${new Date(u.at).toLocaleString("ru-RU")}` : tpl.replace("{T}", ticker);
+    b.addEventListener("click", () => {
+      $("chatInput").value = tpl.replace("{T}", ticker);
+      $("chatInput").focus();
+    });
+    box.appendChild(b);
+  }
+}
+
+/** Персистентная история допроса с сервера — диалог не сгорает при закрытии вкладки. */
+async function loadChatHistory(agentKey, ticker, date) {
+  try {
+    const r = await fetch(`/api/chat-history?ticker=${encodeURIComponent(ticker)}&date=${date}&agent=${agentKey}`);
+    const j = await r.json();
+    if (!j.messages || !j.messages.length) return;
+    if (chatState.ticker !== ticker || chatState.agent !== agentKey) return;
+    renderChatChips(ticker, j.toolUse || {});
+    for (const m of j.messages) {
+      if (m.role !== "user" && m.role !== "assistant") continue;
+      chatState.messages.push({ role: m.role, content: m.content });
+      addChatMsg(m.role === "user" ? "user" : "agent", m.content);
+    }
+  } catch {}
+}
+
+/** Рабочие заметки агента: его след из events.jsonl (визуально, не в историю). */
+async function loadAgentNotes() {
+  if (!chatState.ticker) return;
+  const wait = addChatMsg("sys", "ищу рабочие заметки…");
+  try {
+    const r = await fetch(`/api/agent-notes?ticker=${encodeURIComponent(chatState.ticker)}&date=${chatState.date}&agent=${chatState.agent}`);
+    const j = await r.json();
+    wait.remove();
+    if (!j.notes) { addChatMsg("sys", j.reason || "заметок не нашлось"); return; }
+    const div = document.createElement("div");
+    div.className = "chat-msg agent report";
+    div.innerHTML = `<div class="rephead">📝 Мои рабочие заметки · ${escapeHtml(chatState.agent)}</div><div style="white-space:pre-wrap; font-size:11.5px;">${escapeHtml(j.notes)}</div>`;
+    $("chatBody").appendChild(div);
+    $("chatBody").scrollTop = $("chatBody").scrollHeight;
+  } catch (e) {
+    wait.remove();
+    addChatMsg("sys", "не удалось загрузить заметки: " + e);
+  }
+}
+
+function openChat(agentKey, ticker, date) {
+  chatState = { ticker, date, agent: agentKey, messages: [], tokens: 0 };
+  const sel = $("chatAgent");
+  sel.innerHTML = CHAT_AGENTS.map(([k, n]) => `<option value="${k}"${k === agentKey ? " selected" : ""}>${n}</option>`).join("");
+  $("chatBody").innerHTML = "";
+  $("chatMeta").style.display = "none";
+  syncChatProv();
+  addChatMsg("sys", `Допрос агента · ${ticker} · ${date}. Модель — как в форме запуска.`);
+  preloadAgentReport(agentKey, ticker, date);
+  loadChatHistory(agentKey, ticker, date);
+  renderChatChips(ticker);
+  renderChatPresence();
+  $("chatDrawer").classList.add("open");
+  $("chatInput").focus();
+}
+
+/** Переключатель провайдера допроса — единый источник правды: радио формы запуска. */
+function setChatProv(p) {
+  const radio = document.querySelector(`input[name=provider][value="${p}"]`);
+  if (radio) radio.checked = true;
+  syncChatProv();
+}
+function syncChatProv() {
+  const cur = (document.querySelector('input[name=provider]:checked') || {}).value || "local";
+  $("chatProvLocal").classList.toggle("on", cur === "local");
+  $("chatProvKimi").classList.toggle("on", cur === "kimi");
+  $("chatProvDs").classList.toggle("on", cur === "deepseek");
+}
+
+function closeChat() { $("chatDrawer").classList.remove("open"); }
+
+/** Скролл drawer'а не должен улетать на страницу под ним (scroll chaining). */
+$("chatDrawer").addEventListener("wheel", (e) => {
+  const scroller = e.target.closest(".chat-msg.agent.report, .dbody");
+  if (scroller && scroller.scrollHeight > scroller.clientHeight) {
+    const atTop = scroller.scrollTop <= 0 && e.deltaY < 0;
+    const atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 1 && e.deltaY > 0;
+    if (!atTop && !atBottom) {
+      e.preventDefault();
+      scroller.scrollTop += e.deltaY;
+      return;
+    }
+  }
+  e.preventDefault(); // у края или вне скроллабельной зоны — страницу не трогаем
+}, { passive: false });
+
+function addChatMsg(role, text) {
+  const div = document.createElement("div");
+  div.className = "chat-msg " + role;
+  div.textContent = text;
+  $("chatBody").appendChild(div);
+  $("chatBody").scrollTop = $("chatBody").scrollHeight;
+  return div;
+}
+
+$("chatAgent").addEventListener("change", () => {
+  chatState.agent = $("chatAgent").value;
+  chatState.messages = [];
+  chatState.tokens = 0;
+  $("chatBody").innerHTML = "";
+  addChatMsg("sys", "Агент сменён — новый диалог.");
+  preloadAgentReport(chatState.agent, chatState.ticker, chatState.date);
+  loadChatHistory(chatState.agent, chatState.ticker, chatState.date);
+  renderChatPresence();
+});
+$("chatInput").addEventListener("keydown", (e) => { if (e.key === "Enter") sendChat(); });
+
+async function sendChat() {
+  const text = $("chatInput").value.trim();
+  if (!text || !chatState.ticker) return;
+  $("chatInput").value = "";
+  chatState.messages.push({ role: "user", content: text });
+  addChatMsg("user", text);
+  const t0 = Date.now();
+  const thinking = addChatMsg("sys", "думает…");
+  const chatTick = setInterval(() => { thinking.textContent = "думает… " + Math.round((Date.now() - t0) / 1000) + " с"; }, 1000);
+  try {
+    const r = await fetch("/api/chat", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ticker: chatState.ticker, date: chatState.date, agent: chatState.agent,
+        messages: chatState.messages,
+        provider: document.querySelector('input[name=provider]:checked').value,
+        apiKey: $("kimiKey").value.trim(), kimiPreset: $("kimiModel").value,
+        dsKey: $("dsKey").value.trim(),
+      }),
+    });
+    const j = await r.json();
+    clearInterval(chatTick);
+    thinking.remove();
+    const meta = $("chatMeta");
+    if (j.preparing) {
+      addChatMsg("sys", j.message);
+      setTimeout(sendChatRetry, 30000);
+      return;
+    }
+    if (j.error) { addChatMsg("sys", "Ошибка: " + j.error); return; }
+    chatState.messages.push({ role: "assistant", content: j.reply });
+    addChatMsg("agent", j.reply);
+    chatState.tokens = (chatState.tokens || 0) + (j.usage ? j.usage.total : 0);
+    const replies = chatState.messages.filter((m) => m.role === "assistant").length;
+    meta.style.display = "";
+    meta.textContent = `${j.usedTools && j.usedTools.length ? "🌐 " + j.usedTools.join(", ") + " · " : ""}${j.model} · ответ за ${((Date.now() - t0) / 1000).toFixed(1)} с` +
+      (j.usage ? ` · ${j.usage.total.toLocaleString("ru-RU")} ток` + (replies > 1 ? ` (всего ${chatState.tokens.toLocaleString("ru-RU")})` : "") : "");
+  } catch (e) {
+    clearInterval(chatTick);
+    thinking.remove();
+    addChatMsg("sys", "Сбой связи: " + e);
+  }
+}
+function sendChatRetry() {
+  if (!$("chatDrawer").classList.contains("open")) return;
+  addChatMsg("sys", "проверяю готовность персоны…");
+  sendChat();
+}
+
+/* --- Бегущая лента котировок --- */
+let lastTapeLoad = 0;
+async function loadTape() {
+  lastTapeLoad = Date.now();
+  try {
+    const r = await fetch("/api/tape");
+    const j = await r.json();
+    const items = j.items || [];
+    if (!items.length) { $("tapeInner").innerHTML = ""; return; }
+    $("tapeFresh").textContent = j.freshAt ? `цены обновлены · ${ageLabel(j.freshAt)} · ` : "";
+    const label = { "^GSPC": "S&P 500", "^IXIC": "NASDAQ", "^DJI": "DJI" };
+    const html = items.map((x) => {
+      const up = x.changePct >= 0;
+      return `<span class="tape-item" onclick="applyTicker('${x.symbol}')" title="Нажмите для анализа ${x.symbol}">
+        <span class="t-sym">${label[x.symbol] || x.symbol}</span>
+        <span class="t-price">${x.price}</span>
+        <span class="${up ? "t-up" : "t-down"}">${up ? "▲" : "▼"} ${up ? "+" : ""}${x.changePct}%</span>
+      </span>`;
+    }).join("");
+    $("tapeInner").innerHTML = html + html; // дубль для бесшовного зацикливания
+  } catch {}
+}
+
+async function loadDuel() {
+  lastDuelLoad = Date.now();
+  try {
+    const vr = await fetch("/api/verdicts");
+    const vj = await vr.json();
+    const verdicts = vj.verdicts || [];
+    if (!verdicts.length) { $("duelDash").innerHTML = ""; return; }
+    const rows = verdicts.map((v) => {
+      const choiceLabel = { agree: "с системой", against: "против", partial: "частично" }[v.choice] || v.choice;
+      const sysHtml = v.systemPct === undefined ? '<span class="dim">—</span>'
+        : `<span style="color:${v.systemPct >= 0 ? "var(--accent)" : "var(--red)"}; font-weight:650;">${v.systemPct >= 0 ? "+" : ""}${v.systemPct}%</span>`;
+      const userHtml = v.userPct === undefined || v.choice === "partial" ? `<span class="dim" title="половинный объём">${v.userPct >= 0 ? "+" : ""}${v.userPct}%</span>`
+        : `<span style="color:${v.userPct >= 0 ? "var(--accent)" : "var(--red)"}; font-weight:650;">${v.userPct >= 0 ? "+" : ""}${v.userPct}%</span>`;
+      return `<tr onclick="openArchiveRun('${v.ticker}','${v.date}')" title="Открыть анализ ${v.ticker} · ${v.date}"
+        onmouseenter="this.style.background='rgba(255,255,255,.04)'" onmouseleave="this.style.background=''"
+        style="cursor:pointer;"><td style="padding:6px 10px; border-bottom:1px solid var(--line);">${v.date}</td>
+        <td style="padding:6px 10px; border-bottom:1px solid var(--line);"><b>${v.ticker}</b></td>
+        <td style="padding:6px 10px; border-bottom:1px solid var(--line);" class="dim">${choiceLabel}</td>
+        <td style="padding:6px 10px; border-bottom:1px solid var(--line);">${sysHtml} ${tradeChip(v.trade)}</td>
+        <td style="padding:6px 10px; border-bottom:1px solid var(--line);">${userHtml}</td></tr>`;
+    }).join("");
+    const played = verdicts.filter((v) => v.userPct !== undefined).sort((a, b) => new Date(a.ts) - new Date(b.ts));
+    if (!played.length) { $("duelDash").innerHTML = ""; return; }
+    const wins = (key) => played.filter((v) => v[key] > 0).length;
+    const avg = (key) => (played.length ? played.reduce((s, v) => s + v[key], 0) / played.length : 0);
+    const streakOf = (key) => { let s = 0; for (let i = played.length - 1; i >= 0; i--) { if (played[i][key] > 0) s++; else break; } return s; };
+    let sys = 0, usr = 0;
+    const sysCurve = [], usrCurve = [];
+    for (const v of played) {
+      sys += v.systemPct;
+      usr += v.userPct;
+      const t = Math.floor(new Date(v.ts).getTime() / 1000);
+      sysCurve.push({ time: t, value: +sys.toFixed(2) });
+      usrCurve.push({ time: t, value: +usr.toFixed(2) });
+    }
+    const side = (name, color, score, w, avgV, cur, streakN) => `
+      <div class="duel-side" style="border-top: 3px solid ${color};">
+        <div class="dname">${name}</div>
+        <div class="dscore" style="color:${color};">${cur >= 0 ? "+" : ""}${cur.toFixed(2)}%</div>
+        <div class="dstat">очков: <b>${score}</b> · побед: <b>${w}/${played.length}</b> · среднее: <b>${avgV >= 0 ? "+" : ""}${avgV.toFixed(2)}%</b><br>серия побед: <b>${streakN}</b></div>
+      </div>`;
+    $("duelDash").innerHTML = `
+      <div class="card" style="margin:0; border-color:rgba(106,168,255,.35);">
+        <h2>Дуэль · ИИ vs Клиент — ${vj.score.system} : ${vj.score.user}</h2>
+        <div style="display:flex; gap:12px; flex-wrap:wrap; margin-bottom:12px;">
+          ${side("ИИ (система)", "var(--accent)", vj.score.system, wins("systemPct"), avg("systemPct"), sys, streakOf("systemPct"))}
+          ${side("Клиент (вы)", "var(--blue)", vj.score.user, wins("userPct"), avg("userPct"), usr, streakOf("userPct"))}
+        </div>
+        <div id="duelChart" style="height:220px; border:1px solid var(--stroke); border-radius:12px; background:rgba(0,0,0,.2);"></div>
+        <div class="dim" style="font-size:11px; margin:6px 0 10px;">кривая накопленного эффекта по раундам · «частично» = ½ объёма</div>
+        <details>
+          <summary style="cursor:pointer; color:var(--dim); font-size:12.5px;">Раунды (${verdicts.length})</summary>
+          <table style="width:100%; border-collapse:collapse; font-size:12.5px; margin-top:8px;">
+            <tr style="color:var(--dim); text-align:left;"><th style="padding:6px 10px; border-bottom:1px solid var(--line);">Дата</th><th style="padding:6px 10px; border-bottom:1px solid var(--line);">Тикер</th><th style="padding:6px 10px; border-bottom:1px solid var(--line);">Ваш выбор</th><th style="padding:6px 10px; border-bottom:1px solid var(--line);">Система</th><th style="padding:6px 10px; border-bottom:1px solid var(--line);">Вы</th></tr>
+            ${rows}
+          </table>
+        </details>
+      </div>`;
+    if (typeof LightweightCharts !== "undefined" && sysCurve.length) {
+      if (window.__duelChart) { try { window.__duelChart.remove(); } catch {} window.__duelChart = null; }
+      const chart = LightweightCharts.createChart($("duelChart"), {
+        autoSize: true,
+        layout: { background: { type: "solid", color: "transparent" }, textColor: "#6B7280", fontSize: 10, fontFamily: "Inter, system-ui, sans-serif" },
+        grid: { vertLines: { color: "#1F2937" }, horzLines: { color: "#1F2937" } },
+        rightPriceScale: { borderColor: "#333" },
+        timeScale: { borderColor: "#333" },
+        handleScroll: false, // линия дуэли: скрол/пинч/зум/перекрестье не нужны
+        handleScale: false,
+        crosshair: { mode: LightweightCharts.CrosshairMode.Hidden, vertLine: { visible: false, labelVisible: false }, horzLine: { visible: false, labelVisible: false } },
+      });
+      const s1 = chart.addLineSeries({ color: "#00D4FF", lineWidth: 2, priceLineVisible: false });
+      s1.setData(sysCurve);
+      const s2 = chart.addLineSeries({ color: "#A78BFA", lineWidth: 2, priceLineVisible: false });
+      s2.setData(usrCurve);
+      chart.timeScale().fitContent();
+      window.__duelChart = chart;
+    }
+  } catch {}
+}
+
+async function loadPerformance() {
+  lastPerfLoad = Date.now();
+  try {
+    const r = await fetch("/api/performance");
+    const j = await r.json();
+    const sigs = j.signals || [];
+    const valid = sigs.filter((s) => s.signalPct !== undefined);
+    const wins = valid.filter((s) => s.signalPct > 0).length;
+    $("perfSummary").innerHTML = (valid.length
+      ? `<span class="chip"><b style="color:var(--text)">${valid.length}</b>&nbsp;сигналов</span>
+         <span class="chip"><b style="color:var(--accent)">${wins}</b>&nbsp;в плюс</span>
+         <span class="chip">винрейт&nbsp;<b style="color:var(--text)">${valid.length ? Math.round((100 * wins) / valid.length) : 0}%</b></span>
+         <span class="dim" style="font-size:11.5px; margin-left:6px;">эффект = доходность цены с учётом направления сигнала и стопа/целей</span>`
+      : '<span class="dim">Пока нет решений в журнале</span>');
+    if (!sigs.length) { $("perfTable").innerHTML = '<div class="empty">Журнал решений пуст</div>'; return; }
+    let html = '<table style="width:100%; border-collapse:collapse; font-size:13px;"><tr style="color:var(--dim); text-align:left;"><th style="padding:7px 10px; border-bottom:1px solid var(--line);">Дата</th><th style="padding:7px 10px; border-bottom:1px solid var(--line);">Тикер</th><th style="padding:7px 10px; border-bottom:1px solid var(--line);">Сигнал</th><th style="padding:7px 10px; border-bottom:1px solid var(--line);">Цена тогда</th><th style="padding:7px 10px; border-bottom:1px solid var(--line);">Сейчас</th><th style="padding:7px 10px; border-bottom:1px solid var(--line);">Эффект</th><th style="padding:7px 10px; border-bottom:1px solid var(--line);">Статус</th><th style="padding:7px 10px; border-bottom:1px solid var(--line);">Срок</th></tr>';
+    for (const s of sigs) {
+      const eff = s.signalPct;
+      const effHtml = eff === undefined
+        ? '<span class="dim">—</span>'
+        : `<b style="color:${eff >= 0 ? "var(--accent)" : "var(--red)"}">${eff >= 0 ? "+" : ""}${eff.toFixed(2)}%</b><div class="dim" style="font-size:11px;">цена ${s.movePct >= 0 ? "+" : ""}${s.movePct}%</div>`;
+      const ratingColor = /buy|overweight/i.test(s.rating) ? "var(--accent)" : /sell|underweight/i.test(s.rating) ? "var(--red)" : "var(--amber)";
+      html += `<tr>
+        <td style="padding:8px 10px; border-bottom:1px solid var(--line);">${s.date}</td>
+        <td style="padding:8px 10px; border-bottom:1px solid var(--line);"><b>${s.ticker}</b></td>
+        <td style="padding:8px 10px; border-bottom:1px solid var(--line);"><span style="color:${ratingColor}; font-weight:650;">${s.rating}</span>${s.status === "pending" ? ' <span class="dim" style="font-size:10.5px;" title="фреймворк сверит при следующем прогоне этого тикера">⏳</span>' : ""}</td>
+        <td style="padding:8px 10px; border-bottom:1px solid var(--line);">${s.priceThen ?? "—"}</td>
+        <td style="padding:8px 10px; border-bottom:1px solid var(--line);">${s.priceNow ?? "—"}</td>
+        <td style="padding:8px 10px; border-bottom:1px solid var(--line);">${effHtml}</td>
+        <td style="padding:8px 10px; border-bottom:1px solid var(--line);">${tradeChip(s.trade)}</td>
+        <td style="padding:8px 10px; border-bottom:1px solid var(--line);" class="dim">${s.days ?? "—"} дн</td>
+      </tr>`;
+    }
+    $("perfTable").innerHTML = html + "</table>";
+  } catch {
+    $("perfTable").innerHTML = '<div class="empty">Не удалось загрузить</div>';
+  }
+}
+
+/** SMA по закрытиям: {time, value} начиная с полного окна. */
+function smaSeries(candles, period) {
+  const out = [];
+  let sum = 0;
+  for (let i = 0; i < candles.length; i++) {
+    sum += candles[i].close;
+    if (i >= period) sum -= candles[i - period].close;
+    if (i >= period - 1) out.push({ time: candles[i].time, value: sum / period });
+  }
+  return out;
+}
+
+async function loadChart(ticker) {
+  if (!ticker || typeof LightweightCharts === "undefined") return;
+  if (chartBusy) { chartPending = ticker; return; } // сериализация: не плодим графики
+  chartBusy = true;
+  try {
+    await loadChartInner(ticker);
+  } finally {
+    chartBusy = false;
+    if (chartPending && chartPending !== ticker) {
+      const next = chartPending;
+      chartPending = null;
+      loadChart(next);
+    } else {
+      chartPending = null;
+    }
+  }
+}
+
+async function loadChartInner(ticker) {
+  chartTicker = ticker;
+  let data;
+  try {
+    const r = await fetch("/api/chart?ticker=" + encodeURIComponent(ticker) + "&dept=" + dept);
+    data = await r.json();
+    if (!r.ok || !data.candles) {
+      // ТЗ-299: причина — на бейдж и в бокс графика, с кнопкой повтора
+      const detail = data.detail || data.error || ("http " + r.status);
+      const source = data.source || "yahoo";
+      setErrBadge(source, detail, ticker);
+      $("chartBox").innerHTML = '<div class="empty">Нет данных по ' + escapeHtml(ticker) +
+        ' — ' + escapeHtml(source === "finam" ? "Finam" : "Yahoo Finance") + ': ' + escapeHtml(String(detail).slice(0, 120)) +
+        ' · <button type="button" onclick="loadChart(\'' + escapeHtml(ticker) + '\')" style="background:#1F2937;border:1px solid #4B5563;color:#E5E7EB;border-radius:6px;padding:3px 10px;cursor:pointer;font-size:12px;">повторить</button></div>';
+      $("chartLabel").textContent = "";
+      return;
+    }
+  } catch (e) {
+    setErrBadge("yahoo", (e && e.message) || "network error", ticker);
+    $("chartBox").innerHTML = '<div class="empty">Сбой загрузки данных по ' + escapeHtml(ticker) +
+      ' · <button type="button" onclick="loadChart(\'' + escapeHtml(ticker) + '\')" style="background:#1F2937;border:1px solid #4B5563;color:#E5E7EB;border-radius:6px;padding:3px 10px;cursor:pointer;font-size:12px;">повторить</button></div>';
+    return;
+  }
+  const box = $("chartBox");
+  if (!data.candles.length) {
+    box.innerHTML = '<div class="empty">Нет данных по ' + escapeHtml(ticker) + '</div>';
+    $("chartLabel").textContent = "";
+    return;
+  }
+  box.innerHTML = "";
+  $("chartLabel").innerHTML = "<b style='color:var(--text)'>" + escapeHtml(ticker) + "</b>" + (data.currency ? " · " + data.currency : "") +
+    (data.freshAt ? " <span class='dim'>· Yahoo обновлено " + ageLabel(data.freshAt) + "</span>" : "");
+  // минимальный набор опций: timeScale/crosshair/rightPriceScale в связке с кастомными
+  // шкалами серий глушат рендер lightweight-charts v4.2.0 (проверено бисекцией)
+  const chart = LightweightCharts.createChart(box, {
+    autoSize: true,
+    layout: { background: { type: "solid", color: "transparent" }, textColor: "#6B7280", fontSize: 10, fontFamily: "Inter, system-ui, sans-serif" },
+    grid: { vertLines: { color: "#1F2937" }, horzLines: { color: "#1F2937" } },
+  });
+  chartObj = chart;
+  const candles = data.candles;
+  const candleSeries = chart.addCandlestickSeries({
+    priceScaleId: "price",
+    upColor: "#16a34a", downColor: "#dc2626",
+    wickUpColor: "rgba(22,163,74,.8)", wickDownColor: "rgba(220,38,38,.8)",
+    borderVisible: false,
+  });
+  candleSeries.setData(candles.map((c) => ({ time: c.time, open: c.open, high: c.high, low: c.low, close: c.close })));
+  const sma50 = chart.addLineSeries({ priceScaleId: "price", color: "rgba(255,195,92,.9)", lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
+  sma50.setData(smaSeries(candles, 50));
+  const sma200 = chart.addLineSeries({ priceScaleId: "price", color: "#A78BFA", lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
+  sma200.setData(smaSeries(candles, 200));
+  const vol = chart.addHistogramSeries({ priceFormat: { type: "volume" }, priceScaleId: "vol" });
+  chart.priceScale("vol").applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
+  vol.setData(candles.map((c) => ({ time: c.time, value: c.volume, color: c.close >= c.open ? "#16a34a55" : "#dc262655" })));
+
+  // индикаторы, которые посчитал теханалитик (events.jsonl прогона)
+  try {
+    const ip = new URLSearchParams({ ticker });
+    if (stRunDate) ip.set("date", stRunDate);
+    const ir = await fetch("/api/indicators?" + ip.toString());
+    const ij = await ir.json();
+    const ind = ij.indicators || {};;
+    const dateToTime = {};
+    candles.forEach((c) => { dateToTime[new Date(c.time * 1000).toISOString().slice(0, 10)] = c.time; });
+    const toSeries = (name) => (ind[name] || []).map((p) => (dateToTime[p.d] ? { time: dateToTime[p.d], value: p.v } : null)).filter(Boolean);
+    const has = (n) => (ind[n] || []).length > 1;
+    const anyInd = ["boll_ub", "boll_lb", "close_10_ema", "vwma", "macd", "rsi", "atr"].some(has);
+    if (anyInd) {
+      // панели: объём всегда снизу, сверху — macd / rsi / atr при наличии
+      // (маргины применяем ПОСЛЕ создания рядов: пустая шкала с маргинами ломает рендер)
+      const panes = [];
+      if (has("macd")) panes.push("macd");
+      if (has("rsi")) panes.push("rsi");
+      if (has("atr")) panes.push("atr");
+      const volH = 0.08, paneH = 0.13, gap = 0.008;
+      const paneIds = {};
+      for (const p of panes) paneIds[p] = "p_" + p;
+      const applyMargins = () => {
+        let bottom = volH;
+        chart.priceScale("vol").applyOptions({ scaleMargins: { top: 1 - volH, bottom: 0 }, borderColor: "rgba(255,255,255,.12)" });
+        for (const p of panes) {
+          chart.priceScale(paneIds[p]).applyOptions({ scaleMargins: { top: 1 - bottom - paneH, bottom: bottom + gap }, borderColor: "rgba(255,255,255,.12)" });
+          bottom += paneH + gap;
+        }
+        chart.priceScale("price").applyOptions({ scaleMargins: { top: 0.04, bottom: bottom + gap }, borderColor: "rgba(255,255,255,.12)" });
+      };
+      // оверлеи на цену
+      if (has("boll_ub")) { const s = chart.addLineSeries({ priceScaleId: "price", color: "rgba(167,139,250,.75)", lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }); s.setData(toSeries("boll_ub")); }
+      if (has("boll_lb")) { const s = chart.addLineSeries({ priceScaleId: "price", color: "rgba(167,139,250,.75)", lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }); s.setData(toSeries("boll_lb")); }
+      if (has("boll")) { const s = chart.addLineSeries({ priceScaleId: "price", color: "rgba(255,255,255,.3)", lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dashed, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }); s.setData(toSeries("boll")); }
+      if (has("close_10_ema")) { const s = chart.addLineSeries({ priceScaleId: "price", color: "rgba(255,195,92,.85)", lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }); s.setData(toSeries("close_10_ema")); }
+      if (has("vwma")) { const s = chart.addLineSeries({ priceScaleId: "price", color: "rgba(106,200,255,.85)", lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }); s.setData(toSeries("vwma")); }
+      // MACD
+      if (has("macd")) {
+        const m = chart.addLineSeries({ color: "#34e0b4", lineWidth: 1, priceScaleId: paneIds.macd, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
+        m.setData(toSeries("macd"));
+        if (has("macds")) { const ms = chart.addLineSeries({ color: "#ffc35c", lineWidth: 1, priceScaleId: paneIds.macd, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }); ms.setData(toSeries("macds")); }
+        if (has("macdh")) {
+          const mh = chart.addHistogramSeries({ priceScaleId: paneIds.macd });
+          mh.setData(toSeries("macdh").map((p) => ({ time: p.time, value: p.value, color: p.value >= 0 ? "rgba(52,224,180,.5)" : "rgba(255,92,122,.5)" })));
+        }
+      }
+      // RSI с уровнями 30/70
+      if (has("rsi")) {
+        const r = chart.addLineSeries({ color: "#c58bff", lineWidth: 1, priceScaleId: paneIds.rsi, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
+        r.setData(toSeries("rsi"));
+        for (const lvl of [70, 30]) {
+          r.createPriceLine({ price: lvl, color: "rgba(255,255,255,.25)", lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dashed, axisLabelVisible: true, title: String(lvl) });
+        }
+      }
+      // ATR
+      if (has("atr")) {
+        const a = chart.addLineSeries({ color: "#8b93a7", lineWidth: 1, priceScaleId: paneIds.atr, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
+        a.setData(toSeries("atr"));
+      }
+      applyMargins();
+      const names = Object.keys(ind).filter((n) => (ind[n] || []).length > 1);
+      if (names.length) $("chartLabel").innerHTML += ' <span class="dim">· индикаторы аналитика: ' + names.join(", ") + "</span>";
+    }
+  } catch (e) { console.error("indicators:", e); }
+
+  chart.timeScale().fitContent();
+}
+
+async function loadFeed() {
+  lastFeedLoad = Date.now();
+  const params = new URLSearchParams();
+  if (viewRun) { params.set("ticker", viewRun.ticker); params.set("date", viewRun.date); }
+  try {
+    const r = await fetch("/api/events?" + params.toString());
+    const j = await r.json();
+    feedEvents = j.events || [];
+    renderFeed();
+  } catch {}
+}
+
+/** Имя агента для ленты: из узла "News Analyst:uuid" → «Новостной». */
+function feedAgent(node) {
+  const n = String(node || "").split(":")[0];
+  const MAP = {
+    "Market Analyst": "Рыночный", "Sentiment Analyst": "Сентимент",
+    "News Analyst": "Новостной", "Fundamentals Analyst": "Фундаментальный",
+    "workflow": "Система",
+  };
+  return MAP[n] || n || "Агент";
+}
+
+/** Цвет аватара агента в ленте (CSS-переменная --h). */
+function feedHue(agent) {
+  const FIXED = { "Рыночный": 190, "Сентимент": 280, "Новостной": 35, "Фундаментальный": 150, "Система": 210 };
+  if (FIXED[agent]) return FIXED[agent];
+  let h = 0;
+  for (const ch of String(agent)) h = (h * 31 + ch.charCodeAt(0)) % 360;
+  return h;
+}
+
+/** Краткая выжимка tool_result для ленты: заголовок секции данных или начало текста. */
+function summarizeResult(tool, text) {
+  let t = String(text || "").replace(/\s+/g, " ").trim();
+  if (!t) return "(пусто)";
+  const m = t.match(/^#{1,3}\s*([^:\n]{3,80})/) || t.match(/Latest:\*\*\s*([^|\n]{3,80})/);
+  if (m) return m[1].trim() + "…";
+  return t.length > 200 ? t.slice(0, 200) + "…" : t;
+}
+
+function renderFeed() {
+  const list = $("feedList");
+  if (!feedEvents.length) {
+    list.innerHTML = '<div class="empty">События появятся, когда агенты начнут работу…</div>';
+    $("feedFilters").innerHTML = "";
+    return;
+  }
+  // фильтры по агентам
+  const agents = [...new Set(feedEvents.map((e) => feedAgent(e.node)))];
+  if (!agents.includes(feedFilter)) feedFilter = null;
+  $("feedFilters").innerHTML = "";
+  const allChip = document.createElement("span");
+  allChip.className = "file" + (feedFilter ? "" : " on");
+  allChip.textContent = "Все";
+  allChip.addEventListener("click", () => { feedFilter = null; renderFeed(); });
+  $("feedFilters").appendChild(allChip);
+  for (const a of agents) {
+    const c = document.createElement("span");
+    c.className = "file" + (feedFilter === a ? " on" : "");
+    c.textContent = a;
+    c.addEventListener("click", () => { feedFilter = feedFilter === a ? null : a; renderFeed(); });
+    $("feedFilters").appendChild(c);
+  }
+  // события
+  const filtered = feedFilter ? feedEvents.filter((e) => feedAgent(e.node) === feedFilter) : feedEvents;
+  // лента живёт свежим сверху: новые события вставляются наверх без скролл-прыжков
+  list.innerHTML = "";
+  for (const e of filtered.slice().reverse()) {
+    const agent = feedAgent(e.node);
+    const hue = feedHue(agent);
+    const div = document.createElement("div");
+    div.className = "fev";
+    let body = "";
+    if (e.kind === "tool_call") {
+      const calls = (e.tools || []).map((t) => `<div class="ftool">${t.name}(${escapeHtml(t.args || "")})</div>`).join("");
+      body = `<span class="fkind">запросил данные</span>${calls}${e.text ? `<div class="ftext quote">«${escapeHtml(e.text.slice(0, 220))}»</div>` : ""}`;
+    } else if (e.kind === "tool_result") {
+      body = `<span class="fkind">получено${e.tool ? " · " + e.tool : ""}</span><div class="ftext">${escapeHtml(summarizeResult(e.tool, e.text))}</div>`;
+    } else {
+      body = `<div class="ftext quote">«${escapeHtml((e.text || "").slice(0, 320))}»</div>`;
+    }
+    div.innerHTML = `<div class="fav" style="--h:${hue}">${agent[0]}</div>
+      <div class="fbody"><div class="fhead"><span class="fagent">${agent}</span><span class="ftime">${e.ts || ""}</span></div>${body}</div>`;
+    list.appendChild(div);
+  }
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+$("archiveClose").addEventListener("click", (e) => { e.preventDefault(); closeArchiveView(); });
+
+function closeArchiveView() {
+  viewRun = null;
+  currentFile = null;
+  $("archiveViewer").style.display = "none";
+  poll();
+}
+
+async function openArchiveRun(ticker, date) {
+  viewRun = { ticker, date };
+  currentFile = null;
+  await loadArchiveFiles(); // отчёт открывается прямо под списком архива
+}
+
+async function loadArchiveFiles() {
+  if (!viewRun) return;
+  $("archiveBanner").style.display = "none";
+  $("archiveViewer").style.display = "";
+  $("avHead").innerHTML = 'Просмотр архива: <b style="color:var(--text)">' + viewRun.ticker + '</b> · ' + viewRun.date +
+    ' <a href="#" onclick="closeArchiveView();return false;" style="color:var(--red); margin-left:6px; text-decoration:none;">✕ закрыть</a>';
+  const r = await fetch("/api/run-files?ticker=" + encodeURIComponent(viewRun.ticker) + "&date=" + viewRun.date);
+  const j = await r.json();
+  const files = Object.keys(j.files || {}).filter((f) => f.endsWith(".md"));
+  if (!files.length) {
+    $("avFiles").innerHTML = '<span class="empty">Секций нет — прогон не дошёл до отчётов</span>';
+    $("avBody").innerHTML = '<div class="empty">—</div>';
+    return;
+  }
+  renderFileList(files, $("avFiles"), $("avBody"));
+  const ORDER = ["market_report.md", "sentiment_report.md", "news_report.md", "fundamentals_report.md", "investment_plan.md", "trader_investment_plan.md", "final_trade_decision.md"];
+  const sorted = [...files].sort((a, b) => (ORDER.indexOf(a) + 99) - (ORDER.indexOf(b) + 99) || a.localeCompare(b));
+  showFile(sorted[sorted.length - 1], $("avBody"), $("avFiles"));
+  $("archiveViewer").scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+function renderFileList(files, listEl, bodyEl) {
+  const fl = listEl || $("fileList");
+  fl.innerHTML = "";
+  const ORDER = ["market_report.md", "sentiment_report.md", "news_report.md", "fundamentals_report.md", "investment_plan.md", "trader_investment_plan.md", "final_trade_decision.md"];
+  const sorted = [...files].sort((a, b) => (ORDER.indexOf(a) + 99) - (ORDER.indexOf(b) + 99) || a.localeCompare(b));
+  for (const f of sorted) {
+    const b = document.createElement("span");
+    b.className = "file" + (f === currentFile ? " on" : "");
+    b.dataset.file = f;
+    b.textContent = f.replace(/_report\.md$/, "").replace(/_/g, " ").replace(".md", "");
+    b.addEventListener("click", () => showFile(f, bodyEl, fl));
+    fl.appendChild(b);
+  }
+}
+
+$("date").value = new Date().toLocaleDateString("sv-SE");
+$("btStart").value = new Date(Date.now() - 30 * 864e5).toLocaleDateString("sv-SE");
+$("btEnd").value = new Date().toLocaleDateString("sv-SE");
+$("pfCash").value = localStorage.getItem("pfCash") || "";
+$("pfPositions").value = localStorage.getItem("pfPositions") || "";
+
+// переключение провайдера + состояние ключа Kimi
+document.querySelectorAll('input[name=provider]').forEach((r) => r.addEventListener("change", () => {
+  const pv = document.querySelector('input[name=provider]:checked').value;
+  $("kimiKeyWrap").style.display = pv === "kimi" ? "inline-flex" : "none";
+  $("dsKeyWrap").style.display = pv === "deepseek" ? "inline-flex" : "none";
+  if ($("chatProvLocal")) syncChatProv();
+}));
+$("finamToken").addEventListener("change", async () => {
+  await fetch("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ finamToken: $("finamToken").value.trim() }) });
+  $("finamTokenState").textContent = $("finamToken").value.trim() ? "токен сохранён" : "токен удалён";
+});
+syncDept();
+(async () => {
+  try {
+    const r = await fetch("/api/settings");
+    const j = await r.json();
+    if (j.hasKimiKey) $("kimiKeyState").textContent = "ключ сохранён (…" + (j.kimiKeyTail || "") + ")";
+    if (j.hasDeepseekKey) $("dsKeyState").textContent = "ключ сохранён (…" + (j.deepseekKeyTail || "") + ")";
+    if (j.hasFinamToken) $("finamTokenState").textContent = "токен сохранён (…" + (j.finamTokenTail || "") + ")";
+  } catch {}
+})();
+
+document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => {
+  document.querySelectorAll(".tab").forEach((x) => x.classList.remove("on"));
+  t.classList.add("on");
+  activeTab = t.dataset.tab;
+  ["report", "chart", "feed", "msglog", "stdout", "history", "performance"].forEach((p) => ($("pane-" + p).style.display = p === activeTab ? "" : "none"));
+  if (activeTab === "history") loadHistory();
+  if (activeTab === "feed") loadFeed();
+  if (activeTab === "performance") loadPerformance();
+  if (activeTab === "chart") loadChart((stRunTicker || $("ticker").value || "").toUpperCase());
+}));
+
+async function loadArchive() {
+  lastArchiveLoad = Date.now();
+  try {
+    const r = await fetch("/api/runs");
+    const j = await r.json();
+    const el = $("archiveList");
+    if (!j.runs || !j.runs.length) { el.innerHTML = '<div class="empty">Архив пуст</div>'; return; }
+    let html = '<table style="width:100%; border-collapse:collapse; font-size:13px;"><tr style="color:var(--dim); text-align:left;"><th style="padding:6px 10px; border-bottom:1px solid var(--line);">Тикер</th><th style="padding:6px 10px; border-bottom:1px solid var(--line);">Дата</th><th style="padding:6px 10px; border-bottom:1px solid var(--line);">Статус</th><th style="padding:6px 10px; border-bottom:1px solid var(--line);">Отчёт</th></tr>';
+    for (const run of j.runs) {
+      const when = new Date(run.mtime).toLocaleString("ru-RU");
+      const status = run.hasDecision ? '<span style="color:var(--accent)">решение готово</span>' : '<span style="color:var(--amber)">без решения</span>';
+      const btns = (run.hasDecision || run.hasHtml)
+        ? `<a class="btnlink" href="#" onclick="openArchiveRun('${run.ticker}','${run.date}');return false;">Открыть</a>` +
+          (run.hasHtml
+            ? `<a class="btnlink" href="/api/run-report?ticker=${encodeURIComponent(run.ticker)}&date=${run.date}" target="_blank">HTML ↗</a><a class="btnlink" href="/api/run-report?ticker=${encodeURIComponent(run.ticker)}&date=${run.date}&download=1">Скачать ↓</a>`
+            : '<span class="dim" title="итоговый HTML не сохранился">HTML нет</span>')
+        : '<span class="dim">—</span>';
+      html += `<tr><td style="padding:6px 10px; border-bottom:1px solid var(--line);"><b>${run.ticker}</b></td><td style="padding:6px 10px; border-bottom:1px solid var(--line);">${run.date}<div class="dim" style="font-size:11px;">${when}</div></td><td style="padding:6px 10px; border-bottom:1px solid var(--line);">${status}</td><td style="padding:6px 10px; border-bottom:1px solid var(--line); white-space:nowrap;">${btns}</td></tr>`;
+    }
+    el.innerHTML = html + "</table>";
+  } catch {
+    $("archiveList").innerHTML = '<div class="empty">Не удалось загрузить архив</div>';
+  }
+}
+
+$("runForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const analysts = [...document.querySelectorAll('input[name=analyst]:checked')].map((c) => c.value);
+  const body = {
+    ticker: $("ticker").value.trim().toUpperCase(),
+    date: $("date").value,
+    analysts,
+    debateRounds: parseInt($("debate").value, 10),
+    riskRounds: parseInt($("risk").value, 10),
+    provider: document.querySelector('input[name=provider]:checked').value,
+    apiKey: $("kimiKey").value.trim(),
+    kimiPreset: $("kimiModel").value,
+    dsKey: $("dsKey").value.trim(),
+    dsPreset: $("dsModel").value,
+    checkpoint: $("checkpoint").checked,
+    portfolio: parsePortfolioForm(),
+  };
+  const r = await fetch("/api/run", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const j = await r.json();
+  if (j.error) { alert(j.error); return; }
+  currentFile = null;
+  poll();
+});
+
+$("stopBtn").addEventListener("click", async () => { await fetch("/api/stop", { method: "POST" }); poll(); });
+
+$("btForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const body = {
+    tickers: $("btTickers").value,
+    start: $("btStart").value,
+    end: $("btEnd").value,
+    every: parseInt($("btEvery").value, 10),
+    analysts: [...document.querySelectorAll('input[name=analyst]:checked')].map((c) => c.value),
+    provider: document.querySelector('input[name=provider]:checked').value,
+    apiKey: $("kimiKey").value.trim(),
+    kimiPreset: $("kimiModel").value,
+    dsKey: $("dsKey").value.trim(),
+    dsPreset: $("dsModel").value,
+  };
+  const r = await fetch("/api/backtest", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const j = await r.json();
+  if (j.error) { alert(j.error); return; }
+  poll();
+});
+
+async function loadHistory() {
+  const r = await fetch("/api/history");
+  const j = await r.json();
+  $("historyLog").textContent = j.content || "История пуста — выполните первый анализ.";
+}
+
+/* Мини-рендерер Markdown */
+function mdToHtml(md) {
+  const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const inline = (s) => esc(s).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/\*(.+?)\*/g, "<i>$1</i>");
+  const lines = md.split("\n");
+  let html = "", inList = false, inTable = false;
+  const closeAll = () => { if (inList) { html += "</ul>"; inList = false; } if (inTable) { html += "</table>"; inTable = false; } };
+  for (const line of lines) {
+    const t = line.trim();
+    if (/^\|.*\|$/.test(t)) {
+      if (inList) { html += "</ul>"; inList = false; }
+      const cells = t.split("|").slice(1, -1).map((c) => c.trim());
+      if (cells.every((c) => /^:?-{2,}:?$/.test(c))) continue;
+      if (!inTable) { html += "<table>"; inTable = true; }
+      const tag = inTable && html.endsWith("<table>") || (html.match(/<tr>$/g) || []).length === 0 && !html.includes("<th", html.lastIndexOf("<table>")) ? "th" : "td";
+      html += "<tr>" + cells.map((c) => `<${tag}>${inline(c)}</${tag}>`).join("") + "</tr>";
+      continue;
+    }
+    closeAll();
+    if (!t) continue;
+    let m;
+    if ((m = t.match(/^###\s+(.*)/))) html += `<h4>${inline(m[1])}</h4>`;
+    else if ((m = t.match(/^##\s+(.*)/))) html += `<h4>${inline(m[1])}</h4>`;
+    else if ((m = t.match(/^#\s+(.*)/))) html += `<h3>${inline(m[1])}</h3>`;
+    else if (/^[-*]\s+/.test(t)) { if (!inList) { html += "<ul>"; inList = true; } html += `<li>${inline(t.replace(/^[-*]\s+/, ""))}</li>`; }
+    else html += `<p>${inline(t)}</p>`;
+  }
+  closeAll();
+  return html;
+}
+
+/** SVG-схема LangGraph под плитками: узлы-агенты, рёбра с потоком данных. */
+function renderGraph(st) {
+  const el = $("graph");
+  const analysts = st.stages.analysts || {};
+  const sel = Object.keys(analysts);
+  const running = st.state === "running";
+  const anyRun = !!st.run;
+  const allDone = sel.length > 0 && sel.every((k) => analysts[k] === "done");
+  const S = (done, active) => (done ? "done" : active ? "active" : "idle");
+  const states = {
+    research: S(st.stages.research, allDone && running),
+    trader: S(st.stages.trader, st.stages.research && running),
+    risk: S(st.stages.risk, st.stages.trader && running),
+    pm: S(st.stages.pm, st.stages.risk && running),
+  };
+  const dRounds = (st.progress && st.progress.debate_rounds) || 0;
+  const rRounds = (st.progress && st.progress.risk_rounds) || 0;
+
+  const NW = 128, NH = 46; // размер узла
+  const cx = 110, rx = 330, tx = 520, kx = 700, mx = 870; // колонки
+  const midY = 170;
+
+  const node = (x, y, cls, title, sub, extra, chatKey) => `
+    <g class="gnode ${cls}" transform="translate(${x},${y})" ${chatKey && stRunTicker ? `onclick="openChat('${chatKey}','${stRunTicker}','${stRunDate}')" title="Допросить: ${title}"` : ""}>
+      ${cls === "active" ? `<rect class="ring" x="${-NW/2-5}" y="${-NH/2-5}" width="${NW+10}" height="${NH+10}" rx="18"/>` : ""}
+      <rect x="${-NW/2}" y="${-NH/2}" width="${NW}" height="${NH}" rx="14"/>
+      <text class="ntitle" text-anchor="middle" y="${sub ? -1 : 4}">${title}</text>
+      ${sub ? `<text class="nsub" text-anchor="middle" y="15">${sub}</text>` : ""}
+      ${extra || ""}
+    </g>`;
+
+  const edge = (d, cls, dot) => `
+    <path class="gedge ${cls}" d="${d}"/>
+    ${dot ? `<circle class="flowdot ${cls === "done" ? "done" : ""}" r="3.2"><animateMotion dur="1.5s" repeatCount="indefinite" path="${d}"/></circle>` : ""}`;
+
+  // узлы аналитиков — только выбранные, равномерно по колонке
+  let analystNodes = "", analystEdges = "";
+  sel.forEach((k, i) => {
+    const y = midY + (i - (sel.length - 1) / 2) * 76;
+    const cls = S(analysts[k] === "done", analysts[k] !== "done" && running);
+    analystNodes += node(cx, y, cls, AGENT_LABELS[k], analysts[k] === "done" ? "✓ отчёт готов" : running ? "анализ…" : "ожидание", "", k);
+    const d = `M ${cx + NW/2} ${y} C ${cx + NW/2 + 50} ${y}, ${rx - NW/2 - 50} ${midY}, ${rx - NW/2} ${midY}`;
+    const ecls = analysts[k] === "done" ? (states.research !== "idle" ? "done" : "done") : (cls === "active" && states.research === "active" ? "active" : "");
+    analystEdges += edge(d, ecls, ecls === "active");
+  });
+
+  // петля цикла дебатов на активном узле
+  const loop = (x, y) => `
+    <g class="loop" transform="translate(${x + NW/2 - 4},${y - NH/2 + 4})">
+      <circle r="9" fill="none" stroke="rgba(255,195,92,.55)" stroke-width="1.4" stroke-dasharray="5 6"/>
+      <path d="M 0 -12 L 3 -8 L -3 -8 Z" fill="rgba(255,195,92,.8)" transform="translate(0,0)"/>
+    </g>`;
+
+  const researchExtra = states.research === "active" && dRounds > 0 ? loop(rx, midY) : "";
+  const riskExtra = states.risk === "active" && rRounds > 0 ? loop(kx, midY) : "";
+
+  const e = (x1, y1, x2, y2) => `M ${x1} ${y1} C ${x1 + 45} ${y1}, ${x2 - 45} ${y2}, ${x2} ${y2}`;
+  const eResearch = e(rx + NW/2, midY, tx - NW/2, midY);
+  const eTrader = e(tx + NW/2, midY, kx - NW/2, midY);
+  const eRisk = e(kx + NW/2, midY, mx - NW/2 - 14, midY);
+
+  el.innerHTML = `
+  <svg viewBox="0 0 940 340" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M 0 1 L 9 5 L 0 9" fill="none" stroke="context-stroke" stroke-width="1.4"/>
+      </marker>
+    </defs>
+    ${analystEdges}
+    ${edge(eResearch, states.research === "done" ? "done" : states.research === "active" ? "active" : "", states.research === "active")}
+    ${edge(eTrader, states.trader === "done" ? "done" : states.trader === "active" ? "active" : "", states.trader === "active")}
+    ${edge(eRisk, states.risk === "done" ? "done" : states.risk === "active" ? "active" : "", states.risk === "active")}
+    ${analystNodes}
+    ${node(rx, midY, states.research, "Дебаты", states.research === "done" ? "✓ вердикт менеджера" : dRounds > 0 ? `раунд ${dRounds}` : running ? "бычий ⚔ медвежий" : "ожидание", researchExtra, "manager")}
+    ${node(tx, midY, states.trader, "Трейдер", states.trader === "done" ? "✓ план готов" : running ? "составляет план…" : "ожидание", "", "trader")}
+    ${node(kx, midY, states.risk, "Риск-дебаты", states.risk === "done" ? "✓ оценка готова" : rRounds > 0 ? `раунд ${rRounds}` : running ? "3 аналитика спорят" : "ожидание", riskExtra, "risk_neutral")}
+    ${node(mx - 14, midY, states.pm, "Портф. менеджер", states.pm === "done" ? "✓ решение" : running ? "вердикт…" : anyRun ? "ожидание" : "", "", "pm")}
+  </svg>`;
+}
+
+function renderStages(st) {
+  const el = $("stages");
+  el.innerHTML = "";
+  const analysts = st.stages.analysts || {};
+  const sel = Object.keys(analysts);
+  const anyAnalystWorking = sel.some((k) => analysts[k] !== "done") && st.state === "running";
+  const allAnalystsDone = sel.length > 0 && sel.every((k) => analysts[k] === "done");
+
+  const states = {
+    analysts: allAnalystsDone ? "done" : st.state === "running" && sel.length ? "active" : "idle",
+    research: st.stages.research ? "done" : allAnalystsDone && st.state === "running" ? "active" : "idle",
+    trader: st.stages.trader ? "done" : st.stages.research && st.state === "running" ? "active" : "idle",
+    risk: st.stages.risk ? "done" : st.stages.trader && st.state === "running" ? "active" : "idle",
+    pm: st.stages.pm ? "done" : st.stages.trader && st.state === "running" ? "active" : "idle",
+  };
+  const chatOk = stRunTicker && stRunDate && st.state === "done" && st.run && st.run.finishedAt && !st.run.error;
+  const chatIco = (agent, label) => `<button class="chatIco" onclick="openChat('${agent}','${stRunTicker}','${stRunDate}')" title="Поговорить с агентом: ${label}">💬 ${label}</button>`;
+  for (const def of STAGE_DEFS) {
+    const s = states[def.key];
+    const div = document.createElement("div");
+    div.className = "stage" + (s === "done" ? " done" : s === "active" ? " active" : "");
+    let chips = "";
+    if (def.key === "analysts") {
+      chips = '<div class="agents">' + sel.map((k) =>
+        `<span class="agent ${analysts[k] === "done" ? "done" : st.state === "running" ? "work" : ""}">${analysts[k] !== "done" && st.state === "running" ? '<span class="spinner"></span>' : ""}${AGENT_LABELS[k]}</span>`).join("") + "</div>";
+    } else if (def.key === "research") {
+      chips = '<div class="agents"><span class="agent ' + (s !== "idle" ? (s === "done" ? "done" : "work") : "") + '">Бычий</span><span class="agent ' + (s !== "idle" ? (s === "done" ? "done" : "work") : "") + '">Медвежий</span><span class="agent ' + (s === "done" ? "done" : "") + '">Руководитель</span></div>';
+    } else if (def.key === "risk") {
+      chips = '<div class="agents"><span class="agent ' + (s !== "idle" ? (s === "done" ? "done" : "work") : "") + '">Агрессивный</span><span class="agent ' + (s !== "idle" ? (s === "done" ? "done" : "work") : "") + '">Консервативный</span><span class="agent ' + (s !== "idle" ? (s === "done" ? "done" : "work") : "") + '">Нейтральный</span></div>';
+    } else if (s === "active") {
+      chips = '<div class="agents"><span class="agent work"><span class="spinner"></span>работает</span></div>';
+    } else if (s === "done") {
+      chips = '<div class="agents"><span class="agent done">✓ готово</span></div>';
+    }
+    if (def.key === "research" && st.progress && st.progress.debate_rounds) {
+      chips += `<div class="dim" style="font-size:11px; margin-top:6px;">раундов дебатов: ${st.progress.debate_rounds}</div>`;
+    }
+    if (def.key === "risk" && st.progress && st.progress.risk_rounds) {
+      chips += `<div class="dim" style="font-size:11px; margin-top:6px;">раундов: ${st.progress.risk_rounds}</div>`;
+    }
+    let chatRow = "";
+    if (chatOk) {
+      if (def.key === "analysts") chatRow = '<div class="chatRow">' + sel.map((k) => chatIco(k, AGENT_LABELS[k])).join("") + "</div>";
+      else if (def.key === "research") chatRow = '<div class="chatRow">' + chatIco("manager", "Руководитель") + chatIco("bull", "Бычий") + chatIco("bear", "Медвежий") + "</div>";
+      else if (def.key === "trader") chatRow = '<div class="chatRow">' + chatIco("trader", "Трейдер") + "</div>";
+      else if (def.key === "risk") chatRow = '<div class="chatRow">' + chatIco("risk_neutral", "Нейтральный") + chatIco("risk_aggressive", "Агрессивный") + chatIco("risk_conservative", "Консервативный") + "</div>";
+      else if (def.key === "pm") chatRow = '<div class="chatRow">' + chatIco("pm", "Портф. менеджер") + "</div>";
+    }
+    div.innerHTML = `<div class="num">Этап ${def.num}</div><div class="name">${def.name}</div>${chips}${chatRow}`;
+    el.appendChild(div);
+  }
+}
+
+async function showFile(file, bodyEl, fileListEl) {
+  currentFile = file;
+  (fileListEl ? fileListEl.querySelectorAll(".file") : document.querySelectorAll(".file"))
+    .forEach((f) => f.classList.toggle("on", f.dataset.file === file));
+  const body = bodyEl || $("reportBody");
+  const params = new URLSearchParams({ file });
+  if (viewRun) { params.set("ticker", viewRun.ticker); params.set("date", viewRun.date); }
+  const r = await fetch("/api/report?" + params.toString());
+  const j = await r.json();
+  if (j.error) { body.innerHTML = '<div class="empty">Секция ещё не готова</div>'; return; }
+  if (file.endsWith(".html")) { window.open("/api/report?file=" + encodeURIComponent(file) + (viewRun ? "&ticker=" + viewRun.ticker + "&date=" + viewRun.date : ""), "_blank"); return; }
+  body.innerHTML = mdToHtml(j.content || "");
+}
+
+async function poll() {
+  clearTimeout(pollTimer);
+  try {
+    let st;
+    try {
+      const r = await fetch("/api/status");
+      st = await r.json();
+    } catch {
+      // ТЗ-299: одиночный сбой опроса — не бейдж, считаем серию
+      pollFails++;
+      if (pollFails >= 2) setErrBadge("poll", "опрос панели не отвечает (" + pollFails + " подряд)");
+      pollTimer = setTimeout(poll, 4000);
+      return;
+    }
+    pollFails = 0;
+    $("hbChip").textContent = "обновлено: " + new Date().toLocaleTimeString("ru-RU");
+    $("hbChip").style.color = "var(--dim)";
+    lastStatus = st;
+    if ($("chatDrawer").classList.contains("open")) renderChatPresence();
+
+  // строка статуса
+  const sl = $("statusLine");
+  if (!st.run) {
+    sl.innerHTML = "Прогонов не было. Заполните форму выше и нажмите «Запустить».";
+  } else {
+    const mins = st.run.finishedAt ? ((st.run.finishedAt - st.run.startedAt) / 60000).toFixed(1) : ((Date.now() - st.run.startedAt) / 60000).toFixed(1);
+    const stateTxt = { running: `<span style="color:var(--amber)">выполняется…</span>`, done: `<span style="color:var(--accent)">завершён</span>`, error: '<span class="err">ошибка</span>', idle: "ожидание" }[st.state];
+    const provTxt = st.run.provider === "kimi"
+      ? '<span style="color:var(--blue)">Kimi API</span> · ' + st.run.providerModels
+      : st.run.provider === "deepseek"
+        ? '<span style="color:#F97316">DeepSeek API</span> · ' + st.run.providerModels
+        : '<span style="color:var(--accent)">локально</span> · ' + st.run.providerModels;
+    let tokTxt = "";
+    if (st.tokens) {
+      const t = st.tokens;
+      tokTxt = ` · <span title="вход: ${t.prompt.toLocaleString("ru-RU")} · выход: ${t.completion.toLocaleString("ru-RU")} (рассуждения: ${t.reasoning.toLocaleString("ru-RU")})">токенов: <b>${t.total.toLocaleString("ru-RU")}</b> (${t.calls} выз.)</span>`;
+    }
+    const resumeTxt = st.resumed ? ' · <span style="color:var(--blue)" title="прогон продолжен с чекпоинта">возобновлено с чекпоинта</span>' : '';
+    if (st.run.runType === "backtest") {
+      const cellsTxt = st.run.cells ? ` · ячеек <b>${st.run.cells.done}/${st.run.cells.total}</b>` : "";
+      sl.innerHTML = `<b>Бэктест ${st.run.ticker}</b> · ${st.run.date} · ${provTxt} · ${stateTxt}${cellsTxt} · ${mins} мин`;
+      $("btProgress").style.display = "";
+      $("btProgress").innerHTML = st.run.cells ? `Прогресс: <b>${st.run.cells.done}</b> из <b>${st.run.cells.total}</b> ячеек (${st.run.cells.total ? Math.round((100 * st.run.cells.done) / st.run.cells.total) : 0}%)` : "Старт…";
+      $("btBox").style.display = "";
+      $("btStdout").textContent = st.stdout || "—";
+      $("stages").style.display = "none";
+      $("graph").style.display = "none";
+    } else {
+      $("btProgress").style.display = "none";
+      $("btBox").style.display = "none";
+      $("stages").style.display = "";
+      $("graph").style.display = "";
+    sl.innerHTML = `<b>${st.run.ticker}</b> · ${st.run.date} · ${provTxt} · ${stateTxt}${resumeTxt} · ${mins} мин` + tokTxt +
+      (st.run.error ? ` · <span class="err">${st.run.error}</span>` : "") +
+      (st.run.exitCode !== null && st.run.exitCode !== 0 && st.run.exitCode !== "unknown" ? ` · код выхода: ${st.run.exitCode}` : "") +
+      (st.htmlReport ? ' · <a class="htmllink" href="/api/report?file=complete_report.html" target="_blank">открыть полный HTML-отчёт ↗</a>' : "");
+    }
+  }
+  if (st.state === "running" && st.stallSec && st.stallSec > 600) {
+    sl.innerHTML += ` · <span style="color:var(--amber)" title="ни событий, ни прогресса. Долгие вызовы deep-модели — норма, но если так висит: остановите и запустите заново — с чекпоинтами продолжится с места">⚠ нет событий ${Math.round(st.stallSec / 60)} мин — похоже на зависание</span>`;
+  }
+  $("startBtn").disabled = st.state === "running";
+  if (st.state === "running" && $("newRunCard").style.display !== "none") dismissNewRunCard();
+  $("stopBtn").style.display = st.state === "running" ? "" : "none";
+  $("pulseLine").style.display = st.state === "running" ? "" : "none";
+
+  // кнопки итогового отчёта
+  $("reportBtns").innerHTML = st.htmlReport
+    ? '<a class="btnlink" href="/api/full-report" target="_blank">Открыть HTML-отчёт ↗</a><a class="btnlink" href="/api/full-report?download=1">Скачать отчёт ↓</a>'
+    : "";
+
+  // тикер/дата прогона — нужны графу, чатам и графику ещё до первого рендера
+  stRunTicker = st.run ? st.run.ticker : null;
+  stRunDate = st.run ? st.run.date : null;
+
+  renderStages(st);
+  renderGraph(st);
+
+  // новый прогон: авто-переключение на график и его загрузка
+  if (st.run && st.run.startedAt && st.run.startedAt !== lastRunStart) {
+    lastRunStart = st.run.startedAt;
+    if (st.state === "running") {
+      document.querySelectorAll(".tab").forEach((x) => x.classList.toggle("on", x.dataset.tab === "chart"));
+      activeTab = "chart";
+      ["report", "chart", "feed", "msglog", "stdout", "history", "performance"].forEach((p) => ($("pane-" + p).style.display = p === "chart" ? "" : "none"));
+      loadChart(stRunTicker);
+    }
+  } else if (stRunTicker && stRunTicker !== chartTicker && (st.state === "running" || st.state === "done")) {
+    loadChart(stRunTicker);
+  }
+
+  // баннеры решений: предлагаем выбор по всем несыгранным прогонам
+  if (Date.now() - lastVerdictLoad > 30000) loadPendingVerdicts();
+  // дуэль на главной — ключевой экран, грузим всегда
+  if (Date.now() - lastDuelLoad > 30000) loadDuel();
+  if (Date.now() - lastTapeLoad > 60000) loadTape();
+
+  // сводка времени агентов (после завершения, из stats.json)
+  if (st.wallTimes && Object.keys(st.wallTimes).length) {
+    const lines = Object.entries(st.wallTimes).map(([k, sec]) => `${AGENT_LABELS[k] || k}: ${(sec / 60).toFixed(1)} мин`);
+    if (st.totalsRounds) lines.push(`раунды дебатов: ${st.totalsRounds.debate} · раунды риска: ${st.totalsRounds.risk}`);
+    $("wallTimesPre").textContent = lines.join("\n");
+    $("wallTimesBox").style.display = "";
+  } else {
+    $("wallTimesBox").style.display = "none";
+  }
+
+  // чип памяти: сверка прошлых решений идёт в начале прогона, параллельно аналитикам
+  const anyAnalystDone = Object.values(st.stages.analysts || {}).some((v) => v === "done");
+  $("memoryChip").style.display = (st.state === "running" && st.run && Date.now() - st.run.startedAt < 180000 && !anyAnalystDone) ? "inline-flex" : "none";
+
+  // файлы отчёта (текущего прогона; при просмотре архива не трогаем)
+  $("archiveBanner").style.display = "none";
+  if (!viewRun) {
+    const files = Object.keys(st.files || {}).filter((f) => f.endsWith(".md"));
+    if (files.length) {
+      renderFileList(files);
+      if (!currentFile || !files.includes(currentFile)) {
+        const ORDER = ["market_report.md", "sentiment_report.md", "news_report.md", "fundamentals_report.md", "investment_plan.md", "trader_investment_plan.md", "final_trade_decision.md"];
+        const sorted = [...files].sort((a, b) => (ORDER.indexOf(a) + 99) - (ORDER.indexOf(b) + 99) || a.localeCompare(b));
+        showFile(sorted[sorted.length - 1]); // автопоказ самой свежей секции
+      }
+    }
+  }
+
+  // логи
+  $("msgLog").textContent = st.msgLog || "Лог появится, когда агенты начнут работать…";
+  $("stdoutLog").textContent = st.stdout || "—";
+
+  // фоновое обновление вкладок, пока открыты
+  if (Date.now() - lastArchiveLoad > 30000) loadArchive();
+  if (activeTab === "feed" && Date.now() - lastFeedLoad > 2500) loadFeed();
+  if (activeTab === "performance" && Date.now() - lastPerfLoad > 30000) loadPerformance();
+
+    pollTimer = setTimeout(poll, st.state === "running" ? 2500 : 5000);
+  } catch (e) {
+    // ТЗ-299: бейдж только со 2-й ошибки подряд (до первого запроса/единичный
+    // сетевой сбой — ложная тревога), детали — по клику на чип
+    pollFails++;
+    if (pollFails >= 2) setErrBadge("poll", String((e && e.message) || e));
+    console.error("poll error:", e);
+  } finally {
+    if (!pollTimer) pollTimer = setTimeout(poll, 4000); // гарантированное перепланирование
+  }
+}
+
+async function pollLlm() {
+  try {
+    const r = await fetch("/api/llm");
+    const j = await r.json();
+    $("llmDot").className = "dot " + (j.online ? "on" : "off");
+    $("llmText").textContent = j.online ? "LM Studio: " + (j.models.find((m) => !m.includes("embed")) || j.models[0] || "online") : "LM Studio офлайн — запустите сервер";
+  } catch {
+    $("llmDot").className = "dot off";
+    $("llmText").textContent = "LM Studio недоступен";
+  }
+}
+
+poll();
+pollLlm();
+loadPendingVerdicts();
+loadDuel();
+loadTape();
+setInterval(pollLlm, 15000);
+// ТЗ-299: клик по чипу статуса — раскрытие деталей последней ошибки
+$("hbChip").addEventListener("click", () => {
+  const pop = $("errPop");
+  if (!lastDataError) return; // до первой ошибки в сессии — клик не активен
+  if (pop.style.display === "none") { renderErrPop(); pop.style.display = "block"; }
+  else pop.style.display = "none";
+});
+
+</script>
+</body>
+</html>
