@@ -20,7 +20,14 @@ PULSE обращается к панели same-origin через прокси �
   `/opt/tradingagents/build/.env`) — движок требует заголовок `x-ta-shared` на
   каждый запрос, без него 403 (fail closed). Без значения в .env compose не
   поднимет стек (`:?` — защита от деплоя без секрета).
-- `patches/server.js` — ПАТЧЕННЫЙ server.js панели (мультитенантность, Задача 1б).
+- `patches/server.js` — ПАТЧЕННЫЙ server.js панели (мультитенантность, Задача 1б;
+  ТЗ-298: форс-провайдер deepseek в launchRun/launchBacktest/чате, обмен Finam
+  secret→JWT с кэшем 15 мин и re-mint на 401; ТЗ-299: лог [TA-DATA] причин и
+  502 {error,detail,source} в /api/chart).
+- `patches/index.html` — ПАТЧЕННЫЙ index.html панели (ТЗ-298: селектор LLM
+  удалён, провайдер зашит в тела POST; ТЗ-299: бейдж ошибки с деталями/повтором).
+  Копировать поверх `panel/public/index.html` при обновлении движка из архива,
+  как server.js — иначе правки слетят.
   Докопируется в образ поверх архивного. См. `patches/README.md`.
 - `patches/README.md` — список отличий патча (для будущих обновлений движка).
 

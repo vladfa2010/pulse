@@ -476,39 +476,8 @@
       </details>
     </div>
     <div><label>Модель</label>
-      <div class="checks" style="flex-direction:column; align-items:flex-start; gap:8px;">
-        <label><input type="radio" name="provider" value="local" checked> Локально · LM Studio <span class="dim">(qwen3.8-27b-mlx, бесплатно, медленно)</span></label>
-        <label><input type="radio" name="provider" value="kimi"> Kimi API <span class="dim">(платно, ~10–20 мин)</span></label>
-        <label><input type="radio" name="provider" value="deepseek"> DeepSeek API <span class="dim">(платно, thinking по умолчанию)</span></label>
-        <span id="dsKeyWrap" style="display:none; margin-left:22px; flex-direction:column; gap:8px; align-items:flex-start;">
-          <span>
-            <input type="password" id="dsKey" placeholder="sk-… DeepSeek API ключ" style="width:260px;">
-            <span id="dsKeyState" class="dim" style="font-size:12px;"></span>
-          </span>
-          <span>
-            <select id="dsModel" style="width:430px;">
-              <option value="pro_flash" selected>deepseek-v4-pro (deep) + deepseek-flash (quick) — рекомендуется</option>
-              <option value="flash">deepseek-flash — оба яруса (быстро и дёшево)</option>
-              <option value="pro">deepseek-v4-pro — оба яруса (максимум качества)</option>
-            </select>
-          </span>
-        </span>
-        <span id="kimiKeyWrap" style="display:none; margin-left:22px; flex-direction:column; gap:8px; align-items:flex-start;">
-          <span>
-            <input type="password" id="kimiKey" placeholder="sk-… Moonshot API ключ" style="width:260px;">
-            <span id="kimiKeyState" class="dim" style="font-size:12px;"></span>
-          </span>
-          <span>
-            <select id="kimiModel" style="width:430px;">
-              <option value="k3_k26" selected>kimi-k3 (deep) + kimi-k2.6 (quick) — рекомендуется</option>
-              <option value="k31pro">kimi-k3.1-pro — оба яруса (новый флагман, 1M контекст)</option>
-              <option value="k31hs">kimi-k3.1-pro-highspeed — оба яруса (быстрее в 2–3×)</option>
-              <option value="k3">kimi-k3 — оба яруса</option>
-              <option value="k26">kimi-k2.6 — оба яруса (дешевле/быстрее)</option>
-            </select>
-          </span>
-        </span>
-      </div>
+      <!-- ТЗ-298: провайдер LLM форсируется сервером (всегда DeepSeek), юзер не выбирает -->
+      <div class="dim" style="font-size:12.5px; padding:4px 0;">DeepSeek API — deepseek-v4-pro (аналитика) + deepseek-flash (быстрые ярусы), задано сервером</div>
     </div>
     <div style="display:flex; gap:10px;">
       <button type="submit" id="startBtn">Запросить анализ</button>
@@ -610,10 +579,7 @@
   </div>
   <div style="padding:8px 16px; border-bottom:1px solid var(--stroke); display:flex; gap:6px; align-items:center;">
     <span id="chatPresence" style="font-size:11.5px; white-space:nowrap; min-width:120px;"></span>
-    <button id="chatProvLocal" class="provBtn" onclick="setChatProv('local')">Локально</button>
-    <button id="chatProvKimi" class="provBtn" onclick="setChatProv('kimi')">Kimi API</button>
-    <button id="chatProvDs" class="provBtn" onclick="setChatProv('deepseek')">DeepSeek</button>
-    <span style="font-size:11px; color:var(--dim); margin-left:auto;">провайдер допроса</span>
+    <span style="font-size:11px; color:var(--dim); margin-left:auto;">провайдер — DeepSeek (сервер)</span>
   </div>
   <div id="chatMeta" style="padding:5px 16px; font-size:11px; color:var(--dim); border-bottom:1px solid var(--stroke); display:none;"></div>
   <div class="dbody" id="chatBody"></div>
@@ -788,8 +754,7 @@ function showNewRunCard(symbol) {
   const sym = symbol.toUpperCase();
   const card = $("newRunCard");
   const analysts = [...document.querySelectorAll('input[name=analyst]:checked')].map((x) => x.value);
-  const pvNow = (document.querySelector('input[name=provider]:checked') || {}).value;
-  const prov = pvNow === "kimi" ? "Kimi API" : pvNow === "deepseek" ? "DeepSeek API" : "Локально · LM Studio";
+  const prov = "DeepSeek API (сервер)"; // ТЗ-298: провайдер форсируется сервером
   const running = $("startBtn").disabled;
   const noAnalysts = !analysts.length;
   card.innerHTML = `
@@ -1046,8 +1011,7 @@ function openChat(agentKey, ticker, date) {
   sel.innerHTML = CHAT_AGENTS.map(([k, n]) => `<option value="${k}"${k === agentKey ? " selected" : ""}>${n}</option>`).join("");
   $("chatBody").innerHTML = "";
   $("chatMeta").style.display = "none";
-  syncChatProv();
-  addChatMsg("sys", `Допрос агента · ${ticker} · ${date}. Модель — как в форме запуска.`);
+  addChatMsg("sys", `Допрос агента · ${ticker} · ${date}. Модель — DeepSeek, задана сервером.`);
   preloadAgentReport(agentKey, ticker, date);
   loadChatHistory(agentKey, ticker, date);
   renderChatChips(ticker);
@@ -1056,19 +1020,7 @@ function openChat(agentKey, ticker, date) {
   $("chatInput").focus();
 }
 
-/** Переключатель провайдера допроса — единый источник правды: радио формы запуска. */
-function setChatProv(p) {
-  const radio = document.querySelector(`input[name=provider][value="${p}"]`);
-  if (radio) radio.checked = true;
-  syncChatProv();
-}
-function syncChatProv() {
-  const cur = (document.querySelector('input[name=provider]:checked') || {}).value || "local";
-  $("chatProvLocal").classList.toggle("on", cur === "local");
-  $("chatProvKimi").classList.toggle("on", cur === "kimi");
-  $("chatProvDs").classList.toggle("on", cur === "deepseek");
-}
-
+/** ТЗ-298: переключатель провайдера удалён — допрос всегда через DeepSeek (сервер). */
 function closeChat() { $("chatDrawer").classList.remove("open"); }
 
 /** Скролл drawer'а не должен улетать на страницу под ним (scroll chaining). */
@@ -1122,9 +1074,7 @@ async function sendChat() {
       body: JSON.stringify({
         ticker: chatState.ticker, date: chatState.date, agent: chatState.agent,
         messages: chatState.messages,
-        provider: document.querySelector('input[name=provider]:checked').value,
-        apiKey: $("kimiKey").value.trim(), kimiPreset: $("kimiModel").value,
-        dsKey: $("dsKey").value.trim(),
+        provider: "deepseek",
       }),
     });
     const j = await r.json();
@@ -1608,13 +1558,6 @@ $("btEnd").value = new Date().toLocaleDateString("sv-SE");
 $("pfCash").value = localStorage.getItem("pfCash") || "";
 $("pfPositions").value = localStorage.getItem("pfPositions") || "";
 
-// переключение провайдера + состояние ключа Kimi
-document.querySelectorAll('input[name=provider]').forEach((r) => r.addEventListener("change", () => {
-  const pv = document.querySelector('input[name=provider]:checked').value;
-  $("kimiKeyWrap").style.display = pv === "kimi" ? "inline-flex" : "none";
-  $("dsKeyWrap").style.display = pv === "deepseek" ? "inline-flex" : "none";
-  if ($("chatProvLocal")) syncChatProv();
-}));
 $("finamToken").addEventListener("change", async () => {
   await fetch("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ finamToken: $("finamToken").value.trim() }) });
   $("finamTokenState").textContent = $("finamToken").value.trim() ? "токен сохранён" : "токен удалён";
@@ -1624,8 +1567,6 @@ syncDept();
   try {
     const r = await fetch("/api/settings");
     const j = await r.json();
-    if (j.hasKimiKey) $("kimiKeyState").textContent = "ключ сохранён (…" + (j.kimiKeyTail || "") + ")";
-    if (j.hasDeepseekKey) $("dsKeyState").textContent = "ключ сохранён (…" + (j.deepseekKeyTail || "") + ")";
     if (j.hasFinamToken) $("finamTokenState").textContent = "токен сохранён (…" + (j.finamTokenTail || "") + ")";
   } catch {}
 })();
@@ -1675,11 +1616,8 @@ $("runForm").addEventListener("submit", async (e) => {
     analysts,
     debateRounds: parseInt($("debate").value, 10),
     riskRounds: parseInt($("risk").value, 10),
-    provider: document.querySelector('input[name=provider]:checked').value,
-    apiKey: $("kimiKey").value.trim(),
-    kimiPreset: $("kimiModel").value,
-    dsKey: $("dsKey").value.trim(),
-    dsPreset: $("dsModel").value,
+    provider: "deepseek",
+    dsPreset: "pro_flash",
     checkpoint: $("checkpoint").checked,
     portfolio: parsePortfolioForm(),
   };
@@ -1700,11 +1638,8 @@ $("btForm").addEventListener("submit", async (e) => {
     end: $("btEnd").value,
     every: parseInt($("btEvery").value, 10),
     analysts: [...document.querySelectorAll('input[name=analyst]:checked')].map((c) => c.value),
-    provider: document.querySelector('input[name=provider]:checked').value,
-    apiKey: $("kimiKey").value.trim(),
-    kimiPreset: $("kimiModel").value,
-    dsKey: $("dsKey").value.trim(),
-    dsPreset: $("dsModel").value,
+    provider: "deepseek",
+    dsPreset: "pro_flash",
   };
   const r = await fetch("/api/backtest", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   const j = await r.json();

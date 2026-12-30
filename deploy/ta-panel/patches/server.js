@@ -556,7 +556,9 @@ function validateBacktest(params) {
 }
 
 function launchBacktest(ctx, params, list) {
-  const provKey = PROVIDERS[params.provider] ? params.provider : "local";
+  // ТЗ-298: LLM-провайдер — всегда DeepSeek (решение владельца 2026-12-30),
+  // задаётся сервером; params.provider/kimiPreset игнорируются.
+  const provKey = "deepseek";
   const p = providerEnvFor(provKey, params.kimiPreset, params.dsPreset);
   if (p.error) return { error: p.error };
 
@@ -661,7 +663,9 @@ function validateRun(params) {
 }
 
 function launchRun(ctx, params, chosen) {
-  const provKey = PROVIDERS[params.provider] ? params.provider : "local";
+  // ТЗ-298: провайдер форсируется сервером — всегда deepseek (дефолт UI «local»
+  // обречён на проде: LM Studio нет; выбор юзера игнорируем).
+  const provKey = "deepseek";
   const p = providerEnvFor(provKey, params.kimiPreset, params.dsPreset);
   if (p.error) return { error: p.error };
 
@@ -751,15 +755,64 @@ function moexTicker(input) {
   return null;
 }
 function finamSymbol(ticker) { return moexTicker(ticker) + "@MISX"; }
-function finamRequest(path) {
-  const cfg = loadPanelConfig();
-  const token = (cfg.finamToken || "").trim();
-  if (!token) return Promise.resolve({ error: "нет токена Finam — введите его в поле российского департамента" });
+/** ТЗ-298: обмен secret→JWT и кэш (как finamAuth.ts бэкенда, в миниатюре).
+ *  finamToken в panel_config.json может быть secret (не начинается с eyJ) —
+ *  Finam Trade API ждёт JWT; меняем сами, кэш 15 мин. */
+let finamJwtCache = { token: "", at: 0 };
+function finamSession(secret) {
   return new Promise((resolve) => {
-    const rq = https.request({ hostname: "api.finam.ru", path, headers: { "Authorization": token, "User-Agent": "tradingagents-panel" }, timeout: 15000 }, (rs) => {
+    const body = JSON.stringify({ secret });
+    const rq = https.request({ hostname: "api.finam.ru", path: "/v1/sessions", method: "POST", headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body), "User-Agent": "tradingagents-panel" }, timeout: 15000 }, (rs) => {
       let b = "";
       rs.on("data", (c) => (b += c));
       rs.on("end", () => {
+        if (rs.statusCode !== 200) return resolve({ error: "Finam sessions HTTP " + rs.statusCode });
+        try {
+          const j = JSON.parse(b);
+          resolve(j.token ? { token: j.token } : { error: "Finam /v1/sessions не вернул token" });
+        } catch { resolve({ error: "неразборчивый ответ Finam sessions" }); }
+      });
+    });
+    rq.on("timeout", () => { rq.destroy(); resolve({ error: "таймаут Finam sessions" }); });
+    rq.on("error", (e) => resolve({ error: "сбой связи с Finam: " + e.message }));
+    rq.end(body);
+  });
+}
+async function finamJwt() {
+  const cfg = loadPanelConfig();
+  const tok = (cfg.finamToken || "").trim();
+  if (!tok) return { error: "нет токена Finam — задайте finamToken в panel_config.json" };
+  if (tok.startsWith("eyJ")) return { jwt: tok }; // уже JWT
+  if (finamJwtCache.token && Date.now() - finamJwtCache.at < 15 * 60 * 1000) return { jwt: finamJwtCache.token };
+  const s = await finamSession(tok);
+  if (s.error) return { error: s.error };
+  finamJwtCache = { token: s.token, at: Date.now() };
+  return { jwt: s.token };
+}
+async function finamRequest(path) {
+  const jr = await finamJwt();
+  if (jr.error) return { error: jr.error };
+  return finamRequestWithJwt(path, jr.jwt, true);
+}
+function finamRequestWithJwt(path, jwt, canReauth) {
+  return new Promise((resolve) => {
+    const rq = https.request({ hostname: "api.finam.ru", path, headers: { "Authorization": jwt, "User-Agent": "tradingagents-panel" }, timeout: 15000 }, (rs) => {
+      let b = "";
+      rs.on("data", (c) => (b += c));
+      rs.on("end", async () => {
+        // ТЗ-298: re-mint при 401 / 500{code:2} — один retry (прецедент isAuthError)
+        let authFailCode = 0;
+        if (rs.statusCode === 401) authFailCode = 401;
+        else if (rs.statusCode === 500) { try { if (JSON.parse(b).code === 2) authFailCode = 500; } catch {} }
+        if (authFailCode) {
+          console.error("[TA-DATA] finam auth failed:", authFailCode, "— re-mint JWT");
+          if (canReauth) {
+            finamJwtCache = { token: "", at: 0 };
+            const again = await finamJwt();
+            if (!again.error) return resolve(finamRequestWithJwt(path, again.jwt, false));
+          }
+          return resolve({ error: "авторизация Finam не пройдена (JWT отклонён, обмен secret не помог)" });
+        }
         // ТЗ-299: HTTP≠200 — логируем код (тело не логируем)
         if (rs.statusCode !== 200) {
           console.error("[TA-DATA] finam http failed:", rs.statusCode, path.split("?")[0]);
@@ -1368,11 +1421,14 @@ const server = http.createServer(async (req, res) => {
           model = "deepseek-flash";
           personaCap = 80000; // контекст 1M — персона целиком
         } else {
-          endpoint = "http://localhost:1234/v1";
-          apiKey = "lm-studio";
-          const loaded = await lmsModels();
-          model = loaded[0] || "qwen3.8-27b-mlx"; // реально загруженная модель, а не прошлогодний id
-          personaCap = 24000; // контекст LM Studio 28672 ток. — защита от переполнения
+          // ТЗ-298: дефолт/чужой provider → DeepSeek (LM Studio на проде нет;
+          // ветка local остаётся в PROVIDERS для отладки, но из ручек недостижима).
+          const cfgD = loadPanelConfig();
+          apiKey = (cfgD.deepseekApiKey || "").trim();
+          if (!apiKey) return json(res, 400, { error: "нет ключа DeepSeek" });
+          endpoint = "https://api.deepseek.com";
+          model = "deepseek-flash";
+          personaCap = 64000; // контекст 128K — с запасом под персону
         }
         const messages = [{ role: "system", content: CHAT_PREAMBLE + "\n\n=== ОРИГИНАЛЬНЫЕ ИНСТРУКЦИИ И МАТЕРИАЛЫ ===\n\n" + personaText.slice(0, personaCap) }];
         for (const m of (params.messages || []).slice(-12)) {
