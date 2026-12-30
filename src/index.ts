@@ -5788,6 +5788,7 @@ END $$`,
               `SELECT application_name, state, now() - query_start AS age, left(query, 120) AS q
                FROM pg_stat_activity
                WHERE datname = current_database() AND state <> 'idle'
+                 AND pid <> pg_backend_pid() -- свой снимок не показываем (ревью: самонаблюдение)
                ORDER BY query_start LIMIT 5`,
             ),
           );

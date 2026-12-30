@@ -46,5 +46,8 @@ export const RUBRIC_BLACKLIST = [
 
 /** Верификатор: критерий совпадения — факт-событие, а не тема */
 export const VERIFIER_MODEL_TEMPERATURE = 0.6;
-export const VERIFIER_TIMEOUT_MS = 60_000;
+// 45 с (не 60): LLM-вызов verifyPair идёт внутри транзакции withNewsLock, а
+// пулы имеют idle_in_transaction_session_timeout=60с — равный таймаут дал бы
+// гонку PG vs драйвер на границе минуты (PG рвал бы соединение впустую).
+export const VERIFIER_TIMEOUT_MS = 45_000;
 export const VERIFIER_MAX_TOKENS = 512;
