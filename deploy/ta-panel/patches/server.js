@@ -765,7 +765,7 @@ function finamRequest(path) {
           console.error("[TA-DATA] finam http failed:", rs.statusCode, path.split("?")[0]);
           return resolve({ error: "Finam HTTP " + rs.statusCode });
         }
-        try { resolve(JSON.parse(b)); } catch { resolve({ error: "неразборчивый ответ Finam: " + b.slice(0, 120) }); }
+        try { resolve(JSON.parse(b)); } catch { resolve({ error: "неразборчивый ответ Finam (HTTP 200, не JSON)" }); }
       });
     });
     rq.on("timeout", () => { rq.destroy(); console.error("[TA-DATA] finam request failed:", path.split("?")[0], "timeout"); resolve({ error: "таймаут Finam" }); });

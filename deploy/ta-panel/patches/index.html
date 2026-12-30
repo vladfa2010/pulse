@@ -1330,6 +1330,7 @@ async function loadChart(ticker) {
 
 async function loadChartInner(ticker) {
   chartTicker = ticker;
+  lastDataError = null; // ТЗ-299 ревью: успех гасит старую ошибку (попап не показывает пережитки)
   let data;
   try {
     const r = await fetch("/api/chart?ticker=" + encodeURIComponent(ticker) + "&dept=" + dept);
@@ -1542,7 +1543,12 @@ function renderFeed() {
 }
 
 function escapeHtml(s) {
-  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  // ТЗ-299 ревью: кавычки и backslash обязательны — значение попадает в
+  // inline-атрибуты (onclick="loadChart('<ticker>')"), без них выход из
+  // атрибута и исполнение произвольного JS (self-XSS через поле тикера).
+  return String(s)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;").replace(/\\/g, "&#92;");
 }
 
 $("archiveClose").addEventListener("click", (e) => { e.preventDefault(); closeArchiveView(); });
