@@ -48,6 +48,15 @@ export function getPoolContext(): 'web' | 'bg' {
   return store && store.pool === 'web' ? 'web' : 'bg';
 }
 
+/**
+ * Выполнить fn строго в web-контексте — даже из фонового (bg) потока.
+ * Зеркало runInBg: нужно, когда bg-пул перегружен/болен, а запрос лёгкий
+ * и важный (например, снимок pg_stat_activity для алерта watchdog, ТЗ-289/296-й пакет).
+ */
+export function runInWeb<T>(fn: () => Promise<T>): Promise<T> {
+  return als.run({ pool: 'web' }, fn);
+}
+
 /** Тестовый хук: сам ALS-инстанс (единый на процесс, разделяется при re-require db.ts). */
 export function _getAlsForTests(): AsyncLocalStorage<DbPoolContext> {
   return als;

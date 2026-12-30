@@ -150,6 +150,9 @@ if (USE_SQLITE) {
     ...baseConfig,
     max: webMax,
     statement_timeout: 30000,
+    // ТЗ-289-пакет: страховка от утёкших транзакций — statement_timeout их не
+    // убивает; 60 с idle в транзакции → принудительный rollback коннекта.
+    idle_in_transaction_session_timeout: 60000,
     idleTimeoutMillis: 60000,
     connectionTimeoutMillis: 5000,
     keepAlive: true,
@@ -160,6 +163,7 @@ if (USE_SQLITE) {
     ...baseConfig,
     max: bgMax,
     statement_timeout: 30000,
+    idle_in_transaction_session_timeout: 60000,
     idleTimeoutMillis: 60000,
     connectionTimeoutMillis: 10000,
     keepAlive: true,
@@ -228,6 +232,7 @@ if (USE_SQLITE) {
       ...opinionsConfig,
       max: OPINIONS_MAX,
       statement_timeout: 30000,
+      idle_in_transaction_session_timeout: 60000,
       idleTimeoutMillis: 60000,
       connectionTimeoutMillis: 10000,
       keepAlive: true,

@@ -20,7 +20,7 @@ import cors from 'cors';
 import crypto from 'crypto';
 import axios from 'axios';
 import { query, pool, getPoolMetrics, oquery } from './config/db';  // ← query + pool (transactions) + poolMetrics (ТЗ-289) + oquery (ТЗ-294: контур «Мнения», БД pulse_opinions)
-import { webPoolMiddleware, runInBg } from './config/db-pool-context';  // ТЗ-289: ALS-маршрутизация web/bg пулов
+import { webPoolMiddleware, runInBg, runInWeb } from './config/db-pool-context';  // ТЗ-289: ALS-маршрутизация web/bg пулов; runInWeb — принудительный web-пул (снимок pg_stat_activity для алерта watchdog)
 import { setCachedPopularTags, popularTagsCached } from './utils/tagCache';
 import { computePopularTags } from './services/popularTags';
 import { adminCached, adminCacheInvalidate } from './utils/adminCache';
@@ -5777,9 +5777,33 @@ END $$`,
   startPoolWatchdog({
     getPoolMetrics,
     isShuttingDown: () => shuttingDown,
-    onAlert: (message) => {
+    onAlert: async (message) => {
       try {
-        notifyAdminsSystemAlert(message).catch(() => {});
+        // Снимок активных запросов в момент алерта — через web-пул (bg может
+        // быть сам забит; снимок лёгкий). Идентификация виновника без SSH.
+        let extra = '';
+        try {
+          const snap = await runInWeb(() =>
+            query(
+              `SELECT application_name, state, now() - query_start AS age, left(query, 120) AS q
+               FROM pg_stat_activity
+               WHERE datname = current_database() AND state <> 'idle'
+               ORDER BY query_start LIMIT 5`,
+            ),
+          );
+          if (snap.rows.length) {
+            extra =
+              '\n\nАктивные запросы в момент алерта (топ-5 по давности):\n' +
+              snap.rows
+                .map((x: any) => `${x.application_name || '?'} [${x.state}] ${x.age} :: ${x.q}`)
+                .join('\n');
+          } else {
+            extra = '\n\npg_stat_activity: активных запросов нет (ожидание — не запросы, смотреть accept/сеть).';
+          }
+        } catch (e: any) {
+          extra = `\n\n(снимок pg_stat_activity недоступен: ${String(e?.message || e).slice(0, 120)})`;
+        }
+        notifyAdminsSystemAlert(message + extra).catch(() => {});
       } catch {
         // алерт — best effort
       }

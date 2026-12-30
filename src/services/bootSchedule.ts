@@ -481,7 +481,7 @@ export function scheduleBootReport(opts: {
  */
 export function startPoolWatchdog(opts: {
   getPoolMetrics: () => BootReportPoolEntry[];
-  onAlert: (message: string) => void;
+  onAlert: (message: string) => void | Promise<void>;
   isShuttingDown?: () => boolean;
   sustainMs?: number;
   alertThrottleMs?: number;
@@ -525,7 +525,8 @@ export function startPoolWatchdog(opts: {
         .map((p) => `${p.name}: waiting=${p.waitingCount} total=${p.totalCount}/${p.max} acquireTimeouts=${p.acquireTimeouts}`)
         .join('; ');
       try {
-        opts.onAlert(`[PULSE] Пулы БД не отдают соединения ≥${Math.round(sustainMs / 1000)}с: ${detail}. Юзеры могут видеть ошибки/висение.`);
+        // onAlert может быть асинхронным (снимок pg_stat_activity) — не роняем тик
+        Promise.resolve(opts.onAlert(`[PULSE] Пулы БД не отдают соединения ≥${Math.round(sustainMs / 1000)}с: ${detail}. Юзеры могут видеть ошибки/висение.`)).catch(() => {});
       } catch {
         // алерт не должен ронять диспетчер
       }
