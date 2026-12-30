@@ -754,6 +754,17 @@ function moexTicker(input) {
   if (/^[A-Z0-9]{2,6}$/.test(q)) return q; // латинский тикер MOEX
   return null;
 }
+let finamAssetsCache = { at: 0, assets: [] };
+async function finamAssetsCached() {
+  if (finamAssetsCache.assets.length && Date.now() - finamAssetsCache.at < 24 * 3600 * 1000) {
+    return { assets: finamAssetsCache.assets };
+  }
+  const j = await finamRequest("/v1/assets");
+  if (j.error) return { error: j.error };
+  const assets = j.assets || [];
+  if (assets.length) finamAssetsCache = { at: Date.now(), assets };
+  return { assets };
+}
 function finamSymbol(ticker) { return moexTicker(ticker) + "@MISX"; }
 /** ТЗ-298: обмен secret→JWT и кэш (как finamAuth.ts бэкенда, в миниатюре).
  *  finamToken в panel_config.json может быть secret (не начинается с eyJ) —
@@ -1536,7 +1547,29 @@ const server = http.createServer(async (req, res) => {
 
   if (route === "/api/suggest" && req.method === "GET") {
     if (u.searchParams.get("dept") === "ru") {
-      const q = (u.searchParams.get("q") || "").trim().toUpperCase();
+      // ТЗ-298 доп.: живой справочник Finam /v1/assets (кэш 24 ч, как в бэкенде),
+      // а не только статичные FINAM_ALIASES.
+      const qRaw = (u.searchParams.get("q") || "").trim();
+      const q = qRaw.toUpperCase();
+      const qRu = qRaw.toLowerCase();
+      const assets = await finamAssetsCached();
+      if (!assets.error) {
+        const starts = [], contains = [], named = [];
+        for (const a of assets.assets) {
+          if (a.is_archived) continue;
+          const t = String(a.ticker || a.code || "").toUpperCase();
+          const nm = String(a.name || "").toLowerCase();
+          if (!t) continue;
+          if (t.startsWith(q)) starts.push(a);
+          else if (t.includes(q)) contains.push(a);
+          else if (qRu.length >= 3 && nm.includes(qRu)) named.push(a);
+          if (starts.length >= 8) break;
+        }
+        const quotes = [...starts, ...contains, ...named].slice(0, 8)
+          .map((a) => ({ symbol: String(a.ticker || a.code).toUpperCase() + ".ME", name: String(a.name || ""), exch: "MOEX" }));
+        return json(res, 200, { quotes });
+      }
+      // фолбэк при недоступности справочника — статичные алиасы
       const out = [];
       for (const [alias, tic] of Object.entries(FINAM_ALIASES)) {
         if (q && alias.includes(q) && !out.some((x) => x.symbol === tic + ".ME")) out.push({ symbol: tic + ".ME", name: alias, exch: "MOEX" });
