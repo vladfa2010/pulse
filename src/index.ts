@@ -98,6 +98,7 @@ import { startTagFactoryBackfillFlush } from './services/tagFactory'; // TZ-288:
 import { startTgIngestCron } from './services/tgRssFetcher'; // ТЗ-184: инжест TG-каналов через RSS каждые 5 мин (эпик ТЗ-182, этап 1)
 import { startTgClassifyCron } from './services/tgPostProcessor'; // ТЗ-185: LLM-классификация TG-постов каждые 5 мин (эпик ТЗ-182, этап 2)
 import { startOpinionClassifyCron } from './services/opinionPostProcessor'; // ТЗ-185→«Мнения»: LLM-классификация постов контура «Мнения» каждые 5 мин (эпик ТЗ-182, этап 3)
+import { startFinamMonitorCron } from './services/market/finamMonitor'; // ТЗ-296: фоновый мониторинг ключа Finam */5 мин, первый тик +10 мин
 import { startHubDailySummaryCron } from './services/hubDailySummary'; // ТЗ-188: саммари дня ленты экспертов 21:00 МСК (boot-сдвиг не нужен — первый тик ближайшие 21:00)
 import { startOpinionIngestCron } from './services/opinionRssFetcher'; // ТЗ-294: инжест каналов «Мнения» каждые 5 мин, БД pulse_opinions (эпик ТЗ-182, этап 2)
 import { startMcpCounterFlush } from './mcp/counters'; // ТЗ-185 Задача 1: requests_count, flush раз в минуту
@@ -5938,6 +5939,7 @@ END $$`,
       startOpinionIngestCron({ isShuttingDown: () => shuttingDown }); // ТЗ-294: инжест каналов «Мнения» */5 мин, первый тик +14 мин (офсет свободен)
       startTgClassifyCron({ isShuttingDown: () => shuttingDown }); // ТЗ-185: классификация TG-постов */5 мин, первый тик +8 мин (офсет свободен), boot-grace батч 10
       startOpinionClassifyCron({ isShuttingDown: () => shuttingDown }); // ТЗ-185→«Мнения»: классификация постов «Мнений» */5 мин, первый тик +9 мин (офсет свободен), boot-grace батч 10
+      startFinamMonitorCron({ isShuttingDown: () => shuttingDown }); // ТЗ-296: мониторинг ключа Finam */5 мин, первый тик +10 мин (офсет свободен)
       startHubDailySummaryCron({ isShuttingDown: () => shuttingDown }); // ТЗ-188: саммари дня 21:00 Europe/Moscow (tz обязательна), лок + cron_log
     }
 

@@ -23,6 +23,7 @@ import {
 } from '../services/market/marketRouter';
 import * as finamMarketAdapter from '../services/market/finamMarketAdapter';
 import { hasFinamKey, isInMaintenanceWindow } from '../services/market/finamAuth';
+import { getFinamMonitorState } from '../services/market/finamMonitor'; // ТЗ-296: статус фонового мониторинга ключа
 import { formatMskLocal } from '../services/market/utils';
 import { MIC_TIMEZONE, getTimezoneWarnings } from '../services/market/exchangeTimezones';
 import { sendMarketError } from '../services/market/sendMarketError';
@@ -154,7 +155,13 @@ router.get('/providers/status', adminMiddleware, async (_req, res) => {
       : await probe(() => finamMarketAdapter.getCurrentPrice('SBER', 'MOEX'))
     : { ok: false, ms: 0, error: 'FINAM_MARKET_SECRET not set' };
 
-  res.json({ checkedAt: new Date().toISOString(), finam });
+  // ТЗ-296: статус фонового монитора ключа. Формат checkedAt/finam не меняем
+  // (финт FinamStatusBadge их читает); монитор ещё ни разу не проверялся
+  // (lastCheckAt === null) → monitor: null, фронт покажет «мониторинг не запущен».
+  const monitorState = getFinamMonitorState();
+  const monitor = monitorState.lastCheckAt === null ? null : monitorState;
+
+  res.json({ checkedAt: new Date().toISOString(), finam, monitor });
 });
 
 router.get('/test', adminMiddleware, async (req, res) => {
