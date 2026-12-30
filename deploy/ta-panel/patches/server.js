@@ -829,7 +829,14 @@ function finamRequestWithJwt(path, jwt, canReauth) {
 /** Дневные свечи с Finam: bars таймфрейм DAY. */
 async function fetchFinamCandles(ticker) {
   const sym = finamSymbol(ticker);
-  const j = await finamRequest(`/v1/instruments/${encodeURIComponent(sym)}/bars?timeframe=DAY`);
+  // Формат как в бэкенде (finamMarketAdapter): TIME_FRAME_D + обязательный
+  // интервал — без него Finam отвечает 400.
+  const to = new Date();
+  const from = new Date(to.getTime() - 366 * 24 * 3600 * 1000);
+  const qs = "timeframe=TIME_FRAME_D"
+    + "&interval.start_time=" + encodeURIComponent(from.toISOString())
+    + "&interval.end_time=" + encodeURIComponent(to.toISOString());
+  const j = await finamRequest(`/v1/instruments/${encodeURIComponent(sym)}/bars?${qs}`);
   if (j.error) return { error: j.error };
   const bars = j.bars || [];
   const candles = bars.map((b) => ({
