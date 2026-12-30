@@ -248,6 +248,16 @@ R=$(curl -sS "${BASE_URL}/api/hub/summary-daily" "${hdr_user[@]}")
 D_GOT=$(echo "$R" | J "d.get('date','')")
 [ "$D_GOT" = "$TODAY" ] && pass "без date → саммари за сегодня (date честная)" || fail "date: $D_GOT (ожидалось $TODAY)"
 # fallback: удаляем сегодняшнее, сидим вчерашнее маркером, GET → вчера с честным date
+# Снапшот сегодняшнего саммари: восстановим ПОСЛЕ уборки (иначе в строке
+# остаются probe-темы — реальный инцидент 2026-12-29).
+SUM_SNAP=/tmp/probe_tz188_summary_snap.txt
+SUM_EXISTED=$(psql_main "SELECT count(*) FROM hub_daily_summary WHERE date='$TODAY'")
+{
+  psql_main "SELECT payload::text FROM hub_daily_summary WHERE date='$TODAY'"
+  psql_main "SELECT posts_count FROM hub_daily_summary WHERE date='$TODAY'"
+  psql_main "SELECT model FROM hub_daily_summary WHERE date='$TODAY'"
+  psql_main "SELECT created_at::text FROM hub_daily_summary WHERE date='$TODAY'"
+} > "$SUM_SNAP" 2>/dev/null || true
 psql_main "DELETE FROM hub_daily_summary WHERE date='$TODAY'" >/dev/null
 psql_main "INSERT INTO hub_daily_summary (date, payload, posts_count, model)
   VALUES ('$YESTERDAY', '{\"topics\":[],\"sentiment_split\":{\"positive\":0,\"neutral\":1,\"negative\":0},\"focus_today\":\"probe fallback\",\"forecasts_mentioned\":[],\"truncated_count\":0}', 1, 'probe')
@@ -255,8 +265,7 @@ psql_main "INSERT INTO hub_daily_summary (date, payload, posts_count, model)
 R2=$(curl -sS "${BASE_URL}/api/hub/summary-daily" "${hdr_user[@]}")
 D2=$(echo "$R2" | J "d.get('date','')")
 [ "$D2" = "$YESTERDAY" ] && pass "сегодня нет → 200 с вчерашней датой (честное поле date)" || fail "fallback date: $D2"
-# возвращаем сегодняшнее rebuild'ом для консистентности (не критично)
-curl -sS -o /dev/null -X POST "${BASE_URL}/api/admin/hub/summary-daily/rebuild" "${hdr_admin[@]}"
+# (сегодняшнее саммари восстанавливаем после уборки — см. блок ниже)
 
 # ─── Регрессия: cron_log tg_ingest / tg_classify / opinion_classify ─────────
 # После рестарта первые тики — на +17…+19 мин (quiet 10 + офсет), probe может
@@ -295,6 +304,25 @@ LEFT_MAIN=$(psql_main "SELECT (SELECT count(*) FROM users WHERE id='$TMP_UID') +
 [ "$LEFT_SUM" = "0" ] && pass "probe-саммари удалены (чужие строки не тронуты)" || fail "остаток probe-саммари: $LEFT_SUM"
 [ "$LEFT_OP" = "0" ] && pass "probe-канал/посты/анализ (pulse_opinions) удалены" || fail "остаток в pulse_opinions: $LEFT_OP"
 [ "$LEFT_MAIN" = "0" ] && pass "временный юзер удалён" || fail "остаток в основной БД: $LEFT_MAIN"
+
+# Восстанавливаем саммари за сегодня как было ДО probe (снапшот выше):
+# rebuild вместо восстановления оставлял в строке probe-темы (инцидент 2026-12-29).
+if [ "$SUM_EXISTED" = "1" ]; then
+  PAYLOAD=$(sed -n '1p' "$SUM_SNAP" | sed "s/'/''/g")
+  PC=$(sed -n '2p' "$SUM_SNAP")
+  MODEL=$(sed -n '3p' "$SUM_SNAP" | sed "s/'/''/g")
+  CREATED=$(sed -n '4p' "$SUM_SNAP")
+  psql_main "INSERT INTO hub_daily_summary (date, payload, posts_count, model, created_at)
+    VALUES ('$TODAY', '$PAYLOAD', $PC, '$MODEL', '$CREATED')
+    ON CONFLICT (date) DO UPDATE SET payload = EXCLUDED.payload, posts_count = EXCLUDED.posts_count,
+      model = EXCLUDED.model, created_at = EXCLUDED.created_at" >/dev/null 2>&1 \
+    && pass "саммари за сегодня восстановлен из снапшота" \
+    || fail "не удалось восстановить саммари из снапшота"
+else
+  psql_main "DELETE FROM hub_daily_summary WHERE date='$TODAY'" >/dev/null 2>&1
+  echo "  INFO  саммари за сегодня не существовало до probe — оставляем отсутствующим"
+fi
+rm -f "$SUM_SNAP"
 
 echo
 echo "════════════════════════════════════════════════════════"

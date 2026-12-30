@@ -68,7 +68,7 @@ for (let i = 0; i < 30; i++) {
     id: `post-${String(i).padStart(3, '0')}`,
     channel_id: broker ? CH_BROKER.id : CH_BLOGGER.id,
     posted_at: new Date(Date.UTC(2026, 11, 28, 12, 0) - i * 60_000).toISOString(),
-    text: i === 0 ? LONG_TEXT : `Текст поста номер ${i}`,
+    text: i === 0 ? LONG_TEXT : i === 5 ? '**Сбер:** цель [350 ₽](https://t.me/x/1) **до конца года**' : `Текст поста номер ${i}`,
     permalink: i === 1 ? null : `https://t.me/${broker ? 'bcs_invest' : 'smartlabnews'}/${1000 + i}`,
     edit_detected_at: i === 0 ? new Date().toISOString() : null,
   });
@@ -226,6 +226,12 @@ async function main() {
         typeof p.channel.author_type === 'string',
     );
     clean ? ok('feed: shape карточки, полей text/edited_text нет') : bad('feed: shape карточки', posts[0]);
+
+    // markdown-маркеры сняты с выжимки (бэклог 2026-12-30), содержимое сохранено
+    const md = posts.find((p: any) => p.id === 'post-005');
+    md && md.excerpt === 'Сбер: цель 350 ₽ до конца года'
+      ? ok('feed: markdown-маркеры сняты (** и [текст](url)), текст сохранён')
+      : bad('feed: очистка markdown', { excerpt: md?.excerpt });
 
     const editedOk = posts[0].edited === true && posts.slice(1).every((p: any) => p.edited === false);
     editedOk ? ok('feed: edited только у поста с edit_detected_at') : bad('feed: edited-флаг', posts[0]?.edited);

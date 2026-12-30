@@ -30,6 +30,7 @@ import { authMiddleware } from '../middleware/auth';
 import { validate } from '../middleware/validate';
 import { HubFeedQuerySchema, HubSummaryQuerySchema } from '../schemas/hub';
 import { getLatestSummary } from '../services/hubDailySummary'; // ТЗ-188: саммари дня
+import { stripMarkdown } from '../utils/stripMarkdown'; // чистка markdown в выжимках (бэклог 2026-12-30)
 
 const router = Router();
 const USE_SQLITE = process.env.USE_SQLITE === 'true';
@@ -84,7 +85,7 @@ router.get('/feed', authMiddleware, validate(HubFeedQuerySchema), async (req, re
     const posts = result.rows.map((r: any) => ({
       id: String(r.id),
       posted_at: r.posted_at ? new Date(r.posted_at).toISOString() : null,
-      excerpt: r.excerpt || '',
+      excerpt: stripMarkdown(r.excerpt || ''),
       permalink: r.permalink || null, // не синтезируем (ТЗ-182 §8)
       edited: r.edit_detected_at != null,
       channel: {
